@@ -19,11 +19,11 @@ mkdir -p "$OUT/packages"
 cat >"$OUT/printbridge.repo" <<'EOF'
 [printbridge]
 name=PrintBridge
-baseurl=https://printbridge.pages.dev/rpm
+baseurl=https://printbridge.vergil.page/rpm
 enabled=1
 gpgcheck=0
 repo_gpgcheck=1
-gpgkey=https://printbridge.pages.dev/rpm/RPM-GPG-KEY-printbridge
+gpgkey=https://printbridge.vergil.page/rpm/RPM-GPG-KEY-printbridge
 metadata_expire=5m
 EOF
 

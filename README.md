@@ -6,7 +6,7 @@
 
 <div align="center">
 
-[网站](https://printbridge.pages.dev/zh-CN/) | [在线示例](https://printbridge.pages.dev/zh-CN/demo.html) | [下载](#安装) | [快速开始](#quick-start) | [技术文档](docs/printbridge-technical.md) | [JS SDK](https://github.com/vergil-lai/print-bridge-jssdk) | [English](./README_en.md)
+[网站](https://printbridge.vergil.page/zh-CN/) | [在线示例](https://printbridge.vergil.page/zh-CN/demo) | [下载](#安装) | [快速开始](#quick-start) | [技术文档](docs/printbridge-technical.md) | [JS SDK](https://github.com/vergil-lai/print-bridge-jssdk) | [English](./README_en.md)
 
 </div>
 
@@ -201,7 +201,7 @@ winget install --id Vergil.PrintBridge --exact
 在 PowerShell 中运行以下命令，下载、校验并安装最新的 x64 版本：
 
 ```powershell
-irm https://printbridge.pages.dev/install.ps1 | iex
+irm https://printbridge.vergil.page/install.ps1 | iex
 ```
 
 ### Homebrew（macOS）
@@ -220,12 +220,12 @@ brew install --cask printbridge
 sudo install -d -m 0755 /etc/apt/keyrings
 
 curl -fsSL \
-  https://printbridge.pages.dev/apt/printbridge-archive-keyring.gpg \
+  https://printbridge.vergil.page/apt/printbridge-archive-keyring.gpg \
   | sudo tee /etc/apt/keyrings/printbridge.gpg >/dev/null
 
 sudo tee /etc/apt/sources.list.d/printbridge.sources >/dev/null <<'EOF'
 Types: deb
-URIs: https://printbridge.pages.dev/apt
+URIs: https://printbridge.vergil.page/apt
 Suites: stable
 Components: main
 Signed-By: /etc/apt/keyrings/printbridge.gpg
@@ -256,7 +256,7 @@ sudo apt install print-bridge-server
 首次安装时添加 PrintBridge 软件源：
 
 ```bash
-curl -fsSL https://printbridge.pages.dev/rpm/printbridge.repo \
+curl -fsSL https://printbridge.vergil.page/rpm/printbridge.repo \
   | sudo tee /etc/yum.repos.d/printbridge.repo >/dev/null
 
 sudo dnf makecache

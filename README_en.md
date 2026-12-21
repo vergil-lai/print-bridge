@@ -6,7 +6,7 @@
 
 <div align="center">
 
-[Website](https://printbridge.pages.dev/) | [Live Demo](https://printbridge.pages.dev/demo.html) | [Download](#installation) | [Quick Start](#quick-start) | [Technical Documentation](docs/printbridge-technical_en.md) | [JS SDK](https://github.com/vergil-lai/print-bridge-jssdk) | [中文](./README.md)
+[Website](https://printbridge.vergil.page/) | [Live Demo](https://printbridge.vergil.page/demo) | [Download](#installation) | [Quick Start](#quick-start) | [Technical Documentation](docs/printbridge-technical_en.md) | [JS SDK](https://github.com/vergil-lai/print-bridge-jssdk) | [中文](./README.md)
 
 </div>
 
@@ -201,7 +201,7 @@ winget install --id Vergil.PrintBridge --exact
 Run the following command in PowerShell to download, verify, and install the latest x64 version:
 
 ```powershell
-irm https://printbridge.pages.dev/install.ps1 | iex
+irm https://printbridge.vergil.page/install.ps1 | iex
 ```
 
 ### Homebrew (macOS)
@@ -220,12 +220,12 @@ Add the PrintBridge repository and signing key before the first installation:
 sudo install -d -m 0755 /etc/apt/keyrings
 
 curl -fsSL \
-  https://printbridge.pages.dev/apt/printbridge-archive-keyring.gpg \
+  https://printbridge.vergil.page/apt/printbridge-archive-keyring.gpg \
   | sudo tee /etc/apt/keyrings/printbridge.gpg >/dev/null
 
 sudo tee /etc/apt/sources.list.d/printbridge.sources >/dev/null <<'EOF'
 Types: deb
-URIs: https://printbridge.pages.dev/apt
+URIs: https://printbridge.vergil.page/apt
 Suites: stable
 Components: main
 Signed-By: /etc/apt/keyrings/printbridge.gpg
@@ -256,7 +256,7 @@ The repository signing key fingerprint is `7D9F6986BAD473CE95B1FDA55B1B363C885CD
 Add the PrintBridge repository before the first installation:
 
 ```bash
-curl -fsSL https://printbridge.pages.dev/rpm/printbridge.repo \
+curl -fsSL https://printbridge.vergil.page/rpm/printbridge.repo \
   | sudo tee /etc/yum.repos.d/printbridge.repo >/dev/null
 
 sudo dnf makecache
