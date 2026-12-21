@@ -156,6 +156,9 @@ async fn handle_socket(state: AgentState, socket: WebSocket, origin: Option<Stri
     let mut status_events = state.subscribe_status_events();
     // 每个浏览器连接只接收自己提交任务的状态事件。
     let mut accepted_job_ids = HashSet::new();
+    let mut tracking = state.monitor.events.subscribe();
+    let mut subscribed = false;
+    let mut attempts = HashSet::new();
 
     loop {
         tokio::select! {
@@ -183,6 +186,10 @@ async fn handle_socket(state: AgentState, socket: WebSocket, origin: Option<Stri
                     _ => continue,
                 };
 
+                if let ServerMessage::TrackingSubscription { enabled, .. } = &outcome.response {
+                    subscribed = *enabled;
+                }
+                attempts.extend(outcome.attempts);
                 accepted_job_ids.extend(outcome.accepted_job_ids);
                 match serde_json::to_string(&outcome.response) {
                     Ok(json) => {
@@ -196,6 +203,18 @@ async fn handle_socket(state: AgentState, socket: WebSocket, origin: Option<Stri
                         );
                         break;
                     }
+                }
+            }
+            detail = tracking.recv() => {
+                let Ok(event) = detail else { continue };
+                if !attempts.contains(&event.attempt_id) { continue; }
+                if event.tracking != print_bridge_core::tracking::Tracking::Active {
+                    attempts.remove(&event.attempt_id);
+                }
+                if subscribed {
+                    let response = ServerMessage::JobTracking { event: Box::new(event) };
+                    let Ok(json) = serde_json::to_string(&response) else { continue };
+                    if sender.send(Message::Text(json.into())).await.is_err() { break; }
                 }
             }
             event = status_events.recv() => {
@@ -234,6 +253,7 @@ async fn handle_socket(state: AgentState, socket: WebSocket, origin: Option<Stri
 struct ClientTextOutcome {
     response: ServerMessage,
     accepted_job_ids: Vec<String>,
+    attempts: Vec<String>,
 }
 
 impl ClientTextOutcome {
@@ -242,6 +262,7 @@ impl ClientTextOutcome {
         Self {
             response,
             accepted_job_ids: Vec::new(),
+            attempts: vec![],
         }
     }
 }
@@ -264,6 +285,13 @@ async fn handle_client_text(
     };
 
     match message {
+        ClientMessage::SubscribeJobTracking {
+            request_id,
+            enabled,
+        } => ClientTextOutcome::response(ServerMessage::TrackingSubscription {
+            request_id,
+            enabled,
+        }),
         ClientMessage::Ping { time } => ClientTextOutcome::response(ServerMessage::Pong {
             time,
             agent_status: "ready".to_string(),
@@ -391,16 +419,15 @@ async fn handle_client_text(
             };
 
             let job_id = job.job_id.clone();
-            let result = state.queue.lock().await.accept_job_with_html_local_origin(
-                request_id.clone(),
-                job,
-                html_local_origin,
-            );
+            let mut queue = state.queue.lock().await;
+            let result =
+                queue.accept_job_with_html_local_origin(request_id.clone(), job, html_local_origin);
             match result {
                 Ok(()) => {
                     state.queue_notify.notify_one();
                     ClientTextOutcome {
                         accepted_job_ids: vec![job_id.clone()],
+                        attempts: queue.last_attempts(1),
                         response: ServerMessage::JobStatus {
                             request_id: Some(request_id),
                             job_id,
@@ -454,20 +481,18 @@ async fn handle_client_text(
                 .map(|job| job.job_id.clone())
                 .collect::<Vec<_>>();
             let response_job_id = batch_id.clone();
-            let result = state
-                .queue
-                .lock()
-                .await
-                .accept_batch_with_html_local_origin(
-                    request_id.clone(),
-                    batch_id,
-                    jobs,
-                    html_local_origin,
-                );
+            let mut queue = state.queue.lock().await;
+            let result = queue.accept_batch_with_html_local_origin(
+                request_id.clone(),
+                batch_id,
+                jobs,
+                html_local_origin,
+            );
             match result {
                 Ok(()) => {
                     state.queue_notify.notify_one();
                     ClientTextOutcome {
+                        attempts: queue.last_attempts(job_ids.len()),
                         accepted_job_ids: job_ids,
                         response: ServerMessage::JobStatus {
                             request_id: Some(request_id),
@@ -604,9 +629,9 @@ fn print_error_response(request_id: Option<String>, error: PrintError) -> Server
     let error_code = match error {
         PrintError::PrinterNotFound(_) => ErrorCode::PrinterNotFound,
         PrintError::PaperNotFound(_) => ErrorCode::PaperNotFound,
-        PrintError::UnsupportedPlatform | PrintError::CommandFailed { .. } => {
-            ErrorCode::PrintFailed
-        }
+        PrintError::Uncertain { .. }
+        | PrintError::UnsupportedPlatform
+        | PrintError::CommandFailed { .. } => ErrorCode::PrintFailed,
     };
 
     ServerMessage::Error {
@@ -641,6 +666,31 @@ mod tests {
         path::Path,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn tracking_requires_subscription_and_exact_accepted_attempts() {
+        let s = AgentState::new(AgentConfig::default());
+        let sub = super::handle_client_text(
+            &s,
+            r#"{"type":"subscribe_job_tracking","enabled":true,"request_id":"sub"}"#,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            sub.response,
+            ServerMessage::TrackingSubscription { enabled: true, .. }
+        ));
+        assert!(sub.attempts.is_empty());
+        let batch = r#"{"type":"print_batch","request_id":"r","batch_id":"b","jobs":[{"job_id":"one","format":"raw","data_base64":"QQ=="},{"job_id":"two","format":"raw","data_base64":"Qg=="}]}"#;
+        let a = super::handle_client_text(&s, batch, None).await;
+        assert_eq!(a.attempts.len(), 2);
+        assert_ne!(a.attempts[0], a.attempts[1]);
+        let other=super::handle_client_text(&s,r#"{"type":"print","request_id":"r","job_id":"one","format":"raw","data_base64":"QQ=="}"#,None).await;
+        assert!(other.attempts.is_empty());
+        assert!(other.accepted_job_ids.is_empty());
+        let next = s.queue.lock().await.pop_next().unwrap();
+        assert!(a.attempts.contains(&next.attempt_id));
+    }
 
     #[test]
     fn router_builds_with_state() {

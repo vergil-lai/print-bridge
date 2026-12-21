@@ -18,6 +18,8 @@ const STATUS_EVENT_CAPACITY: usize = 128;
 /// Tauri 命令、HTTP 路由和 worker 共享的运行时状态。
 #[derive(Clone)]
 pub struct AgentState {
+    pub(crate) devices: Arc<crate::devices::Devices>,
+    pub(crate) monitor: Arc<crate::tracking::Monitor>,
     pub config: Arc<RwLock<AgentConfig>>,
     pub config_path: Option<PathBuf>,
     pub logs: Arc<Mutex<LogStore>>,
@@ -93,6 +95,8 @@ impl AgentState {
     ) -> Self {
         let (status_events, _) = broadcast::channel(STATUS_EVENT_CAPACITY);
         Self {
+            monitor: Arc::default(),
+            devices: Arc::default(),
             config: Arc::new(RwLock::new(config.normalized())),
             config_path,
             logs: Arc::new(Mutex::new(LogStore::default())),

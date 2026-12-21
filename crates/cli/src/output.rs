@@ -132,6 +132,8 @@ pub enum CommandResult {
     Empty,
     Config(Box<AgentConfig>),
     Printers(Vec<PrinterInfo>),
+    Device(Box<print_bridge_core::tracking::DeviceReport>),
+    TrackingEvents(Vec<print_bridge_core::tracking::JobEvent>),
     Papers(Vec<PaperInfo>),
     Logs(Vec<TaskLogEntry>),
     TaskHistory(Vec<TaskHistoryJob>),

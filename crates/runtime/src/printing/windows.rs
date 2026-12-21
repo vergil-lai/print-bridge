@@ -35,7 +35,9 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 mod gdi;
 mod pdfium;
+pub(crate) mod watch;
 mod worker;
+use print_bridge_core::tracking::{Probe, SubmitContext};
 pub use worker::run_print_worker;
 
 #[derive(Debug, Clone, Default)]
@@ -81,22 +83,64 @@ impl PrintBackend for WindowsPrintBackend {
 
     /// 将 PDF 和打印机验证一起交给受超时保护的工作进程。
     fn print_pdf(&self, path: &Path, options: &PrintOptions) -> PrintResult<PrintSubmission> {
+        self.submit_pdf(
+            path,
+            options,
+            &SubmitContext {
+                attempt_id: "calibration",
+                started: &|_| {},
+            },
+        )
+    }
+
+    fn backend_id(&self, raw: bool) -> &'static str {
+        if raw {
+            "windows-raw-spooler"
+        } else {
+            "windows-pdfium"
+        }
+    }
+    fn observe_job(&self, queue: &str, id: &str, attempt: &str) -> Probe {
+        watch::query(queue, id, attempt)
+    }
+
+    fn submit_pdf(
+        &self,
+        path: &Path,
+        options: &PrintOptions,
+        ctx: &SubmitContext<'_>,
+    ) -> PrintResult<PrintSubmission> {
         let worker = self
             .worker
             .as_deref()
             .ok_or_else(|| command_error("print worker", "desktop Agent required".into()))?;
-        worker::submit(worker, path, options)
+        worker::submit(worker, path, options, ctx)
     }
 
     /// 使用 Windows RAW spooler 把原始打印指令提交给打印机。
     fn print_raw(&self, data: &[u8], options: &RawPrintOptions) -> PrintResult<PrintSubmission> {
-        submit_raw_to_windows_printer(&options.printer_name, data)?;
+        self.submit_raw(
+            data,
+            options,
+            &SubmitContext {
+                attempt_id: "raw",
+                started: &|_| {},
+            },
+        )
+    }
+    fn submit_raw(
+        &self,
+        data: &[u8],
+        options: &RawPrintOptions,
+        ctx: &SubmitContext<'_>,
+    ) -> PrintResult<PrintSubmission> {
+        let id = submit_raw_to_windows_printer(&options.printer_name, data, ctx)?;
 
         Ok(PrintSubmission {
             submitted_at: submitted_at_rfc3339(),
             backend: "windows-raw-spooler".to_string(),
-            system_job_id: None,
-            tracking_supported: false,
+            system_job_id: Some(id.to_string()),
+            tracking_supported: true,
         })
     }
 }
@@ -524,10 +568,19 @@ fn physical_paper_size(name: &[u16], mode: &[u64]) -> PrintResult<(f64, f64)> {
 }
 
 /// 向 Windows 队列写入未经渲染的原始指令。
-fn submit_raw_to_windows_printer(printer_name: &str, data: &[u8]) -> PrintResult<()> {
+fn submit_raw_to_windows_printer(
+    printer_name: &str,
+    data: &[u8],
+    ctx: &SubmitContext<'_>,
+) -> PrintResult<u32> {
+    use windows_sys::Win32::Graphics::Printing::AbortPrinter;
+    let size = u32::try_from(data.len())
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| command_error("WritePrinter", "invalid RAW length".into()))?;
     let (handle, _) = open_installed_printer(printer_name)?;
     let printer = handle.0;
-    let document_name_w = wide_null("PrintBridge Raw Job");
+    let document_name_w = wide_null(&format!("PrintBridge {}", ctx.attempt_id));
     let data_type_w = wide_null("RAW");
 
     unsafe {
@@ -537,32 +590,22 @@ fn submit_raw_to_windows_printer(printer_name: &str, data: &[u8]) -> PrintResult
             pDatatype: data_type_w.as_ptr() as *mut _,
         };
 
-        if StartDocPrinterW(printer, 1, &doc_info as *const _ as *mut _) == 0 {
+        let id = StartDocPrinterW(printer, 1, &doc_info as *const _ as *mut _);
+        if id == 0 {
             return Err(command_error("StartDocPrinterW", last_os_error()));
         }
-
-        if StartPagePrinter(printer) == 0 {
-            EndDocPrinter(printer);
-            return Err(command_error("StartPagePrinter", last_os_error()));
+        (ctx.started)(id.to_string());
+        let mut written = 0;
+        let page = StartPagePrinter(printer) != 0;
+        let wrote = page && WritePrinter(printer, data.as_ptr().cast(), size, &mut written) != 0;
+        let ended = wrote && written == size && EndPagePrinter(printer) != 0;
+        let done = ended && EndDocPrinter(printer) != 0;
+        if let Err(err) = super::spool::raw_receipt(id, size, page, wrote, written, ended, done) {
+            AbortPrinter(printer);
+            return Err(err);
         }
-
-        let mut written = 0_u32;
-        let ok = WritePrinter(
-            printer,
-            data.as_ptr() as *const _,
-            data.len() as u32,
-            &mut written,
-        );
-
-        EndPagePrinter(printer);
-        EndDocPrinter(printer);
-
-        if ok == 0 || written as usize != data.len() {
-            return Err(command_error("WritePrinter", last_os_error()));
-        }
+        Ok(id)
     }
-
-    Ok(())
 }
 
 /// 构造 Win32 使用的零结尾 UTF-16 名称。

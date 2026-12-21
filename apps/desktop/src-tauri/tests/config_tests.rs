@@ -72,6 +72,8 @@ fn agent_config_json_roundtrips() {
             allowed_ips: vec!["127.0.0.1".to_string(), "192.168.1.0/24".to_string()],
         },
         printing: PrintingConfig {
+            track_jobs: true,
+            report_job_status: false,
             default_printer: Some("TSC TE244".to_string()),
             default_paper: Some(EffectivePaper {
                 width_mm: 60.0,

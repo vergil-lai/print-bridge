@@ -648,7 +648,7 @@ Batch task example:
 }
 ```
 
-Remote tasks use the same print fields as WebSocket tasks. `job_id` is the remote deduplication key. A `job_id` already recorded locally is ignored and will not be queued again.
+Remote tasks use the same print fields as WebSocket tasks. The Agent deduplicates by API address, Agent ID and `job_id`. Different services may reuse an ID. Older jobs with an unknown destination remain protected against reprinting. Their pending reports stay on hold until the original destination can be verified.
 
 ### Status Reporting
 
@@ -725,3 +725,84 @@ On Windows, the desktop Agent starts a worker that loads the bundled `pdfium.dll
 On Windows, PDFium draws directly to the printer device context (HDC) by default. If a printer produces garbled text, missing content or blank pages, open **Settings → Print compatibility mode**, select the printer, check **Print PDF as image** and save. The setting is stored by Windows print queue name and leaves the default printer unchanged. PDF jobs, converted documents and calibration pages use the setting for their target printer. Image mode renders in bands at printer resolution and may take longer and use more memory. Clear the checkbox and save to restore HDC. RAW printing is unaffected.
 
 macOS and Linux printing depends on system CUPS command-line tools: `lpstat`, `lpoptions`, and `lp`. PrintBridge does not install CUPS or printer drivers automatically. If these commands are missing, the CLI and Agent return a clear error telling the user to install or enable CUPS first.
+
+## Job tracking and device status
+
+Store submission receipts separately from completion evidence. Paper outages, timeouts, lost receipts, restarts and failed callbacks never cause an automatic reprint. After reloading paper, follow the same `attempt_id`. Check the queue and physical output before manually resubmitting.
+
+### Setup
+
+System job tracking is on by default (`printing.track_jobs`). Detailed remote reports are off by default (`printing.report_job_status`). Save these switches in the desktop printer and remote settings. Select a task in history for its system ID, evidence source, timestamps and reported progress. Counts can be unknown. Page counts and copies cannot establish physical sheet counts.
+
+Under **Printer status and direct connection**, choose an installed queue, enter the endpoint, test and save. Local bindings take effect immediately. Refresh queries only the system queue until you bind a device. Direct probes run on demand, even without an active job. Headless uses local IPC for the same operations. Start the Agent before issuing device commands.
+
+```sh
+print-bridge monitor tracking --enabled true --report false
+print-bridge monitor inspect "Label-A"
+print-bridge monitor bind "Label-A" ipps://printer.local:631/ipp/print --test
+print-bridge monitor bind "Label-A" ipps://printer.local:631/ipp/print
+print-bridge monitor status "Label-A"
+print-bridge monitor events 882abb11-da7d-4f67-bcfa-055dc4ef1e87
+print-bridge monitor disable "Label-A"
+```
+
+- Use `ipp://host:631/ipp/print` or the device's actual IPP path. IPPS validates certificates. Basic authentication requires IPPS and accepts `--username USER --secret-file /private/password`.
+- For SNMP v2c use `print-bridge monitor bind "Label-A" snmp://printer.local:161 --secret-file /private/community`. Supply an explicit read-only community. SNMP v2c transmits it in clear text, so use a trusted network. Queries read HR Printer status, error bits and Printer-MIB alerts. No SET operation is issued. The warning `alerts_incomplete:warning` indicates that a query limit was reached or alert fields were missing.
+- Bindings and credentials stay in the private local file `printer-links.json` beside the configuration. Protect the directory and service account. This file contains plaintext credentials and is excluded from config transfers. Disable removes the queue binding. Test does not persist it. Web clients and remote jobs cannot configure probes. No probing bytes are written to RAW, USB or port 9100.
+- `system` and `device` are separate snapshots. Agent availability, queue acceptance, device reachability and physical state are independent. Timeouts mean unreachable for that sample. Authentication and TLS errors cannot establish power state. Equal endpoints and credentials share a short cache, normally five seconds on success and fifteen seconds after errors. Stale values retain the original timestamp. Device alerts such as `paper_out:error` or `media_low:warning` do not change job state.
+
+### Evidence and limits
+
+| Source | Evidence | Limits |
+| --- | --- | --- |
+| Windows PDFium HDC, Bitmap and RAW | Change notifications and GetJobW with a matching spool token. PRINTED can confirm spooler completion | COMPLETE means data was sent. Deletion, error and an idle queue cannot prove completion |
+| macOS and Linux CUPS | lp queue and ID, IPP job attributes from the scheduler selected by libcups | An abnormal exit after `lp` starts without a reliable receipt means `uncertain`. Stop attribution if history or identity is unavailable. queued-in-device means downstream handoff |
+| Direct IPP, IPPS or SNMP v2c | Device state only | Current drivers expose no trustworthy mapping to device jobs. `device_job_confirmation=false`. Never infer from matching numbers, titles, times or counts |
+
+`submission` is pending, submitted, rejected or uncertain. A successful Windows end receipt or successful lp exit confirms submission. If a receipt is lost, observation can continue with a trustworthy ID. `tracking` is active, unsupported or stopped. Normal polling runs every two seconds for up to 30 minutes. Repeated loss or timeout produces unknown while preserving the receipt. Recovery verifies the queue, system ID and random submission token and never resubmits a document. Missing legacy fields remain unknown. `submitted_at`, `tracking_ended_at` and `completed_at` represent distinct times.
+
+### Integration
+
+Send `{"type":"subscribe_job_tracking","request_id":"sub-1","enabled":true}` and wait for `job_tracking_subscription` before printing over WebSocket. Only jobs accepted on that connection generate `type=job_tracking`. Replace the callback's `event` field with that type and expect a null local `device_id`. Send false to unsubscribe. Legacy `job_status`, ping/pong and submission semantics remain unchanged. The separate JS SDK can add opt-in subscription, typed events and sequence deduplication later.
+
+Remote GET polling and legacy POST `event=status` retain accepted, success and failed. Success means submitted. An uncertain receipt leaves the last known legacy status in place. Reconcile by job ID against local history and the queue before any manual reprint. Enable `print-bridge monitor tracking --report true` for additional authenticated POSTs to the configured API. Only remotely fetched jobs qualify. Local jobs, calibration pages and printer samples are excluded.
+
+```json
+{
+  "event": "job_status",
+  "schema_version": 1,
+  "event_id": "b55328b6-10dc-4de3-820d-b2249ab86103",
+  "device_id": "agent-01",
+  "printer_id": "Label-A",
+  "request_id": "req-15",
+  "batch_id": null,
+  "job_id": "order-1024",
+  "attempt_id": "882abb11-da7d-4f67-bcfa-055dc4ef1e87",
+  "seq": 6,
+  "system_job_id": "72",
+  "backend": "windows-pdfium",
+  "submission": "submitted",
+  "status": "blocked",
+  "confirmation": "spooler",
+  "source": "windows_spooler",
+  "tracking": "active",
+  "stale": false,
+  "reasons": [
+    "paper_out"
+  ],
+  "total_pages": 3,
+  "printed_pages": null,
+  "outcome": null,
+  "observed_at": "2026-12-21T07:30:00Z",
+  "occurred_at": "2026-12-21T07:30:00Z",
+  "submitted_at": "2026-12-21T07:29:58Z",
+  "tracking_ended_at": null,
+  "completed_at": null
+}
+```
+
+- A normal sequence is queued → preparing → submitted → printing → completed. A system ID may trigger another preparing event. Fast jobs may skip intermediate states.
+- Paper recovery can follow printing → blocked (paper_out) → printing → blocked → printing → completed. Each block requires job-level evidence.
+- A lost receipt can produce preparing → unknown (uncertain). Later spooler evidence can change status to completed while submission remains uncertain. An outcome of warnings or errors can indicate partial output. Completion cannot guarantee correct physical output.
+
+`device_id` identifies the Agent. `printer_id` is the local queue name. Each batch child gets its own attempt ID. Store each event_id once and update the current state only for a higher seq within the same attempt_id. Return 2xx for duplicate or older events. The independent persistent delivery queue reuses IDs until the configured retry limit. Pending records stay bound to their original API address and Agent ID. Clearing history hides active jobs and removes local observations. Tracking, WebSocket updates and pending deliveries continue. Temporary checkpoints are removed when tracking ends. See the [remote task examples](../examples/remote-task/README.md).

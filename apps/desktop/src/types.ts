@@ -53,6 +53,8 @@ export interface AgentConfig {
     default_printer: string | null;
     default_paper: EffectivePaper | null;
     default_copies: number;
+    track_jobs?: boolean;
+    report_job_status?: boolean;
     bitmap_printers?: string[];
   };
   limits: {
@@ -120,6 +122,7 @@ export type TaskHistoryStatus =
 export type TaskHistorySource = 'web_socket' | 'remote' | 'test';
 
 export interface TaskHistoryJob {
+  tracking?: JobEvent | null;
   job_id: string;
   request_id: string | null;
   batch_id: string | null;
@@ -164,3 +167,45 @@ export interface ImportPreview {
   file_hash: string;
   items: ImportPreviewItem[];
 }
+
+export interface JobEvent {
+  event_id: string;
+  attempt_id: string;
+  seq: number;
+  status: string;
+  confirmation: string;
+  submission: string;
+  source: string;
+  tracking: string;
+  system_job_id: string | null;
+  reasons: string[];
+  total_pages: number | null;
+  printed_pages: number | null;
+  observed_at: string;
+  occurred_at: string;
+  outcome: string | null;
+  stale: boolean;
+}
+export interface PrinterSnapshot {
+  printer_id: string;
+  source: string;
+  observed_at: string;
+  stale: boolean;
+  reachability: string;
+  state: string;
+  accepting_jobs: boolean | null;
+  queued_jobs: number | null;
+  reasons: string[];
+  error: string | null;
+}
+export interface DeviceReport {
+  agent_online: boolean;
+  endpoint: string | null;
+  username: string | null;
+  has_secret: boolean;
+  system: PrinterSnapshot | null;
+  device: PrinterSnapshot | null;
+}
+export type DeviceAction =
+  | { action: 'inspect' | 'refresh' | 'disable' }
+  | { action: 'test' | 'save'; link: { endpoint: string; username: string; secret: string } };

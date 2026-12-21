@@ -34,7 +34,6 @@ func main() {
 
 	address := "127.0.0.1:" + port
 	log.Printf("Remote task example listening on http://%s/print-task", address)
-	log.Printf("Bearer token: %s", token)
 	log.Fatal(http.ListenAndServe(address, nil))
 }
 
@@ -90,7 +89,11 @@ func (server *remoteTaskServer) handleStatusReport(writer http.ResponseWriter, r
 		return
 	}
 
-	log.Printf("PrintBridge status report: %#v", report)
+	if report["event"] == "job_status" {
+		log.Printf("attempt=%v event=%v seq=%v status=%v", report["attempt_id"], report["event_id"], report["seq"], report["status"])
+	} else {
+		log.Printf("job=%v status=%v", report["job_id"], report["status"])
+	}
 	writer.WriteHeader(http.StatusNoContent)
 }
 

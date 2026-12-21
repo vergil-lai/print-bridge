@@ -105,6 +105,12 @@ pub enum PrintError {
     PaperNotFound(String),
     #[error("print command failed: {command}: {message}")]
     CommandFailed { command: String, message: String },
+    #[error("submission outcome uncertain at {stage} (job {system_job_id:?}), check the printer queue before retrying: {reason}")]
+    Uncertain {
+        system_job_id: Option<String>,
+        stage: &'static str,
+        reason: String,
+    },
     #[error("printing is not supported on this platform")]
     UnsupportedPlatform,
 }
@@ -114,6 +120,33 @@ pub type PrintResult<T> = Result<T, PrintError>;
 
 /// 队列 worker 和功能入口使用的平台打印抽象。
 pub trait PrintBackend {
+    /// Provide a unique spool token and a channel for early receipts.
+    fn submit_pdf(
+        &self,
+        path: &Path,
+        options: &PrintOptions,
+        _context: &crate::tracking::SubmitContext<'_>,
+    ) -> PrintResult<PrintSubmission> {
+        self.print_pdf(path, options)
+    }
+    /// Same submission contract for raw data.
+    fn submit_raw(
+        &self,
+        data: &[u8],
+        options: &RawPrintOptions,
+        _context: &crate::tracking::SubmitContext<'_>,
+    ) -> PrintResult<PrintSubmission> {
+        self.print_raw(data, options)
+    }
+    /// Query an existing spool job without submitting data.
+    fn observe_job(&self, _queue: &str, _id: &str, _attempt: &str) -> crate::tracking::Probe {
+        crate::tracking::Probe::Unsupported
+    }
+    /// Human-readable backend identifier before a final receipt is available.
+    fn backend_id(&self, _raw: bool) -> &'static str {
+        "system"
+    }
+
     /// 列出已安装打印机。
     fn list_printers(&self) -> PrintResult<Vec<PrinterInfo>>;
     /// 列出指定打印机的纸张。

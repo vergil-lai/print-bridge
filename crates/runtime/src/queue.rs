@@ -8,9 +8,7 @@ use crate::{
         detect_office_format, office_format_from_supported, office_to_pdf, OfficeConvertError,
         OfficeFormat,
     },
-    printing::{
-        paper_name, PaperInfo, PrintError, PrintOptions, PrintTrackingOutcome, RawPrintOptions,
-    },
+    printing::{paper_name, PaperInfo, PrintError, PrintOptions, RawPrintOptions},
     protocol::{
         validate_html_file_url, EffectivePaper, JobStatus, SupportedFormat, DEFAULT_HTML_WAIT_MS,
     },
@@ -61,6 +59,58 @@ enum ProcessJobError {
     Print(#[from] PrintError),
 }
 
+impl ProcessJobError {
+    // Only stable diagnostics cross the log, history and WebSocket boundaries.
+    fn diagnostic(&self) -> String {
+        match self {
+            Self::Download(DownloadError::Request(e)) => match e.status() {
+                Some(status) => format!("download failed (HTTP {})", status.as_u16()),
+                None if e.is_timeout() => "download timed out".into(),
+                None => "download failed".into(),
+            },
+            Self::Download(DownloadError::Io(_)) | Self::Io(_) => {
+                "temporary file I/O failed".into()
+            }
+            Self::InvalidMessage(_) => "invalid print request".into(),
+            Self::Document(_) => "document normalization failed".into(),
+            Self::OfficeConvert(e) => match e {
+                OfficeConvertError::ConverterUnavailable { .. }
+                | OfficeConvertError::ConvertersUnavailable { .. } => {
+                    "office converter unavailable"
+                }
+                OfficeConvertError::TimedOut { .. } => "office conversion timed out",
+                OfficeConvertError::InvalidPdf { .. } => "office converter produced an invalid PDF",
+                _ => "office conversion failed",
+            }
+            .into(),
+            Self::Html(e) => match e {
+                HtmlRenderError::RendererUnavailable { .. } => "HTML renderer unavailable",
+                HtmlRenderError::BlockedResource { .. } => "HTML resource blocked",
+                HtmlRenderError::Navigation { .. } => "HTML navigation failed",
+                HtmlRenderError::Timeout { .. } => "HTML rendering timed out",
+                HtmlRenderError::PdfExport { .. } => "HTML PDF export failed",
+                _ => "HTML rendering failed",
+            }
+            .into(),
+            Self::Print(e) => match e {
+                PrintError::PrinterNotFound(_) => "printer not found",
+                PrintError::PaperNotFound(_) => "paper not found",
+                _ => "print submission failed",
+            }
+            .into(),
+            Self::PrinterNotConfigured
+            | Self::PaperNotConfigured
+            | Self::CopiesOutOfRange
+            | Self::UnsupportedFormat
+            | Self::FileTooLarge
+            | Self::FormatMismatch { .. }
+            | Self::Download(DownloadError::InvalidFileUrl | DownloadError::FileTooLarge) => {
+                self.to_string()
+            }
+        }
+    }
+}
+
 /// 已规范化的可打印 PDF，以及产生它的 Office 转换器。
 struct PreparedPdf {
     path: PathBuf,
@@ -96,8 +146,20 @@ pub async fn run_worker_until(state: AgentState, shutdown: CancellationToken) {
 pub async fn process_job(state: &AgentState, queued_job: QueuedJob) {
     push_log(state, &queued_job, JobStatus::Queued, "queued").await;
 
+    crate::tracking::queued(state, &queued_job).await;
     if let Err(error) = process_job_inner(state, &queued_job).await {
-        push_log(state, &queued_job, JobStatus::Failed, &error.to_string()).await;
+        crate::tracking::rejected(state, &queued_job);
+        if matches!(error, ProcessJobError::Print(PrintError::Uncertain { .. })) {
+            push_log(
+                state,
+                &queued_job,
+                JobStatus::Unknown,
+                "submission uncertain, check queue before retrying",
+            )
+            .await;
+        } else {
+            push_log(state, &queued_job, JobStatus::Failed, &error.diagnostic()).await;
+        }
     }
 }
 
@@ -158,35 +220,17 @@ async fn print_raw_job(
         options,
     )
     .await;
-    let print_result = {
-        let _print_guard = state.print_lock.lock().await;
-        state.printing.print_raw(&data, options)
-    };
-    let submission = print_result?;
+    crate::tracking::submit(
+        state,
+        queued_job,
+        crate::tracking::Input::Raw(data, options.clone()),
+    )
+    .await?;
     push_log_with_raw_metadata(
         state,
         queued_job,
         JobStatus::Submitted,
         "submitted to system print queue",
-        options,
-    )
-    .await;
-
-    if !submission.tracking_supported {
-        return Ok(());
-    }
-
-    let (tracking_status, tracking_message) =
-        match state.printing.track_raw_submission(&submission, options) {
-            PrintTrackingOutcome::Completed { message } => (JobStatus::Completed, message),
-            PrintTrackingOutcome::Failed { message } => (JobStatus::Failed, message),
-            PrintTrackingOutcome::Unknown { message } => (JobStatus::Unknown, message),
-        };
-    push_log_with_raw_metadata_without_remote(
-        state,
-        queued_job,
-        tracking_status,
-        &tracking_message,
         options,
     )
     .await;
@@ -331,31 +375,17 @@ async fn submit_pdf_and_track(
         Some(options),
     )
     .await;
-    let submission = submit_pdf(state, pdf_path, options).await?;
+    crate::tracking::submit(
+        state,
+        queued_job,
+        crate::tracking::Input::Pdf(pdf_path.to_owned(), options.clone()),
+    )
+    .await?;
     push_log_with_metadata(
         state,
         queued_job,
         JobStatus::Submitted,
         "submitted to system print queue",
-        Some(options),
-    )
-    .await;
-
-    if !submission.tracking_supported {
-        return Ok(());
-    }
-
-    let (tracking_status, tracking_message) =
-        match state.printing.track_submission(&submission, options) {
-            PrintTrackingOutcome::Completed { message } => (JobStatus::Completed, message),
-            PrintTrackingOutcome::Failed { message } => (JobStatus::Failed, message),
-            PrintTrackingOutcome::Unknown { message } => (JobStatus::Unknown, message),
-        };
-    push_log_with_metadata_without_remote(
-        state,
-        queued_job,
-        tracking_status,
-        &tracking_message,
         Some(options),
     )
     .await;
@@ -588,24 +618,6 @@ async fn push_log_with_metadata(
     .await;
 }
 
-async fn push_log_with_metadata_without_remote(
-    state: &AgentState,
-    queued_job: &QueuedJob,
-    status: JobStatus,
-    message: &str,
-    options: Option<&PrintOptions>,
-) {
-    push_log_with_print_metadata_and_remote(
-        state,
-        queued_job,
-        status,
-        message,
-        options.map(file_metadata),
-        false,
-    )
-    .await;
-}
-
 async fn push_log_with_raw_metadata(
     state: &AgentState,
     queued_job: &QueuedJob,
@@ -620,24 +632,6 @@ async fn push_log_with_raw_metadata(
         message,
         Some(raw_metadata(options)),
         true,
-    )
-    .await;
-}
-
-async fn push_log_with_raw_metadata_without_remote(
-    state: &AgentState,
-    queued_job: &QueuedJob,
-    status: JobStatus,
-    message: &str,
-    options: &RawPrintOptions,
-) {
-    push_log_with_print_metadata_and_remote(
-        state,
-        queued_job,
-        status,
-        message,
-        Some(raw_metadata(options)),
-        false,
     )
     .await;
 }
@@ -686,25 +680,30 @@ async fn push_log_with_print_metadata_and_remote(
     };
     let occurred_at = entry.timestamp.clone();
     state.logs.lock().await.push(entry.clone());
-    state.broadcast_status(entry);
+    if !queued_job.remote {
+        state.broadcast_status(entry);
+    }
 
     if let Some(task_history) = &state.task_history {
-        let result = task_history.record_event(&NewTaskHistoryEvent {
-            job_id: &queued_job.job.job_id,
-            request_id: Some(&queued_job.request_id),
-            batch_id: queued_job.batch_id.as_deref(),
-            source: task_history_source(queued_job),
-            status: task_history_status(status),
-            message: if message.is_empty() {
-                None
-            } else {
-                Some(message)
+        let result = task_history.record_for(
+            Some(&queued_job.attempt_id),
+            &NewTaskHistoryEvent {
+                job_id: &queued_job.job.job_id,
+                request_id: Some(&queued_job.request_id),
+                batch_id: queued_job.batch_id.as_deref(),
+                source: task_history_source(queued_job),
+                status: task_history_status(status),
+                message: if message.is_empty() {
+                    None
+                } else {
+                    Some(message)
+                },
+                printer_name: metadata.and_then(|value| value.printer_name),
+                paper_name: metadata.and_then(|value| value.paper_name),
+                copies: metadata.and_then(|value| value.copies),
+                occurred_at: &occurred_at,
             },
-            printer_name: metadata.and_then(|value| value.printer_name),
-            paper_name: metadata.and_then(|value| value.paper_name),
-            copies: metadata.and_then(|value| value.copies),
-            occurred_at: &occurred_at,
-        });
+        );
         if let Err(error) = result {
             log::error!("failed to record task history event: {error}");
         }
@@ -754,19 +753,24 @@ async fn enqueue_remote_status_event(
     let occurred_at = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
-    let _ = store.insert_status_event(&NewRemoteStatusEvent {
-        job_id: &queued_job.job.job_id,
-        request_id: &queued_job.request_id,
-        batch_id: queued_job.batch_id.as_deref(),
-        status: remote_status,
-        message: if message.is_empty() {
-            None
-        } else {
-            Some(message)
+    if let Err(e) = store.insert_status_at(
+        &NewRemoteStatusEvent {
+            job_id: &queued_job.job.job_id,
+            request_id: &queued_job.request_id,
+            batch_id: queued_job.batch_id.as_deref(),
+            status: remote_status,
+            message: if message.is_empty() {
+                None
+            } else {
+                Some(message)
+            },
+            occurred_at: &occurred_at,
+            next_retry_at: &occurred_at,
         },
-        occurred_at: &occurred_at,
-        next_retry_at: &occurred_at,
-    });
+        &queued_job.remote_target,
+    ) {
+        log::error!("remote receipt persistence: {e}");
+    }
 }
 
 fn remote_status_for_job_status(status: JobStatus) -> Option<RemoteReportStatus> {
@@ -1063,7 +1067,7 @@ mod worker_tests {
         assert!(print_calls.lock().unwrap().is_empty());
         let logs = state.logs.lock().await.recent();
         assert!(logs.iter().any(|entry| {
-            entry.status == JobStatus::Failed && entry.message.contains("fake render failed")
+            entry.status == JobStatus::Failed && entry.message == "HTML navigation failed"
         }));
     }
 
@@ -1097,8 +1101,7 @@ mod worker_tests {
         }
         let logs = state.logs.lock().await.recent();
         assert!(logs.iter().any(|entry| {
-            entry.status == JobStatus::Failed
-                && entry.message.contains("fake print submission failed")
+            entry.status == JobStatus::Failed && entry.message == "print submission failed"
         }));
     }
 
@@ -1169,6 +1172,7 @@ mod worker_tests {
         )
         .with_remote_store(store);
         let queued = QueuedJob {
+            attempt_id: uuid::Uuid::new_v4().to_string(),
             request_id: "REQ-001".to_string(),
             batch_id: None,
             job: job_with(
@@ -1180,6 +1184,8 @@ mod worker_tests {
             ),
             html_local_origin: None,
             remote: true,
+            remote_device_id: None,
+            remote_target: "test".into(),
         };
 
         process_job(&state, queued).await;
@@ -1287,6 +1293,8 @@ mod worker_tests {
         let config = state.config.read().await.clone();
         let options = resolve_print_options(&queued, &config).unwrap();
 
+        super::push_log(&state, &queued, JobStatus::Queued, "queued").await;
+        crate::tracking::queued(&state, &queued).await;
         super::print_downloaded_file(&state, &queued, &options, &pdf_path)
             .await
             .unwrap();
@@ -1298,6 +1306,11 @@ mod worker_tests {
             .recent_jobs(500)
             .unwrap();
         assert_eq!(jobs[0].current_status, TaskHistoryStatus::Submitted);
+        assert!(jobs[0].finished_at.is_none());
+        assert_eq!(
+            jobs[0].tracking.as_ref().unwrap().tracking,
+            print_bridge_core::tracking::Tracking::Unsupported
+        );
         assert_eq!(jobs[0].printer_name.as_deref(), Some("Printer A"));
         assert_eq!(jobs[0].paper_name.as_deref(), Some("80 x 50 mm"));
         assert_eq!(jobs[0].copies, Some(2));
@@ -1585,11 +1598,14 @@ mod worker_tests {
 
     fn queued_job(job: PrintJobInput) -> QueuedJob {
         QueuedJob {
+            attempt_id: uuid::Uuid::new_v4().to_string(),
             request_id: "request-1".to_string(),
             batch_id: None,
             job,
             html_local_origin: None,
             remote: false,
+            remote_device_id: None,
+            remote_target: String::new(),
         }
     }
 
@@ -1656,6 +1672,8 @@ mod worker_tests {
     fn config_with_defaults(default_paper: Option<EffectivePaper>) -> AgentConfig {
         AgentConfig {
             printing: PrintingConfig {
+                track_jobs: true,
+                report_job_status: false,
                 default_printer: Some("Printer A".to_string()),
                 default_paper,
                 default_copies: 1,

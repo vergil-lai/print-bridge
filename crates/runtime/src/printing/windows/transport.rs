@@ -36,10 +36,15 @@ pub(super) fn failure(error: impl std::fmt::Display) -> PrintError {
 
 /// 管道断开或提交后失败时保留已知的队列编号，避免引导用户直接重印。
 fn uncertain(id: Option<i32>, reason: impl std::fmt::Display) -> PrintError {
-    let job = id.map(|id| format!(" (job {id})")).unwrap_or_default();
-    failure(format!(
-        "submission outcome uncertain{job}, check the printer queue before retrying: {reason}"
-    ))
+    PrintError::Uncertain {
+        system_job_id: id.map(|v| v.to_string()),
+        stage: if id.is_some() {
+            "end_doc"
+        } else {
+            "worker_receipt"
+        },
+        reason: reason.to_string(),
+    }
 }
 
 /// 仅生命周期事件可以确认一次提交，诊断字段与提交判定相互独立。
@@ -47,6 +52,7 @@ fn receive_result(
     receive: mpsc::Receiver<Event>,
     deadline: Instant,
     trace: &mut Trace<'_>,
+    on_started: &dyn Fn(String),
 ) -> PrintResult<i32> {
     let mut started = false;
     let mut id = None;
@@ -68,6 +74,7 @@ fn receive_result(
             }
             Event::JobStarted(job) if started && id.is_none() && job > 0 => {
                 id = Some(job);
+                on_started(job.to_string());
                 trace("job_started", json!({"system_job_id":job}));
             }
             Event::Submitted(job) if id == Some(job) => return Ok(job),
@@ -119,6 +126,7 @@ pub(super) fn execute(
     request: Vec<u8>,
     timeout: Duration,
     trace: &mut Trace<'_>,
+    on_started: &dyn Fn(String),
 ) -> PrintResult<i32> {
     let deadline = Instant::now() + timeout;
     let mut child = command
@@ -156,7 +164,7 @@ pub(super) fn execute(
         }
     });
     let result = match reader {
-        Ok(_) => receive_result(receive, deadline, trace),
+        Ok(_) => receive_result(receive, deadline, trace, on_started),
         Err(e) => Err(failure(e)),
     };
     reap(
@@ -182,7 +190,31 @@ mod tests {
             receive,
             Instant::now() + Duration::from_secs(1),
             &mut |_, _| {},
+            &|_| {},
         )
+    }
+
+    #[test]
+    fn only_validated_starts_reach_the_observer_on_broken_receipts() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Event::Trace(
+            "job_started".into(),
+            json!({"system_job_id":999}),
+        ))
+        .unwrap();
+        tx.send(Event::Submitting(1)).unwrap();
+        tx.send(Event::JobStarted(72)).unwrap();
+        tx.send(Event::Submitted(74)).unwrap();
+        drop(tx);
+        let ids = std::cell::RefCell::new(vec![]);
+        let result = receive_result(
+            rx,
+            Instant::now() + Duration::from_secs(1),
+            &mut |_, _| {},
+            &|id| ids.borrow_mut().push(id),
+        );
+        assert_eq!(*ids.borrow(), ["72"]);
+        assert!(matches!(result,Err(PrintError::Uncertain{system_job_id:Some(id),..}) if id=="72"));
     }
 
     #[test]
@@ -265,6 +297,7 @@ mod tests {
             receive,
             Instant::now() + Duration::from_millis(100),
             &mut |_, _| {},
+            &|_| {},
         )
         .unwrap_err()
         .to_string();
@@ -292,6 +325,7 @@ mod tests {
                 vec![1],
                 Duration::from_millis(500),
                 &mut |stage, _| events.push(stage.to_owned()),
+                &|_| {},
             );
             assert!(start.elapsed() < Duration::from_secs(5));
             assert!(

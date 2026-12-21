@@ -855,6 +855,7 @@ mod tests {
                         Ok(())
                     },
                     Some(&output),
+                    "test",
                 )
                 .unwrap();
                 assert!(

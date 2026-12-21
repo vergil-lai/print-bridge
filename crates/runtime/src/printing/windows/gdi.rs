@@ -284,9 +284,10 @@ pub(super) fn print(
     document: &Document,
     options: &PrintOptions,
     report: &mut dyn FnMut(Event) -> PrintResult<()>,
+    attempt: &str,
 ) -> PrintResult<()> {
     let printer = open_printer(&options.printer_name)?;
-    print_to(&printer, document, options, report, None)
+    print_to(&printer, document, options, report, None, attempt)
 }
 
 /// 仅 Windows 虚拟打印回归测试指定输出路径，生产请求不接受任意输出文件。
@@ -296,6 +297,7 @@ pub(super) fn print_to(
     options: &PrintOptions,
     report: &mut dyn FnMut(Event) -> PrintResult<()>,
     output: Option<&std::path::Path>,
+    attempt: &str,
 ) -> PrintResult<()> {
     use std::os::windows::ffi::OsStrExt;
     let output = output.map(|p| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>());
@@ -307,7 +309,7 @@ pub(super) fn print_to(
         document.count > 1,
         &mut |stage, details| report(Event::Trace(stage.into(), details)),
     )?;
-    let title = wide_null("PrintBridge PDF");
+    let title = wide_null(&format!("PrintBridge {attempt}"));
     let info = DOCINFOW {
         cbSize: std::mem::size_of::<DOCINFOW>() as i32,
         lpszDocName: title.as_ptr(),

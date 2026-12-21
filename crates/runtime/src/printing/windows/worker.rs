@@ -15,6 +15,8 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Serialize, Deserialize)]
 struct Request {
+    #[serde(default)]
+    attempt_id: String,
     path: PathBuf,
     options: PrintOptions,
 }
@@ -41,7 +43,7 @@ fn print() -> PrintResult<()> {
         .map_err(failure)?
         .with_file_name("pdfium.dll");
     let document = Document::open(&dll, &request.path)?;
-    gdi::print(&document, &request.options, &mut emit)
+    gdi::print(&document, &request.options, &mut emit, &request.attempt_id)
 }
 
 /// 桌面进程在 Tauri 初始化前调用，只读取父进程提供的一个本地作业。
@@ -64,6 +66,7 @@ pub(super) fn submit(
     exe: &Path,
     path: &Path,
     options: &PrintOptions,
+    ctx: &print_bridge_core::tracking::SubmitContext<'_>,
 ) -> PrintResult<PrintSubmission> {
     let operation = uuid::Uuid::new_v4().to_string();
     let mut trace =
@@ -73,6 +76,7 @@ pub(super) fn submit(
         json!({"width_mm":options.paper.width_mm,"height_mm":options.paper.height_mm,"copies":options.copies}),
     );
     let request = serde_json::to_vec(&Request {
+        attempt_id: ctx.attempt_id.into(),
         path: path.to_owned(),
         options: options.clone(),
     })
@@ -85,6 +89,7 @@ pub(super) fn submit(
         request,
         TIMEOUT,
         &mut trace,
+        ctx.started,
     );
     match result {
         Ok(id) => {
@@ -96,7 +101,7 @@ pub(super) fn submit(
                 submitted_at: submitted_at_rfc3339(),
                 backend: "windows-pdfium".into(),
                 system_job_id: Some(id.to_string()),
-                tracking_supported: false,
+                tracking_supported: true,
             })
         }
         Err(error) => {

@@ -119,6 +119,8 @@ PrintBridge 可以作为工位、门店或仓库终端上的本地代理，定�
 
 这适合“系统产生任务，指定终端自动打印”的场景，例如生产标签、仓库面单、拣货单、收银小票等。
 
+桌面端和 Headless 支持[系统作业追踪与只读设备状态查询](./docs/printbridge-technical.md#打印追踪与设备状态)。直连和远程详细回调默认关闭。
+
 ## 原始打印指令
 
 PrintBridge 支持原始打印指令（Raw Commands）。业务系统可以自己生成 ESC/POS、TSPL、ZPL、EPL、PCL、PostScript 等设备指令，PrintBridge 只负责把 bytes 原样提交到系统打印队列。

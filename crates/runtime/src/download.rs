@@ -48,15 +48,15 @@ async fn download_to_path(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(limits.download_timeout_seconds))
         .build()
-        .map_err(DownloadError::Request)?;
+        .map_err(|e| DownloadError::Request(e.without_url()))?;
 
     let response = client
         .get(url)
         .send()
         .await
-        .map_err(DownloadError::Request)?
+        .map_err(|e| DownloadError::Request(e.without_url()))?
         .error_for_status()
-        .map_err(DownloadError::Request)?;
+        .map_err(|e| DownloadError::Request(e.without_url()))?;
     if response
         .content_length()
         .is_some_and(|length| length > max_bytes)
@@ -71,8 +71,9 @@ async fn download_to_path(
     // Content-Length 可能不存在或不准确，所以还要在流式下载时
     // 再次执行字节限制，并在失败时删除残留文件。
     while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|error| cleanup_download(&path, DownloadError::Request(error)))?;
+        let chunk = chunk.map_err(|error| {
+            cleanup_download(&path, DownloadError::Request(error.without_url()))
+        })?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > max_bytes {
             return Err(cleanup_download(&path, DownloadError::FileTooLarge));
@@ -198,9 +199,12 @@ mod tests {
             write_response(stream, "404 Not Found", Some(9), b"not found");
         });
 
-        let result = download_to_temp(&server.url(), &limits(1)).await;
-
-        assert!(matches!(result, Err(DownloadError::Request(_))));
+        let url = format!("{}?signature=NEVER_LOG", server.url());
+        let error = download_to_temp(&url, &limits(1)).await.unwrap_err();
+        assert!(!format!("{error:?} {error}").contains("NEVER_LOG"));
+        assert!(
+            matches!(error, DownloadError::Request(e) if e.url().is_none() && e.status().unwrap().as_u16()==404)
+        );
     }
 
     #[tokio::test]

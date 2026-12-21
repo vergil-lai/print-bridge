@@ -648,7 +648,7 @@ raw 任务格式：
 }
 ```
 
-远程任务使用和 WebSocket 相同的打印字段。`job_id` 是远程去重键；已经记录过的 `job_id` 会被忽略，不会重复进入打印队列。
+远程任务使用和 WebSocket 相同的打印字段。Agent 按 API 地址、Agent 标识和 `job_id` 去重。不同服务可以使用相同的任务号。升级前无法确认来源的旧任务会保留防重记录，其待发回调暂停投递，请先核对原服务的任务记录。
 
 ### 状态上报
 
@@ -725,3 +725,84 @@ Windows 桌面 Agent 通过独立工作进程加载随包的 `pdfium.dll`，按�
 Windows 默认由 PDFium 直接绘制到打印机设备上下文（HDC）。如某台打印机出现乱码、内容缺失或空白，请在桌面端「设置」的「打印兼容模式」中选择该打印机，勾选「以图像方式打印 PDF」并保存。该设置按 Windows 打印队列名称保存，不改变默认打印机。任务使用实际目标打印机对应的设置，包括转换为 PDF 的文件和校准页。图像模式按打印分辨率分块渲染，可能增加耗时和内存占用。取消勾选并保存即可恢复 HDC。RAW 打印不受影响。
 
 macOS 和 Linux 打印依赖系统 CUPS 命令行工具：`lpstat`、`lpoptions` 和 `lp`。PrintBridge 不会自动安装 CUPS 或打印机驱动；如果系统缺少这些命令，CLI 和 Agent 会返回明确错误，提示先安装或启用 CUPS。
+
+## 打印追踪与设备状态
+
+ERP 应将“已提交”与“作业完成”分开保存。缺纸、断线、超时、回执不确定和重启都不会让 Agent 自动重印。补纸后继续查看同一 `attempt_id`。人工补打前请先核对队列和实际单据。
+
+### 启用与查询
+
+桌面设置中的“追踪系统打印任务”默认开启，远程设置中的详细上报默认关闭。两项设置分别对应 `printing.track_jobs` 和 `printing.report_job_status`。保存设置后生效。任务历史展示作业号、来源、时间和可用的进度，选择一行查看该次尝试的记录。页数可能缺失，不能根据页数推断实际纸张数。
+
+在“打印机状态与直连设置”中选择已安装的队列，输入设备地址，测试后保存。绑定操作立即生效。未绑定时“刷新状态”只查询系统队列。直连仅在测试或刷新时读取设备，无需打印任务。Headless 通过本地 IPC 使用同样的操作，设备命令要求 Agent 正在运行。
+
+```sh
+print-bridge monitor tracking --enabled true --report false
+print-bridge monitor inspect "Label-A"
+print-bridge monitor bind "Label-A" ipps://printer.local:631/ipp/print --test
+print-bridge monitor bind "Label-A" ipps://printer.local:631/ipp/print
+print-bridge monitor status "Label-A"
+print-bridge monitor events 882abb11-da7d-4f67-bcfa-055dc4ef1e87
+print-bridge monitor disable "Label-A"
+```
+
+- IPP 使用 `ipp://host:631/ipp/print`。IPPS 校验证书，可加 `--username 用户名 --secret-file /私有目录/password`。仅 IPPS 支持 Basic 认证。请按设备实际路径配置。
+- SNMP v2c 使用 `print-bridge monitor bind "Label-A" snmp://printer.local:161 --secret-file /私有目录/community`。必须显式设置只读 community。SNMP v2c 在网络上明文传输，仅适合可信网络。只读 HR Printer 状态、错误位和 Printer-MIB 告警，不发送 SET。达到查询上限或告警字段不完整时，`alerts_incomplete:warning` 表示可能还有未显示的告警。
+- 凭证与地址保存在配置旁的本机私有文件 `printer-links.json`，不进入配置迁移包。文件含明文凭证，请限制服务账号和目录权限。解绑删除对应记录。测试不保存。网页和远程任务均不能配置探测地址。不会向 RAW、USB 或 9100 端口发送探测字节。
+- `system` 与 `device` 是两个快照。Agent 在线、队列接受作业、设备可达和设备工作状态独立。超时只代表本次不可达，认证和证书问题不能判定关机。相同设备与凭证共享短期缓存，成功通常缓存 5 秒，失败退避 15 秒。过期值带 `stale` 和原采集时间。设备告警如 `paper_out:error`、`media_low:warning` 不能改变任何任务的状态。
+
+### 证据与边界
+
+| 来源 | 作业级依据 | 限制 |
+| --- | --- | --- |
+| Windows PDFium HDC、Bitmap 和 RAW | 匹配提交令牌的队列作业，通知及 GetJobW。PRINTED 可确认系统完成 | COMPLETE 仅表示数据已发送。删除、错误、队列空闲均不能证明完成 |
+| macOS、Linux CUPS | lp 返回的队列和编号，向 libcups 默认调度器查询 IPP 作业属性 | `lp` 启动后异常退出且无法确认提交时标记 `uncertain`。历史被清理或令牌不可核实时保守停止。queued-in-device 只表示转交设备 |
+| 直连 IPP、IPPS、SNMP v2c | 仅设备状态 | 当前驱动未提供可信的设备作业映射，`device_job_confirmation=false`。不按同号、文档名、时间或页数猜测 |
+
+`submission` 表示回执，取值为 pending、submitted、rejected、uncertain。只有 Windows 的完整结束回执或 lp 成功才确认提交。缺失最终回执时，有可信系统编号仍可继续观察。`tracking` 取 active、unsupported 或 stopped。常规轮询间隔 2 秒，最多跟踪 30 分钟。连续丢失或超时后记录 unknown，保留已知回执。重启只恢复未到期且能核对队列、系统编号和随机提交令牌的观察。旧历史缺失的证据保留为空。`submitted_at`、`tracking_ended_at` 和 `completed_at` 分别表示提交、追踪结束和报告完成的时间。
+
+### 对接示例
+
+WebSocket 建立后先发送 `{"type":"subscribe_job_tracking","request_id":"sub-1","enabled":true}`，收到 `job_tracking_subscription` 确认后再提交。仅该连接接受的任务可收到 `type=job_tracking`。字段与下方回调一致，将 `event` 换成 `type`，本地 `device_id` 为空。传 false 取消订阅。旧版 `job_status`、ping/pong 和提交语义不变。独立 JS SDK 可后续增加订阅方法、类型及按序去重，无需修改原状态枚举。
+
+远程 GET 拉取方式不变。旧版 POST `event=status` 的 accepted、success、failed 语义不变，success 仅确认提交。uncertain 时保留最后已知回执，旧端应凭 job_id 查本机历史并核对队列，不要自动重新发单。打开 `print-bridge monitor tracking --report true` 后，仅远程来源额外向原 API 发送以下 POST。沿用现有认证。校准页、本机任务和设备采样均不发送。
+
+```json
+{
+  "event": "job_status",
+  "schema_version": 1,
+  "event_id": "b55328b6-10dc-4de3-820d-b2249ab86103",
+  "device_id": "agent-01",
+  "printer_id": "Label-A",
+  "request_id": "req-15",
+  "batch_id": null,
+  "job_id": "order-1024",
+  "attempt_id": "882abb11-da7d-4f67-bcfa-055dc4ef1e87",
+  "seq": 6,
+  "system_job_id": "72",
+  "backend": "windows-pdfium",
+  "submission": "submitted",
+  "status": "blocked",
+  "confirmation": "spooler",
+  "source": "windows_spooler",
+  "tracking": "active",
+  "stale": false,
+  "reasons": [
+    "paper_out"
+  ],
+  "total_pages": 3,
+  "printed_pages": null,
+  "outcome": null,
+  "observed_at": "2026-12-21T07:30:00Z",
+  "occurred_at": "2026-12-21T07:30:00Z",
+  "submitted_at": "2026-12-21T07:29:58Z",
+  "tracking_ended_at": null,
+  "completed_at": null
+}
+```
+
+- 正常完成可依次收到 queued → preparing → submitted → printing → completed。短作业可跳过中间阶段。系统编号刚返回时可能再次收到 preparing。
+- 缺纸恢复可依次收到 printing → blocked（paper_out）→ printing → blocked → printing → completed。保留每次变化。仅作业级证据可触发 blocked。
+- 回执丢失可收到 preparing → unknown（uncertain）。如果随后获得可靠的系统完成证据，status 可更新为 completed，submission 仍保留 uncertain。outcome 为 warnings 或 errors 时可能部分输出。系统报告完成也不能保证纸面正确。
+
+`device_id` 是 Agent 标识，`printer_id` 是本机队列名。每个批量子任务有独立 attempt_id。接收方按 event_id 幂等写入，按 attempt_id 和递增 seq 更新当前状态，重复或旧事件仍返回 2xx。重试使用同一事件 ID。详细回调单独持久化并按远程重试上限投递。达到上限后停止该事件。切换 API 地址或 Agent 标识不会把原有待发记录转给新目标。清空历史后，已清除的任务不会重新出现在列表中。运行中的追踪、网页订阅和待发回调继续处理，完成追踪后释放临时记录。参见[远程任务示例](../examples/remote-task/README.md)。

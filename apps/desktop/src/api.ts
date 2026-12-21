@@ -1,6 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AgentConfig,
+  DeviceAction,
+  DeviceReport,
+  JobEvent,
   CliIntegrationStatus,
   DoctorReport,
   ExportConfigOptions,
@@ -88,8 +91,11 @@ export function getTaskHistory(): Promise<TaskHistoryJob[]> {
 }
 
 /** 读取指定任务的历史事件。 */
-export function getTaskHistoryEvents(jobId: string): Promise<TaskHistoryEvent[]> {
-  return invoke<TaskHistoryEvent[]>('get_task_history_events', { jobId });
+export function getTaskHistoryEvents(
+  jobId: string,
+  attemptId?: string,
+): Promise<TaskHistoryEvent[]> {
+  return invoke<TaskHistoryEvent[]>('get_task_history_events', { jobId, attemptId });
 }
 
 /** 清空本地任务历史。 */
@@ -110,4 +116,11 @@ export function fetchPapers(printerName: string): Promise<PaperInfo[]> {
 /** 使用当前默认打印设置提交一张测试校准页。 */
 export function printTestPage(config: AgentConfig): Promise<void> {
   return invoke<void>('print_test', { config });
+}
+
+export function printerStatus(printerName: string, action: DeviceAction) {
+  return invoke<DeviceReport>('printer_status', { printerName, action });
+}
+export function trackingEvents(attemptId: string) {
+  return invoke<JobEvent[]>('tracking_events', { attemptId });
 }

@@ -280,11 +280,12 @@ pub async fn get_task_history(
 /// 返回指定任务的历史状态事件给 Tauri 前端。
 #[tauri::command]
 pub async fn get_task_history_events(
+    attempt_id: Option<String>,
     job_id: String,
     service: State<'_, Arc<CommandService>>,
 ) -> Result<Vec<TaskHistoryEvent>, CommandError> {
     match service
-        .execute(Command::GetTaskHistoryEvents { job_id })
+        .execute(Command::GetTaskHistoryEvents { job_id, attempt_id })
         .await?
     {
         CommandResult::TaskHistoryEvents(events) => Ok(events),
@@ -583,4 +584,27 @@ mod tests {
 
         assert!(state.logs.lock().await.recent().is_empty());
     }
+}
+
+/// Local desktop-only printer status and binding controls.
+#[tauri::command]
+pub async fn printer_status(
+    state: State<'_, AgentState>,
+    printer_name: String,
+    action: print_bridge_core::tracking::DeviceAction,
+) -> Result<print_bridge_core::tracking::DeviceReport, String> {
+    print_bridge_runtime::devices::manage(&state, printer_name, action).await
+}
+/// Read the selected attempt's history without mixing repeated business identifiers.
+#[tauri::command]
+pub fn tracking_events(
+    state: State<'_, AgentState>,
+    attempt_id: String,
+) -> Result<Vec<print_bridge_core::tracking::JobEvent>, String> {
+    state
+        .task_history
+        .as_ref()
+        .ok_or("history unavailable")?
+        .observations(&attempt_id)
+        .map_err(|e| e.to_string())
 }

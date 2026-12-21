@@ -1,9 +1,9 @@
 use super::{
     common_label_papers, cups_media_option, paper_name, resolve_paper_for_print,
     submitted_at_rfc3339, PaperInfo, PrintBackend, PrintError, PrintOptions, PrintResult,
-    PrintSubmission, PrintTrackingOutcome, PrinterInfo, PrinterMediaTypeInfo, PrinterTrayInfo,
-    RawPrintOptions,
+    PrintSubmission, PrinterInfo, PrinterMediaTypeInfo, PrinterTrayInfo, RawPrintOptions,
 };
+use print_bridge_core::tracking::{Probe, SubmitContext};
 use std::{collections::HashMap, io::Write, path::Path, process::Command};
 
 /// 基于 CUPS 命令行工具的打印后端。
@@ -103,119 +103,133 @@ impl PrintBackend for CupsPrintBackend {
 
     /// 使用明确的份数和介质设置把 PDF 发送给 CUPS。
     fn print_pdf(&self, path: &Path, options: &PrintOptions) -> PrintResult<PrintSubmission> {
+        self.submit_pdf(
+            path,
+            options,
+            &SubmitContext {
+                attempt_id: "calibration",
+                started: &|_| {},
+            },
+        )
+    }
+    fn submit_pdf(
+        &self,
+        path: &Path,
+        options: &PrintOptions,
+        ctx: &SubmitContext<'_>,
+    ) -> PrintResult<PrintSubmission> {
         ensure_printer_exists(self, &options.printer_name)?;
         let paper = resolve_print_paper(self, options)?;
 
         let copies = options.copies.max(1).to_string();
         let media = format!("media={}", cups_media_option(&paper));
-        let output = Command::new("lp")
-            .arg("-d")
-            .arg(&options.printer_name)
-            .arg("-n")
-            .arg(copies)
-            .arg("-o")
-            .arg(media)
-            .arg(path)
-            .output()
-            .map_err(|error| command_error("lp", error.to_string()))?;
-
-        if output.status.success() {
-            let system_job_id = parse_lp_job_id(&String::from_utf8_lossy(&output.stdout));
-            let tracking_supported = system_job_id.is_some();
-            Ok(PrintSubmission {
-                submitted_at: submitted_at_rfc3339(),
-                backend: self.backend_name().to_string(),
-                system_job_id,
-                tracking_supported,
-            })
-        } else {
-            Err(command_error(
-                "lp",
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ))
-        }
+        run_lp(
+            &options.printer_name,
+            &["-n", &copies, "-o", &media],
+            path,
+            self.backend_name(),
+            ctx,
+        )
     }
 
     /// 使用 CUPS raw 模式把原始打印指令提交给打印机。
     fn print_raw(&self, data: &[u8], options: &RawPrintOptions) -> PrintResult<PrintSubmission> {
+        self.submit_raw(
+            data,
+            options,
+            &SubmitContext {
+                attempt_id: "raw",
+                started: &|_| {},
+            },
+        )
+    }
+    fn submit_raw(
+        &self,
+        data: &[u8],
+        options: &RawPrintOptions,
+        ctx: &SubmitContext<'_>,
+    ) -> PrintResult<PrintSubmission> {
         ensure_printer_exists(self, &options.printer_name)?;
         let path = temp_raw_path();
         write_raw_temp_file(&path, data)?;
 
-        let output = Command::new("lp")
-            .arg("-d")
-            .arg(&options.printer_name)
-            .arg("-o")
-            .arg("raw")
-            .arg(&path)
-            .output()
-            .map_err(|error| command_error("lp", error.to_string()));
+        let result = run_lp(
+            &options.printer_name,
+            &["-o", "raw"],
+            &path,
+            self.raw_backend_name(),
+            ctx,
+        );
         let _ = std::fs::remove_file(&path);
-        let output = output?;
+        result
+    }
 
-        if output.status.success() {
-            let system_job_id = parse_lp_job_id(&String::from_utf8_lossy(&output.stdout));
-            let tracking_supported = system_job_id.is_some();
-            Ok(PrintSubmission {
-                submitted_at: submitted_at_rfc3339(),
-                backend: self.raw_backend_name().to_string(),
-                system_job_id,
-                tracking_supported,
-            })
+    fn backend_id(&self, raw: bool) -> &'static str {
+        if raw {
+            self.raw_backend_name()
         } else {
-            Err(command_error(
-                "lp",
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ))
+            self.backend_name()
         }
     }
-
-    fn track_submission(
-        &self,
-        submission: &PrintSubmission,
-        _options: &PrintOptions,
-    ) -> PrintTrackingOutcome {
-        track_cups_submission(submission)
-    }
-
-    fn track_raw_submission(
-        &self,
-        submission: &PrintSubmission,
-        _options: &RawPrintOptions,
-    ) -> PrintTrackingOutcome {
-        track_cups_submission(submission)
+    fn observe_job(&self, queue: &str, id: &str, attempt: &str) -> Probe {
+        super::cups_query::job(queue, id, attempt)
     }
 }
 
-fn track_cups_submission(submission: &PrintSubmission) -> PrintTrackingOutcome {
-    let Some(job_id) = submission.system_job_id.as_deref() else {
-        return PrintTrackingOutcome::Unknown {
-            message: "CUPS did not expose a print job id".to_string(),
-        };
-    };
+/// Both file and RAW use the same receipt rules. A child lost after spawn may have submitted.
+fn run_lp(
+    printer: &str,
+    args: &[&str],
+    path: &Path,
+    backend: &str,
+    ctx: &SubmitContext<'_>,
+) -> PrintResult<PrintSubmission> {
+    let child = Command::new("lp")
+        .env("LC_ALL", "C")
+        .arg("-t")
+        .arg(format!("PrintBridge-{}", ctx.attempt_id))
+        .arg("-d")
+        .arg(printer)
+        .args(args)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| command_error("lp", e.to_string()))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|e| PrintError::Uncertain {
+            system_job_id: None,
+            stage: "cups_receipt",
+            reason: e.to_string(),
+        })?;
+    lp_receipt(output, backend, ctx)
+}
 
-    match Command::new("lpstat")
-        .args(["-W", "completed", "-o"])
-        .output()
-    {
-        Ok(output) if output.status.success() => {
-            if completed_jobs_contains_job(&String::from_utf8_lossy(&output.stdout), job_id) {
-                PrintTrackingOutcome::Completed {
-                    message: "CUPS reports the print job as completed".to_string(),
-                }
-            } else {
-                PrintTrackingOutcome::Unknown {
-                    message: "CUPS job status was no longer available".to_string(),
-                }
-            }
-        }
-        Ok(output) => PrintTrackingOutcome::Unknown {
-            message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        },
-        Err(error) => PrintTrackingOutcome::Unknown {
-            message: error.to_string(),
-        },
+fn lp_receipt(
+    output: std::process::Output,
+    backend: &str,
+    ctx: &SubmitContext<'_>,
+) -> PrintResult<PrintSubmission> {
+    let system_job_id = parse_lp_job_id(&String::from_utf8_lossy(&output.stdout));
+    if let Some(id) = &system_job_id {
+        (ctx.started)(id.clone());
     }
+    if !output.status.success() {
+        // lp may have created and sent the job before losing the scheduler's final reply.
+        return Err(PrintError::Uncertain {
+            system_job_id,
+            stage: "cups_receipt",
+            reason: "lp did not confirm submission".into(),
+        });
+    }
+    Ok(PrintSubmission {
+        submitted_at: submitted_at_rfc3339(),
+        backend: backend.into(),
+        tracking_supported: system_job_id.is_some(),
+        system_job_id,
+    })
 }
 
 fn temp_raw_path() -> std::path::PathBuf {
@@ -236,14 +250,6 @@ fn parse_lp_job_id(output: &str) -> Option<String> {
         .split_once("request id is ")
         .and_then(|(_, request)| request.split_whitespace().next())
         .map(|part| part.trim_end_matches('.').to_string())
-}
-
-fn completed_jobs_contains_job(output: &str, job_id: &str) -> bool {
-    output.lines().any(|line| {
-        line.split_whitespace()
-            .next()
-            .is_some_and(|token| token.trim_end_matches('.') == job_id)
-    })
 }
 
 /// 把 `lpstat -e` 输出解析为打印机摘要。
@@ -639,11 +645,37 @@ fn read_lpoptions(printer_name: &str) -> PrintResult<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_port, completed_jobs_contains_job, parse_default_destination, parse_lp_job_id,
-        parse_lpoptions_dpi, parse_lpoptions_media_types, parse_lpoptions_papers,
-        parse_lpoptions_trays, parse_lpstat_destinations, parse_lpstat_devices, CupsPrintBackend,
+        classify_port, parse_default_destination, parse_lp_job_id, parse_lpoptions_dpi,
+        parse_lpoptions_media_types, parse_lpoptions_papers, parse_lpoptions_trays,
+        parse_lpstat_destinations, parse_lpstat_devices, CupsPrintBackend,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn lost_lp_receipt_is_uncertain_even_without_a_job_number() {
+        use super::*;
+        use std::os::unix::process::ExitStatusExt;
+        for (out, expected) in [("", None), ("request id is Label-A-72", Some("Label-A-72"))] {
+            let output = std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: out.as_bytes().to_vec(),
+                stderr: b"private /tmp/job.pdf".to_vec(),
+            };
+            let error = lp_receipt(
+                output,
+                "cups",
+                &SubmitContext {
+                    attempt_id: "a",
+                    started: &|_| {},
+                },
+            )
+            .unwrap_err();
+            assert!(!error.to_string().contains("private"));
+            assert!(
+                matches!(error,PrintError::Uncertain{system_job_id,stage:"cups_receipt",..} if system_job_id.as_deref()==expected)
+            );
+        }
+    }
 
     #[test]
     fn backend_names_follow_platform_variant() {
@@ -748,19 +780,6 @@ mod tests {
             Some("label-printer-123")
         );
         assert_eq!(parse_lp_job_id("lp output without id"), None);
-    }
-
-    #[test]
-    fn completed_jobs_match_exact_job_tokens() {
-        let output = "\
-Printer-10 user 1024 Mon Jul  6 00:00:00 2026
-Printer-123 user 1024 Mon Jul  6 00:00:00 2026
-Printer-2. user 1024 Mon Jul  6 00:00:00 2026
-";
-
-        assert!(!completed_jobs_contains_job(output, "Printer-1"));
-        assert!(completed_jobs_contains_job(output, "Printer-10"));
-        assert!(completed_jobs_contains_job(output, "Printer-2"));
     }
 
     #[test]

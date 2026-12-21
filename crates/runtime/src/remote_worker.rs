@@ -97,6 +97,7 @@ pub async fn poll_once(
         .as_ref()
         .ok_or(RemoteWorkerError::MissingStore)?;
     let now = now_string();
+    let target = crate::tracking::destination(&config);
     let tasks = client.fetch_tasks(&config).await?;
     let mut outcome = PollOutcome {
         received: tasks.len(),
@@ -107,7 +108,17 @@ pub async fn poll_once(
         match task {
             RemoteTask::Print { request_id, job } => {
                 validate_remote_job(state, &job).await?;
-                if enqueue_remote_job(state, store, &now, request_id, None, job).await? {
+                if enqueue_remote_job(
+                    state,
+                    store,
+                    &target,
+                    &now,
+                    request_id,
+                    config.device_id.as_deref(),
+                    job,
+                )
+                .await?
+                {
                     outcome.enqueued += 1;
                 } else {
                     outcome.duplicated += 1;
@@ -121,7 +132,8 @@ pub async fn poll_once(
                 let mut new_jobs = Vec::new();
                 for job in jobs {
                     validate_remote_job(state, &job).await?;
-                    if record_remote_job(store, &now, &request_id, Some(&batch_id), &job)? {
+                    if record_remote_job(store, &target, &now, &request_id, Some(&batch_id), &job)?
+                    {
                         new_jobs.push(job);
                     } else {
                         outcome.duplicated += 1;
@@ -129,11 +141,13 @@ pub async fn poll_once(
                 }
                 if !new_jobs.is_empty() {
                     outcome.enqueued += new_jobs.len();
-                    state
-                        .queue
-                        .lock()
-                        .await
-                        .accept_remote_batch(request_id, batch_id, new_jobs)?;
+                    state.queue.lock().await.accept_remote_batch(
+                        request_id,
+                        batch_id,
+                        new_jobs,
+                        &target,
+                        config.device_id.as_deref(),
+                    )?;
                     state.queue_notify.notify_one();
                 }
             }
@@ -166,10 +180,18 @@ pub async fn report_pending_once(
         .as_ref()
         .ok_or(RemoteWorkerError::MissingStore)?;
     let now = now_string();
-    let events = store.pending_status_events(&now, 20)?;
+    if let Some(history) = &state.task_history {
+        if let Err(e) = history.compensate(store) {
+            log::warn!("receipt reconciliation: {e}");
+        }
+    }
+    let events = store.pending_at(&now, 20, Some(&crate::tracking::destination(&config)))?;
     let mut outcome = ReportOutcome::default();
 
     for event in events {
+        if state.config.read().await.remote != config {
+            break;
+        }
         match client.report_status(&config, &event).await {
             Ok(()) => {
                 store.mark_delivered(&event.event_id, &now)?;
@@ -199,12 +221,13 @@ pub async fn report_pending_once(
 async fn enqueue_remote_job(
     state: &AgentState,
     store: &RemoteStore,
+    target: &str,
     now: &str,
     request_id: String,
-    batch_id: Option<String>,
+    device_id: Option<&str>,
     job: PrintJobInput,
 ) -> Result<bool, RemoteWorkerError> {
-    if !record_remote_job(store, now, &request_id, batch_id.as_deref(), &job)? {
+    if !record_remote_job(store, target, now, &request_id, None, &job)? {
         return Ok(false);
     }
 
@@ -212,24 +235,28 @@ async fn enqueue_remote_job(
         .queue
         .lock()
         .await
-        .accept_remote_job(request_id, job)?;
+        .accept_remote_job(request_id, job, target, device_id)?;
     state.queue_notify.notify_one();
     Ok(true)
 }
 
 fn record_remote_job(
     store: &RemoteStore,
+    target: &str,
     now: &str,
     request_id: &str,
     batch_id: Option<&str>,
     job: &PrintJobInput,
 ) -> Result<bool, RemoteWorkerError> {
-    Ok(store.record_job_if_new(&NewRemoteJob {
-        request_id,
-        batch_id,
-        job_id: &job.job_id,
-        first_seen_at: now,
-    })?)
+    Ok(store.record_job_at(
+        &NewRemoteJob {
+            request_id,
+            batch_id,
+            job_id: &job.job_id,
+            first_seen_at: now,
+        },
+        Some(target),
+    )?)
 }
 
 fn is_configuration_error<T>(result: &Result<T, RemoteWorkerError>) -> bool {

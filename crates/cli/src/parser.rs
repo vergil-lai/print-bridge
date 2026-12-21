@@ -24,6 +24,11 @@ enum CliCommand {
     Status,
     Config(ConfigArgs),
     Printer(PrinterArgs),
+    /// Local queue tracking and opt-in read-only device diagnostics.
+    Monitor {
+        #[command(subcommand)]
+        command: MonitorCommand,
+    },
     Paper(PaperArgs),
     Origin(OriginArgs),
     Remote(RemoteArgs),
@@ -165,6 +170,116 @@ struct AppArgs {
 #[derive(Debug, Subcommand)]
 enum AppCommand {
     Language { language: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum MonitorCommand {
+    Status {
+        printer: String,
+    },
+    Inspect {
+        printer: String,
+    },
+    Disable {
+        printer: String,
+    },
+    /// Configure a local read-only endpoint. SNMPv2c sends the community in clear text.
+    Bind {
+        printer: String,
+        endpoint: String,
+        #[arg(long, default_value = "")]
+        username: String,
+        #[arg(long)]
+        secret_file: Option<PathBuf>,
+        #[arg(long)]
+        test: bool,
+    },
+    Tracking {
+        #[arg(long,action=clap::ArgAction::Set)]
+        enabled: Option<bool>,
+        #[arg(long,action=clap::ArgAction::Set)]
+        report: Option<bool>,
+    },
+    Events {
+        attempt_id: String,
+    },
+}
+
+/// Online-only device management; credentials never appear in argv or command output.
+async fn monitor(
+    command: MonitorCommand,
+    service: &CommandService,
+) -> Result<String, CommandError> {
+    use print_bridge_core::tracking::{DeviceAction, Link};
+    let (printer_name, action) = match command {
+        MonitorCommand::Status { printer } => (printer, DeviceAction::Refresh {}),
+        MonitorCommand::Inspect { printer } => (printer, DeviceAction::Inspect {}),
+        MonitorCommand::Disable { printer } => (printer, DeviceAction::Disable {}),
+        MonitorCommand::Events { attempt_id } => {
+            return result_json(
+                service
+                    .execute(Command::TrackingEvents { attempt_id })
+                    .await?,
+            )
+        }
+        MonitorCommand::Tracking { enabled, report } => {
+            let mut cfg = get_config(service).await?;
+            if let Some(v) = enabled {
+                cfg.printing.track_jobs = v;
+            }
+            if let Some(v) = report {
+                cfg.printing.report_job_status = v;
+            }
+            let result = json(
+                &serde_json::json!({"track_jobs":cfg.printing.track_jobs,"report_job_status":cfg.printing.report_job_status}),
+            )?;
+            if enabled.is_some() || report.is_some() {
+                save_config(service, cfg).await?;
+            }
+            return Ok(result);
+        }
+        MonitorCommand::Bind {
+            printer,
+            endpoint,
+            username,
+            secret_file,
+            test,
+        } => {
+            let secret = secret_file
+                .map(std::fs::read_to_string)
+                .transpose()
+                .map_err(|_| {
+                    CommandError::new(
+                        CommandErrorKind::InvalidInput,
+                        "cannot read device credential",
+                    )
+                })?
+                .unwrap_or_default()
+                .trim_end_matches(['\n', '\r'])
+                .to_owned();
+            let link = Link {
+                endpoint,
+                username,
+                secret,
+            };
+            (
+                printer,
+                if test {
+                    DeviceAction::Test { link }
+                } else {
+                    DeviceAction::Save { link }
+                },
+            )
+        }
+    };
+    result_json(
+        service
+            .execute(Command::Device {
+                printer_name,
+                action,
+            })
+            .await?,
+    )
 }
 
 #[derive(Debug, Args)]
@@ -355,6 +470,7 @@ async fn execute(
     match command {
         CliCommand::Status => result_json(service.execute(Command::Status).await?),
         CliCommand::Config(args) => config(args, service, interaction).await,
+        CliCommand::Monitor { command } => monitor(command, service).await,
         CliCommand::Printer(args) => printer(args, service).await,
         CliCommand::Paper(args) => paper(args, service).await,
         CliCommand::Origin(args) => origin(args, service).await,
@@ -765,7 +881,10 @@ async fn task(args: TaskArgs, service: &CommandService) -> Result<String, Comman
         None => match args.job_id {
             Some(job_id) => result_json(
                 service
-                    .execute(Command::GetTaskHistoryEvents { job_id })
+                    .execute(Command::GetTaskHistoryEvents {
+                        job_id,
+                        attempt_id: None,
+                    })
                     .await?,
             ),
             None => result_json(service.execute(Command::GetTaskHistory).await?),

@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 type RuntimeTasks = (
+    JoinHandle<()>,
     JoinHandle<Result<(), server::ServerError>>,
     JoinHandle<()>,
     JoinHandle<()>,
@@ -69,7 +70,7 @@ impl AgentRuntime {
         }
 
         let (listen_addr, listener) = server::bind_listener(&config).await?;
-        let shutdown = CancellationToken::new();
+        let shutdown = self.state.monitor.stop.clone();
         let command_executor =
             Arc::new(RuntimeCommandExecutor::new(self.state.clone(), listen_addr));
         let ipc_task = ipc::bind_and_spawn(
@@ -82,6 +83,8 @@ impl AgentRuntime {
             listener,
             shutdown.child_token(),
         ));
+        crate::tracking::recover(&self.state);
+        let tracking_task = tokio::spawn(crate::tracking::run(self.state.clone()));
         let queue_task = tokio::spawn(queue::run_worker_until(
             self.state.clone(),
             shutdown.child_token(),
@@ -95,7 +98,13 @@ impl AgentRuntime {
             state: self.state,
             listen_addr,
             shutdown,
-            tasks: tokio::sync::Mutex::new(Some((server_task, queue_task, remote_task, ipc_task))),
+            tasks: tokio::sync::Mutex::new(Some((
+                tracking_task,
+                server_task,
+                queue_task,
+                remote_task,
+                ipc_task,
+            ))),
         })
     }
 }
@@ -122,10 +131,12 @@ impl AgentHandle {
     /// 通知所有后台任务停止并等待清理完成。
     pub async fn shutdown(&self) -> Result<(), RuntimeError> {
         self.shutdown.cancel();
-        let Some((server_task, queue_task, remote_task, ipc_task)) = self.tasks.lock().await.take()
+        let Some((tracking_task, server_task, queue_task, remote_task, ipc_task)) =
+            self.tasks.lock().await.take()
         else {
             return Ok(());
         };
+        tracking_task.await?;
         queue_task.await?;
         remote_task.await?;
         ipc_task.await??;

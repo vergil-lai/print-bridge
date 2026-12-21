@@ -127,6 +127,8 @@ pub fn run() {
             commands::clear_task_history,
             commands::run_doctor,
             commands::export_diagnostic_report,
+            commands::printer_status,
+            commands::tracking_events,
             commands::list_printers,
             commands::list_papers,
             commands::is_debug_build,

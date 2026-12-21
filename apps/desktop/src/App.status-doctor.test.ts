@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({
   getCliIntegrationStatus: vi.fn(),
   getTaskHistory: vi.fn(),
   getTaskHistoryEvents: vi.fn(),
+  trackingEvents: vi.fn(),
   importConfigFile: vi.fn(),
   isDebugBuild: vi.fn(),
   installCliIntegration: vi.fn(),
@@ -107,6 +108,39 @@ describe('App integration', () => {
       command_path: '/usr/bin/print-bridge',
       path_ready: true,
     });
+  });
+
+  it('keeps diagnostics tied to the selected attempt when a business ID is reused', async () => {
+    const row = {
+      job_id: 'order',
+      source: 'remote',
+      current_status: 'failed',
+      updated_at: '2026-01-01',
+    };
+    const event = { event_id: 'detail', attempt_id: 'retry', status: 'failed' };
+    api.getTaskHistory.mockResolvedValue([
+      { ...row, tracking: null },
+      { ...row, tracking: event },
+    ]);
+    api.trackingEvents.mockResolvedValue([event]);
+    api.getTaskHistoryEvents
+      .mockResolvedValueOnce([{ id: 1, status: 'failed', message: 'download failed (HTTP 403)' }])
+      .mockResolvedValueOnce([{ id: 2, status: 'failed', message: 'legacy only' }]);
+    const wrapper = mountApp(true);
+    await flushPromises();
+    const rows = wrapper.findAll('.cursor-pointer').filter((r) => r.text().includes('order'));
+    expect(rows).toHaveLength(2);
+    await rows[1].trigger('click');
+    await flushPromises();
+    expect(api.getTaskHistoryEvents).toHaveBeenCalledWith('order', 'retry');
+    expect(api.trackingEvents).toHaveBeenCalledWith('retry');
+    expect(wrapper.text()).toContain('download failed (HTTP 403)');
+    await rows[0].trigger('click');
+    await flushPromises();
+    expect(api.getTaskHistoryEvents).toHaveBeenLastCalledWith('order', undefined);
+    expect(wrapper.text()).toContain('legacy only');
+    expect(wrapper.text()).not.toContain('download failed');
+    wrapper.unmount();
   });
 
   it('does not show Windows compatibility settings without a Windows config', async () => {

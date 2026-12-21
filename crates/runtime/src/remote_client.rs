@@ -32,12 +32,33 @@ pub enum RemoteClientError {
 impl Default for RemoteClient {
     fn default() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("HTTP client"),
         }
     }
 }
 
 impl RemoteClient {
+    /// Send only the serialized allowlisted outbox entry, with the same authentication.
+    pub(crate) async fn report_detail(
+        &self,
+        cfg: &RemoteConfig,
+        body: String,
+    ) -> Result<(), RemoteClientError> {
+        let response = with_common_headers(self.client.post(endpoint_url(cfg)?), cfg, false)
+            .timeout(std::time::Duration::from_secs(5))
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(RemoteClientError::HttpStatus(response.status().as_u16()));
+        }
+        Ok(())
+    }
+
     /// 从远程任务服务拉取待处理任务。
     pub async fn fetch_tasks(
         &self,
@@ -137,7 +158,12 @@ impl<'a> StatusReportBody<'a> {
             batch_id: event.batch_id.as_deref(),
             job_id: &event.job_id,
             status: event.status.as_str(),
-            message: event.message.as_deref(),
+            // Pending events from older versions may contain a URL or a driver error.
+            message: if event.status == crate::remote_store::RemoteReportStatus::Failed {
+                Some("print failed")
+            } else {
+                event.message.as_deref()
+            },
             occurred_at: &event.occurred_at,
             device_id: configured_value(config.device_id.as_deref()),
             device_name: configured_value(config.device_name.as_deref()),
@@ -199,4 +225,28 @@ fn with_common_headers(
 
 fn configured_value(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+#[test]
+fn legacy_failure_does_not_forward_sensitive_pending_errors() {
+    use crate::remote_store::{RemoteDeliveryState, RemoteReportStatus};
+    let event = RemoteStatusEvent {
+        event_id: "event".into(),
+        job_id: "job".into(),
+        request_id: "req".into(),
+        batch_id: None,
+        status: RemoteReportStatus::Failed,
+        message: Some(
+            "download failed for https://printer.invalid/?sig=PRIVATE /tmp/order.pdf".into(),
+        ),
+        occurred_at: "t".into(),
+        delivery_state: RemoteDeliveryState::Pending,
+        retry_count: 0,
+        next_retry_at: "t".into(),
+        last_error: None,
+    };
+    let cfg = crate::config::AgentConfig::default();
+    let body = serde_json::to_value(StatusReportBody::new(&cfg.remote, &event)).unwrap();
+    assert_eq!(body["message"], "print failed");
+    assert!(!body.to_string().contains("PRIVATE"));
 }

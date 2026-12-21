@@ -1,3 +1,4 @@
+pub use crate::tracking::destination;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{path::Path, sync::Mutex};
 use uuid::Uuid;
@@ -90,12 +91,27 @@ impl RemoteStore {
 
     /// 记录远程任务并返回是否为首次出现。
     pub fn record_job_if_new(&self, job: &NewRemoteJob<'_>) -> rusqlite::Result<bool> {
+        self.record_job_at(job, None)
+    }
+    /// Bind the dedup record to the original destination at acceptance.
+    pub(crate) fn record_job_at(
+        &self,
+        job: &NewRemoteJob<'_>,
+        target: Option<&str>,
+    ) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().expect("remote store mutex poisoned");
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO remote_jobs (
-                job_id, request_id, batch_id, status, first_seen_at, updated_at
-            ) VALUES (?1, ?2, ?3, 'queued', ?4, ?4)",
-            params![job.job_id, job.request_id, job.batch_id, job.first_seen_at],
+                job_id, request_id, batch_id, status, first_seen_at, updated_at,target
+            ) SELECT ?1,?2,?3,'queued',?4,?4,?5
+             WHERE NOT EXISTS (SELECT 1 FROM remote_jobs WHERE target='' AND job_id=?1)",
+            params![
+                job.job_id,
+                job.request_id,
+                job.batch_id,
+                job.first_seen_at,
+                target.unwrap_or_default()
+            ],
         )?;
 
         Ok(inserted == 1)
@@ -106,13 +122,21 @@ impl RemoteStore {
         &self,
         event: &NewRemoteStatusEvent<'_>,
     ) -> rusqlite::Result<Option<RemoteStatusEvent>> {
+        self.insert_status_at(event, "")
+    }
+
+    pub fn insert_status_at(
+        &self,
+        event: &NewRemoteStatusEvent<'_>,
+        target: &str,
+    ) -> rusqlite::Result<Option<RemoteStatusEvent>> {
         let event_id = Uuid::new_v4().to_string();
         let conn = self.conn.lock().expect("remote store mutex poisoned");
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO remote_status_events (
                 event_id, job_id, request_id, batch_id, status, message, occurred_at,
-                delivery_state, delivered_at, retry_count, next_retry_at, last_error
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', NULL, 0, ?8, NULL)",
+                delivery_state, delivered_at, retry_count, next_retry_at, last_error, target
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', NULL, 0, ?8, NULL, ?9)",
             params![
                 event_id,
                 event.job_id,
@@ -121,7 +145,8 @@ impl RemoteStore {
                 event.status.as_str(),
                 event.message,
                 event.occurred_at,
-                event.next_retry_at
+                event.next_retry_at,
+                target
             ],
         )?;
 
@@ -138,17 +163,26 @@ impl RemoteStore {
         now: &str,
         limit: u32,
     ) -> rusqlite::Result<Vec<RemoteStatusEvent>> {
+        self.pending_at(now, limit, None)
+    }
+    /// Filter before LIMIT so a previous destination cannot starve the current service.
+    pub(crate) fn pending_at(
+        &self,
+        now: &str,
+        limit: u32,
+        target: Option<&str>,
+    ) -> rusqlite::Result<Vec<RemoteStatusEvent>> {
         let conn = self.conn.lock().expect("remote store mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT
                 event_id, job_id, request_id, batch_id, status, message, occurred_at,
                 delivery_state, retry_count, next_retry_at, last_error
             FROM remote_status_events
-            WHERE delivery_state = 'pending' AND next_retry_at <= ?1
+            WHERE delivery_state = 'pending' AND next_retry_at <= ?1 AND (?3 IS NULL OR target=?3)
             ORDER BY occurred_at ASC, event_id ASC
             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![now, limit], Self::row_to_status_event)?;
+        let rows = stmt.query_map(params![now, limit, target], Self::row_to_status_event)?;
 
         rows.collect()
     }
@@ -217,18 +251,44 @@ impl RemoteStore {
     }
 
     fn initialize_schema(&self) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().expect("remote store mutex poisoned");
-        conn.execute_batch(
+        let mut db = self.conn.lock().expect("remote store mutex poisoned");
+        let tx = db.transaction()?;
+        // Empty target quarantines pre-upgrade events. Never infer their owner from today's config.
+        let legacy = tx
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_jobs'")?
+            .exists([])?
+            && !tx
+                .prepare(
+                    "SELECT 1 FROM pragma_table_info('remote_status_events') WHERE name='target'",
+                )?
+                .exists([])?;
+        if legacy {
+            if !tx
+                .prepare("SELECT 1 FROM pragma_table_info('remote_jobs') WHERE name='target'")?
+                .exists([])?
+            {
+                tx.execute("ALTER TABLE remote_jobs ADD COLUMN target TEXT", [])?;
+            }
+            tx.execute_batch("
+                ALTER TABLE remote_jobs RENAME TO previous_remote_jobs;
+                DROP INDEX IF EXISTS idx_remote_status_events_job_status;
+                ALTER TABLE remote_status_events ADD COLUMN target TEXT NOT NULL DEFAULT '';
+                UPDATE remote_status_events SET target=COALESCE(
+                  (SELECT target FROM previous_remote_jobs WHERE job_id=remote_status_events.job_id),'');
+            ")?;
+        }
+        tx.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS remote_jobs (
-                job_id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
                 request_id TEXT NOT NULL,
                 batch_id TEXT NULL,
                 status TEXT NOT NULL,
                 first_seen_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                target TEXT NOT NULL,
+                PRIMARY KEY(target,job_id)
             );
-
             CREATE TABLE IF NOT EXISTS remote_status_events (
                 event_id TEXT PRIMARY KEY,
                 job_id TEXT NOT NULL,
@@ -241,17 +301,23 @@ impl RemoteStore {
                 delivered_at TEXT NULL,
                 retry_count INTEGER NOT NULL DEFAULT 0,
                 next_retry_at TEXT NOT NULL,
-                last_error TEXT NULL
+                last_error TEXT NULL,
+                target TEXT NOT NULL DEFAULT ''
             );
-
             CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_status_events_job_status
-            ON remote_status_events (job_id, status);
-
+                ON remote_status_events (target, job_id, status);
             CREATE INDEX IF NOT EXISTS idx_remote_status_events_pending
-            ON remote_status_events (delivery_state, next_retry_at);
-            ",
+                ON remote_status_events (delivery_state, next_retry_at);
+        ",
         )?;
-        Ok(())
+        if legacy {
+            tx.execute_batch("
+                INSERT INTO remote_jobs SELECT job_id,request_id,batch_id,status,first_seen_at,updated_at,
+                    COALESCE(target,'') FROM previous_remote_jobs;
+                DROP TABLE previous_remote_jobs;
+            ")?;
+        }
+        tx.commit()
     }
 
     fn find_status_event_locked(
@@ -326,6 +392,48 @@ impl RemoteDeliveryState {
             "delivered" => Ok(Self::Delivered),
             "abandoned" => Ok(Self::Abandoned),
             _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_never_assigns_unknown_events_to_the_current_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("
+          CREATE TABLE remote_jobs(job_id TEXT PRIMARY KEY,request_id TEXT,batch_id TEXT,status TEXT,first_seen_at TEXT,updated_at TEXT);
+          CREATE TABLE remote_status_events(event_id TEXT PRIMARY KEY,job_id TEXT,request_id TEXT,batch_id TEXT,status TEXT,message TEXT,occurred_at TEXT,delivery_state TEXT,delivered_at TEXT,retry_count INTEGER,next_retry_at TEXT,last_error TEXT);
+          CREATE UNIQUE INDEX idx_remote_status_events_job_status ON remote_status_events(job_id,status);
+          INSERT INTO remote_jobs VALUES('old','r',NULL,'queued','t','t');
+          INSERT INTO remote_status_events VALUES('e','old','r',NULL,'success',NULL,'t','pending',NULL,0,'0',NULL);
+        ").unwrap();
+        drop(db);
+        for service in ["a", "b"] {
+            let store = RemoteStore::open(&path).unwrap();
+            assert!(store
+                .pending_at("9999", 10, Some(service))
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                store.pending_status_events("9999", 10).unwrap()[0].event_id,
+                "e"
+            );
+            assert!(!store
+                .record_job_at(
+                    &NewRemoteJob {
+                        job_id: "old",
+                        request_id: "r",
+                        batch_id: None,
+                        first_seen_at: "t"
+                    },
+                    Some(service)
+                )
+                .unwrap());
         }
     }
 }

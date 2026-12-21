@@ -281,6 +281,8 @@ impl PrintJobInput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClientMessage {
+    #[serde(rename = "subscribe_job_tracking")]
+    SubscribeJobTracking { request_id: String, enabled: bool },
     #[serde(rename = "ping")]
     Ping { time: i64 },
     #[serde(rename = "get_printers_list")]
@@ -310,6 +312,13 @@ pub enum ClientMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ServerMessage {
+    #[serde(rename = "job_tracking_subscription")]
+    TrackingSubscription { request_id: String, enabled: bool },
+    #[serde(rename = "job_tracking")]
+    JobTracking {
+        #[serde(flatten)]
+        event: Box<crate::tracking::JobEvent>,
+    },
     #[serde(rename = "pong")]
     Pong { time: i64, agent_status: String },
     #[serde(rename = "printers_list")]

@@ -38,7 +38,10 @@ if ($method === 'GET') {
 
 if ($method === 'POST') {
     $report = json_decode(file_get_contents('php://input') ?: 'null', true);
-    error_log('PrintBridge status report: ' . json_encode($report, JSON_UNESCAPED_SLASHES));
+    $fields = ($report['event'] ?? '') === 'job_status'
+        ? ['attempt_id', 'event_id', 'seq', 'status', 'reasons']
+        : ['job_id', 'status'];
+    error_log(json_encode(array_intersect_key((array) $report, array_flip($fields))));
     http_response_code(204);
     exit;
 }

@@ -5,6 +5,10 @@ const token = 'dev-token';
 const fileUrl =
   'https://raw.githubusercontent.com/vergil-lai/print-bridge-jssdk/main/examples/assets/printbridge-a4-sample.pdf';
 
+// Use a transaction and a unique event_id index in production.
+const seen = new Set();
+const lastSeq = new Map();
+
 const server = createServer(async (request, response) => {
   if (request.url !== '/print-task') {
     sendJson(response, 404, { error: 'not_found' });
@@ -35,7 +39,20 @@ const server = createServer(async (request, response) => {
 
   if (request.method === 'POST') {
     const report = await readJson(request);
-    console.log('PrintBridge status report:', report);
+    if (report.event === 'job_status') {
+      const { event_id, attempt_id, seq, status, reasons } = report;
+      if (!event_id || !attempt_id || !Number.isSafeInteger(seq) || seq < 1) {
+        sendJson(response, 400, { error: 'invalid_tracking_event' });
+        return;
+      }
+      if (!seen.has(event_id) && seq > (lastSeq.get(attempt_id) ?? 0)) {
+        seen.add(event_id);
+        lastSeq.set(attempt_id, seq);
+        console.log('Job progress', { attempt_id, seq, status, reasons });
+      }
+    } else {
+      console.log('PrintBridge status report', report.job_id, report.status);
+    }
     response.writeHead(204);
     response.end();
     return;
@@ -46,7 +63,6 @@ const server = createServer(async (request, response) => {
 
 server.listen(port, '127.0.0.1', () => {
   console.log(`Remote task example listening on http://127.0.0.1:${port}/print-task`);
-  console.log(`Bearer token: ${token}`);
 });
 
 function handleConnectionTest(request, response) {

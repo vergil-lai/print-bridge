@@ -12,12 +12,21 @@ pub enum Command {
     GetConfig,
     SaveConfig(AgentConfig),
     ListPrinters,
+    Device {
+        printer_name: String,
+        action: print_bridge_core::tracking::DeviceAction,
+    },
+    TrackingEvents {
+        attempt_id: String,
+    },
     ListPapers {
         printer_name: String,
     },
     GetLogs,
     GetTaskHistory,
     GetTaskHistoryEvents {
+        #[serde(default)]
+        attempt_id: Option<String>,
         job_id: String,
     },
     ClearTaskHistory,
@@ -54,7 +63,9 @@ impl Command {
     /// 返回命令对运行中 Agent 的依赖策略。
     pub fn policy(&self) -> CommandPolicy {
         match self {
-            Self::GetLogs
+            Self::Device { .. }
+            | Self::TrackingEvents { .. }
+            | Self::GetLogs
             | Self::TestRemoteConnection { .. }
             | Self::TestPrint { .. }
             | Self::Status => CommandPolicy::OnlineOnly,

@@ -127,6 +127,10 @@ pub struct SecurityConfig {
 /// 打印任务未提供覆盖项时使用的默认打印设置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrintingConfig {
+    #[serde(default = "default_tracking", skip_serializing_if = "enabled")]
+    pub track_jobs: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub report_job_status: bool,
     pub default_printer: Option<String>,
     pub default_paper: Option<EffectivePaper>,
     pub default_copies: u16,
@@ -134,6 +138,19 @@ pub struct PrintingConfig {
     #[cfg(windows)]
     #[serde(default)]
     pub bitmap_printers: Vec<String>,
+}
+
+/// Observe system jobs locally unless disabled explicitly.
+fn default_tracking() -> bool {
+    true
+}
+/// Omit tracking flags when the legacy wire defaults apply.
+fn enabled(value: &bool) -> bool {
+    *value
+}
+/// Omit opt-in reporting unless explicitly enabled.
+fn disabled(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(windows)]
@@ -221,6 +238,8 @@ impl Default for AgentConfig {
                 allowed_ips: default_allowed_ips(),
             },
             printing: PrintingConfig {
+                track_jobs: true,
+                report_job_status: false,
                 default_printer: None,
                 default_paper: None,
                 default_copies: 1,
@@ -290,6 +309,7 @@ mod tests {
         let old =
             serde_json::json!({"default_printer":"A","default_paper":null,"default_copies":1});
         let printing: PrintingConfig = serde_json::from_value(old.clone()).unwrap();
+        assert!(printing.track_jobs && !printing.report_job_status);
         #[cfg(not(windows))]
         assert_eq!(serde_json::to_value(printing).unwrap(), old);
         #[cfg(windows)]

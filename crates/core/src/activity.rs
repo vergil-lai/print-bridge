@@ -62,7 +62,7 @@ impl TaskHistoryStatus {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Submitted | Self::Completed | Self::Failed | Self::Unknown | Self::Cancelled
+            Self::Completed | Self::Failed | Self::Unknown | Self::Cancelled
         )
     }
 }
@@ -112,6 +112,8 @@ pub struct TaskHistoryJob {
     pub created_at: String,
     pub updated_at: String,
     pub finished_at: Option<String>,
+    #[serde(default)]
+    pub tracking: Option<crate::tracking::JobEvent>,
 }
 
 /// 任务历史中的单个状态事件。

@@ -5,6 +5,10 @@ pub use print_bridge_core::printing::{
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod cups;
+#[cfg(unix)]
+mod cups_query;
+#[cfg(unix)]
+pub(crate) use cups_query::queue_snapshot;
 pub mod diagnostics;
 #[cfg(any(test, windows))]
 #[path = "windows/layout.rs"]
@@ -17,6 +21,11 @@ mod paper;
 mod transport;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::watch::{early_watch, queue_snapshot};
+#[cfg(any(test, windows))]
+#[path = "windows/status.rs"]
+mod spool;
 #[cfg(any(test, target_os = "windows"))]
 mod windows_buffer;
 #[cfg(windows)]

@@ -31,6 +31,7 @@ import {
   getCliIntegrationStatus,
   getTaskHistory,
   getTaskHistoryEvents,
+  trackingEvents,
   importConfigFile,
   isDebugBuild,
   installCliIntegration,
@@ -48,6 +49,7 @@ import type {
   ImportPreview,
   PaperInfo,
   PrinterInfo,
+  JobEvent,
   TaskHistoryEvent,
   TaskHistoryJob,
   TaskHistorySource,
@@ -89,6 +91,8 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import DeviceStatus from '@/components/DeviceStatus.vue';
+import TrackingSummary from '@/components/TrackingSummary.vue';
 import PrinterCompatibility from '@/components/PrinterCompatibility.vue';
 import CliIntegrationRow from '@/components/CliIntegrationRow.vue';
 import StatusDoctorSheet from '@/components/StatusDoctorSheet.vue';
@@ -133,6 +137,10 @@ const printers = ref<PrinterInfo[]>([]);
 const papers = ref<PaperInfo[]>([]);
 const taskHistory = ref<TaskHistoryJob[]>([]);
 const selectedTaskJobId = ref<string | null>(null);
+const observations = ref<JobEvent[]>([]);
+function taskKey(item: TaskHistoryJob) {
+  return item.tracking?.attempt_id ?? `legacy/${item.job_id}`;
+}
 const selectedTaskEvents = ref<TaskHistoryEvent[]>([]);
 const themeMode = ref<ThemeMode>(readThemeMode());
 const originDraft = ref('');
@@ -277,12 +285,21 @@ const selectedPaper = computed({
 });
 /** 当前选中的任务摘要。 */
 const selectedTask = computed(
-  () => taskHistory.value.find((item) => item.job_id === selectedTaskJobId.value) ?? null,
+  () => taskHistory.value.find((item) => taskKey(item) === selectedTaskJobId.value) ?? null,
 );
 
 /** 当前设置的 UI 语言。 */
 const currentLanguage = computed(() => config.value?.app.language ?? DEFAULT_APP_CONFIG.language);
 
+watch(activeTab, (tab, _, onCleanup) => {
+  if (tab !== 'logs') return;
+  void refreshTaskHistory();
+  const timer = window.setInterval(() => {
+    if (!loadingTaskHistory.value && !confirmingClearTaskHistory.value && !document.hidden)
+      void refreshTaskHistory();
+  }, 5000);
+  onCleanup(() => window.clearInterval(timer));
+});
 watch(currentLanguage, (language) => setI18nLocale(language), { immediate: true });
 
 /** 确保加载后的配置始终有可用的默认纸张对象。 */
@@ -301,6 +318,8 @@ function normalizeConfig(value: AgentConfig): AgentConfig {
       allowed_ips: normalizeAllowedIps(value.security.allowed_ips ?? []),
     },
     printing: {
+      track_jobs: true,
+      report_job_status: false,
       ...value.printing,
       default_paper: value.printing.default_paper ?? { ...DEFAULT_PAPER },
     },
@@ -731,12 +750,15 @@ async function refreshTaskHistory(): Promise<void> {
     taskHistory.value = nextTaskHistory;
     errorMessage.value = '';
     if (selectedTaskJobId.value) {
-      const stillExists = taskHistory.value.some((item) => item.job_id === selectedTaskJobId.value);
+      const stillExists = taskHistory.value.some(
+        (item) => taskKey(item) === selectedTaskJobId.value,
+      );
       if (stillExists) {
         await selectTask(selectedTaskJobId.value);
       } else {
         selectedTaskJobId.value = null;
         selectedTaskEvents.value = [];
+        observations.value = [];
       }
     }
   } catch (error) {
@@ -750,23 +772,31 @@ async function refreshTaskHistory(): Promise<void> {
 }
 
 /** 读取单个任务的状态事件。 */
-async function selectTask(jobId: string): Promise<void> {
+async function selectTask(key: string): Promise<void> {
   const requestId = ++taskEventsRequestId;
-  selectedTaskJobId.value = jobId;
+  selectedTaskJobId.value = key;
   selectedTaskEvents.value = [];
+  observations.value = [];
   loadingTaskEvents.value = true;
 
   try {
-    const nextEvents = await getTaskHistoryEvents(jobId);
-    if (requestId !== taskEventsRequestId || selectedTaskJobId.value !== jobId) return;
+    const task = selectedTask.value;
+    if (!task) return;
+    const attempt = task.tracking?.attempt_id;
+    const [detail, nextEvents] = await Promise.all([
+      attempt ? trackingEvents(attempt) : [],
+      getTaskHistoryEvents(task.job_id, attempt),
+    ]);
+    if (requestId !== taskEventsRequestId || selectedTaskJobId.value !== key) return;
 
+    observations.value = detail;
     selectedTaskEvents.value = nextEvents;
     errorMessage.value = '';
   } catch (error) {
-    if (requestId !== taskEventsRequestId || selectedTaskJobId.value !== jobId) return;
+    if (requestId !== taskEventsRequestId || selectedTaskJobId.value !== key) return;
     errorMessage.value = error instanceof Error ? error.message : t('taskStatusLoadFailed');
   } finally {
-    if (requestId === taskEventsRequestId && selectedTaskJobId.value === jobId) {
+    if (requestId === taskEventsRequestId && selectedTaskJobId.value === key) {
       loadingTaskEvents.value = false;
     }
   }
@@ -792,6 +822,7 @@ async function handleClearTaskHistory(): Promise<void> {
     taskHistory.value = [];
     selectedTaskJobId.value = null;
     selectedTaskEvents.value = [];
+    observations.value = [];
     confirmingClearTaskHistory.value = false;
     successMessage.value = t('taskHistoryCleared');
   } catch (error) {
@@ -1381,6 +1412,12 @@ onBeforeUnmount(() => {
 
               <Separator />
 
+              <div class="flex items-center justify-between gap-3">
+                <Label for="track-jobs">{{ t('monitor.track') }}</Label
+                ><Switch id="track-jobs" v-model="config.printing.track_jobs" />
+              </div>
+              <DeviceStatus :printers="printers" :default-printer="selectedPrinter" />
+              <Separator />
               <template v-if="config.printing.bitmap_printers">
                 <PrinterCompatibility
                   v-model="config.printing.bitmap_printers"
@@ -1499,6 +1536,10 @@ onBeforeUnmount(() => {
               <div class="flex items-center justify-between gap-3">
                 <Label for="remote-enabled">{{ t('enableRemoteTasks') }}</Label>
                 <Switch id="remote-enabled" v-model="config.remote.enabled" />
+              </div>
+              <div class="flex items-center justify-between gap-3">
+                <Label for="detail-report">{{ t('monitor.report') }}</Label
+                ><Switch id="detail-report" v-model="config.printing.report_job_status" />
               </div>
               <div class="grid gap-2 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
                 <div class="grid min-w-0 gap-2">
@@ -1819,17 +1860,21 @@ onBeforeUnmount(() => {
                     <TableRow
                       v-for="entry in taskHistory"
                       v-else
-                      :key="entry.job_id"
+                      :key="taskKey(entry)"
                       class="cursor-pointer"
-                      :class="{ 'bg-muted/60': selectedTaskJobId === entry.job_id }"
-                      @click="selectTask(entry.job_id)"
+                      :class="{ 'bg-muted/60': selectedTaskJobId === taskKey(entry) }"
+                      @click="selectTask(taskKey(entry))"
                     >
                       <TableCell class="whitespace-nowrap text-muted-foreground">
                         {{ formatDateTime(entry.updated_at) }}
                       </TableCell>
                       <TableCell>
                         <Badge variant="outline">
-                          {{ taskStatusLabel(entry.current_status) }}
+                          {{
+                            entry.tracking
+                              ? t('monitor.' + entry.tracking.status)
+                              : taskStatusLabel(entry.current_status)
+                          }}
                         </Badge>
                       </TableCell>
                       <TableCell class="whitespace-nowrap text-muted-foreground">
@@ -1842,7 +1887,10 @@ onBeforeUnmount(() => {
                         {{ entry.printer_name ?? '-' }}
                       </TableCell>
                       <TableCell class="min-w-[180px] whitespace-normal wrap-anywhere">
-                        {{ entry.current_message ?? '-' }}
+                        <TrackingSummary v-if="entry.tracking" :event="entry.tracking" /><template
+                          v-else
+                          >{{ entry.current_message ?? '-' }}</template
+                        >
                       </TableCell>
                     </TableRow>
                   </TableBody>
@@ -1871,6 +1919,22 @@ onBeforeUnmount(() => {
                     class="px-3 py-8 text-sm text-muted-foreground"
                   >
                     {{ t('loadingStatus') }}
+                  </div>
+                  <div v-else-if="observations.length" class="grid gap-3 p-3">
+                    <p
+                      v-for="failure in selectedTaskEvents.filter(
+                        (e) => e.status === 'failed' && e.message,
+                      )"
+                      :key="failure.id"
+                      class="break-words text-destructive"
+                    >
+                      {{ failure.message }}
+                    </p>
+                    <TrackingSummary
+                      v-for="event in observations"
+                      :key="event.event_id"
+                      :event="event"
+                    />
                   </div>
                   <div
                     v-else-if="selectedTaskEvents.length === 0"

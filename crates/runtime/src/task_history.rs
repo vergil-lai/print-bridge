@@ -1,3 +1,4 @@
+use crate::tracking::Attempt;
 use rusqlite::{params, Connection};
 use std::{
     path::Path,
@@ -55,8 +56,28 @@ impl TaskHistoryStore {
 
     /// 记录任务状态事件，并同步更新任务摘要。
     pub fn record_event(&self, event: &NewTaskHistoryEvent<'_>) -> rusqlite::Result<()> {
+        self.record_for(None, event)
+    }
+
+    /// Key new jobs by submission attempt, keeping the legacy API for old records.
+    pub(crate) fn record_for(
+        &self,
+        attempt: Option<&str>,
+        event: &NewTaskHistoryEvent<'_>,
+    ) -> rusqlite::Result<()> {
+        let key = attempt
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("legacy/{}", event.job_id));
         let mut conn = self.lock_conn()?;
         let transaction = conn.transaction()?;
+        if attempt.is_some()
+            && event.status != TaskHistoryStatus::Queued
+            && !transaction
+                .prepare("SELECT 1 FROM task_history_jobs WHERE row_key=?1 AND hidden=0")?
+                .exists([&key])?
+        {
+            return Ok(());
+        }
         let finished_at = if event.status.is_terminal() {
             Some(event.occurred_at)
         } else {
@@ -65,22 +86,23 @@ impl TaskHistoryStore {
 
         transaction.execute(
             "INSERT INTO task_history_events (
-                job_id, status, message, occurred_at
-            ) VALUES (?1, ?2, ?3, ?4)",
+                job_id, status, message, occurred_at, attempt_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 event.job_id,
                 event.status.as_str(),
                 event.message,
-                event.occurred_at
+                event.occurred_at,
+                attempt
             ],
         )?;
 
         transaction.execute(
             "INSERT INTO task_history_jobs (
                 job_id, request_id, batch_id, source, current_status, current_message,
-                printer_name, paper_name, copies, created_at, updated_at, finished_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)
-            ON CONFLICT(job_id) DO UPDATE SET
+                printer_name, paper_name, copies, created_at, updated_at, finished_at, row_key
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)
+            ON CONFLICT(row_key) DO UPDATE SET
                 request_id = COALESCE(excluded.request_id, task_history_jobs.request_id),
                 batch_id = COALESCE(excluded.batch_id, task_history_jobs.batch_id),
                 source = excluded.source,
@@ -90,7 +112,7 @@ impl TaskHistoryStore {
                 paper_name = COALESCE(excluded.paper_name, task_history_jobs.paper_name),
                 copies = COALESCE(excluded.copies, task_history_jobs.copies),
                 updated_at = excluded.updated_at,
-                finished_at = COALESCE(excluded.finished_at, task_history_jobs.finished_at)",
+                finished_at = CASE WHEN task_history_jobs.observing=1 THEN NULL ELSE COALESCE(excluded.finished_at, task_history_jobs.finished_at) END",
             params![
                 event.job_id,
                 event.request_id,
@@ -102,7 +124,7 @@ impl TaskHistoryStore {
                 event.paper_name,
                 event.copies,
                 event.occurred_at,
-                finished_at,
+                finished_at,key,
             ],
         )?;
 
@@ -115,8 +137,8 @@ impl TaskHistoryStore {
         let mut stmt = conn.prepare(
             "SELECT
                 job_id, request_id, batch_id, source, current_status, current_message,
-                printer_name, paper_name, copies, created_at, updated_at, finished_at
-            FROM task_history_jobs
+                printer_name, paper_name, copies, created_at, updated_at, finished_at, tracking_json
+            FROM task_history_jobs WHERE hidden=0
             ORDER BY updated_at DESC, job_id DESC
             LIMIT ?1",
         )?;
@@ -127,14 +149,24 @@ impl TaskHistoryStore {
 
     /// 读取指定任务的所有状态事件。
     pub fn events_for_job(&self, job_id: &str) -> rusqlite::Result<Vec<TaskHistoryEvent>> {
+        self.events_for_attempt(job_id, None)
+    }
+
+    pub fn events_for_attempt(
+        &self,
+        job_id: &str,
+        attempt_id: Option<&str>,
+    ) -> rusqlite::Result<Vec<TaskHistoryEvent>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, job_id, status, message, occurred_at
             FROM task_history_events
-            WHERE job_id = ?1
+            WHERE job_id = ?1 AND attempt_id IS COALESCE(?2,
+                CASE WHEN NOT EXISTS (SELECT 1 FROM task_history_jobs WHERE row_key='legacy/' || ?1)
+                THEN (SELECT attempt_id FROM task_history_events WHERE job_id=?1 ORDER BY id DESC LIMIT 1) END)
             ORDER BY occurred_at ASC, id ASC",
         )?;
-        let rows = stmt.query_map(params![job_id], Self::row_to_event)?;
+        let rows = stmt.query_map(params![job_id, attempt_id], Self::row_to_event)?;
 
         rows.collect()
     }
@@ -144,12 +176,21 @@ impl TaskHistoryStore {
         let mut conn = self.lock_conn()?;
         let transaction = conn.transaction()?;
         transaction.execute("DELETE FROM task_history_events", [])?;
-        transaction.execute("DELETE FROM task_history_jobs", [])?;
+        // Keep only the live tracking checkpoint until the last observation. Delivery is independent.
+        // A queued row can be cleared between the legacy receipt and its first tracking event.
+        transaction.execute("DELETE FROM task_history_jobs WHERE observing=0 AND NOT
+            (tracking_seq=0 AND current_status='queued' AND row_key NOT LIKE 'legacy/%' AND hidden=0)", [])?;
+        transaction.execute(
+            "UPDATE task_history_jobs SET hidden=1,current_message=NULL",
+            [],
+        )?;
+        transaction.execute("DELETE FROM job_observations", [])?;
         transaction.commit()
     }
 
     fn initialize_schema(&self) -> rusqlite::Result<()> {
-        let conn = self.lock_conn()?;
+        let mut db = self.lock_conn()?;
+        let conn = db.transaction()?;
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS task_history_jobs (
@@ -182,6 +223,219 @@ impl TaskHistoryStore {
             ON task_history_events (job_id, occurred_at);
             ",
         )?;
+        if !conn
+            .prepare("SELECT 1 FROM pragma_table_info('task_history_jobs') WHERE name='row_key'")?
+            .exists([])?
+        {
+            conn.execute_batch("
+            ALTER TABLE task_history_jobs RENAME COLUMN job_id TO row_key;
+            ALTER TABLE task_history_jobs ADD COLUMN job_id TEXT;
+            UPDATE task_history_jobs SET job_id=row_key;
+            UPDATE task_history_jobs SET row_key=CAST(row_key AS BLOB);
+            UPDATE task_history_jobs SET row_key='legacy/'||job_id, finished_at=CASE WHEN current_status='submitted' THEN NULL ELSE finished_at END;
+            ALTER TABLE task_history_jobs ADD COLUMN tracking_json TEXT;
+            ALTER TABLE task_history_jobs ADD COLUMN tracking_seq INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE task_history_jobs ADD COLUMN observing INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE task_history_events ADD COLUMN attempt_id TEXT;
+            ")?;
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_attempt_active ON task_history_jobs(observing);
+            CREATE TABLE IF NOT EXISTS submission_receipts(
+              attempt_id TEXT PRIMARY KEY,job_id TEXT NOT NULL,request_id TEXT NOT NULL,batch_id TEXT,success INTEGER NOT NULL,occurred_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS job_observations(
+                attempt_id TEXT NOT NULL, seq INTEGER NOT NULL, detail TEXT NOT NULL,PRIMARY KEY(attempt_id,seq));
+            CREATE TABLE IF NOT EXISTS job_outbox(
+              event_id TEXT PRIMARY KEY, target TEXT NOT NULL, attempt_id TEXT NOT NULL, seq INTEGER NOT NULL,
+              payload TEXT NOT NULL, retries INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0,
+              UNIQUE(attempt_id,seq));
+            CREATE INDEX IF NOT EXISTS idx_job_outbox_due ON job_outbox(target,due);")?;
+        if !conn
+            .prepare("SELECT 1 FROM pragma_table_info('task_history_jobs') WHERE name='hidden'")?
+            .exists([])?
+        {
+            conn.execute(
+                "ALTER TABLE task_history_jobs ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !conn
+            .prepare("SELECT 1 FROM pragma_table_info('submission_receipts') WHERE name='target'")?
+            .exists([])?
+        {
+            conn.execute(
+                "ALTER TABLE submission_receipts ADD COLUMN target TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        conn.commit()
+    }
+
+    /// Store the observation and callback atomically. An update cannot resurrect cleared history.
+    pub(crate) fn save_attempt(&self, a: &Attempt, report: bool) -> rusqlite::Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let e = &a.event;
+        let finished = e
+            .tracking_ended_at
+            .as_deref()
+            .filter(|_| e.tracking != print_bridge_core::tracking::Tracking::Unsupported);
+        let serialized = serde_json::to_string(a).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let changed=tx.execute("UPDATE task_history_jobs SET tracking_json=?1,tracking_seq=?2,observing=?3,updated_at=?4,finished_at=?5 WHERE row_key=?6 AND tracking_seq<?2",
+            params![serialized,e.seq as i64,a.active(),e.occurred_at,finished,e.attempt_id])?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        use print_bridge_core::tracking::Submission;
+        if a.remote
+            && matches!(e.submission, Submission::Submitted | Submission::Rejected)
+            && e.confirmation == print_bridge_core::tracking::Confirmation::Agent
+            && !e.stale
+            && matches!(
+                e.observation.status,
+                print_bridge_core::tracking::Progress::Submitted
+                    | print_bridge_core::tracking::Progress::Failed
+            )
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO submission_receipts VALUES (?,?,?,?,?,?,?)",
+                params![
+                    e.attempt_id,
+                    e.job_id,
+                    e.request_id,
+                    e.batch_id,
+                    e.submission == Submission::Submitted,
+                    e.occurred_at,
+                    a.receipt_target
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO job_observations SELECT ?1,?2,?3 WHERE EXISTS (SELECT 1 FROM task_history_jobs WHERE row_key=?1 AND hidden=0)",
+            params![
+                e.attempt_id,
+                e.seq as i64,
+                serde_json::to_string(e).map_err(|_| rusqlite::Error::InvalidQuery)?
+            ],
+        )?;
+        if let Some(target) = a.target.as_ref().filter(|_| report && a.remote) {
+            tx.execute(
+                "INSERT INTO job_outbox(event_id,target,attempt_id,seq,payload) VALUES (?,?,?,?,?)",
+                params![
+                    e.event_id,
+                    target,
+                    e.attempt_id,
+                    e.seq as i64,
+                    a.payload("job_status").to_string()
+                ],
+            )?;
+        }
+        if !a.active() {
+            tx.execute(
+                "DELETE FROM task_history_jobs WHERE row_key=? AND hidden=1",
+                [&e.attempt_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Reconcile across the two independent SQLite databases. The legacy unique index makes replay safe.
+    pub(crate) fn compensate(
+        &self,
+        store: &crate::remote_store::RemoteStore,
+    ) -> rusqlite::Result<()> {
+        use crate::remote_store::{NewRemoteStatusEvent, RemoteReportStatus};
+        let conn = self.lock_conn()?;
+        let mut stmt=conn.prepare("SELECT attempt_id,job_id,request_id,batch_id,success,occurred_at,target FROM submission_receipts LIMIT 64")?;
+        let mut rows = stmt.query([])?;
+        let mut done = Vec::<String>::new();
+        while let Some(row) = rows.next()? {
+            let time: String = row.get(5)?;
+            store.insert_status_at(
+                &NewRemoteStatusEvent {
+                    job_id: &row.get::<_, String>(1)?,
+                    request_id: &row.get::<_, String>(2)?,
+                    batch_id: row.get::<_, Option<String>>(3)?.as_deref(),
+                    status: if row.get::<_, bool>(4)? {
+                        RemoteReportStatus::Success
+                    } else {
+                        RemoteReportStatus::Failed
+                    },
+                    message: None,
+                    occurred_at: &time,
+                    next_retry_at: &time,
+                },
+                &row.get::<_, String>(6)?,
+            )?;
+            done.push(row.get(0)?);
+        }
+        drop(rows);
+        for id in done {
+            conn.execute("DELETE FROM submission_receipts WHERE attempt_id=?", [id])?;
+        }
+        Ok(())
+    }
+
+    /// Local history is scoped to a single submission, not a reused business ID.
+    pub fn observations(
+        &self,
+        id: &str,
+    ) -> rusqlite::Result<Vec<print_bridge_core::tracking::JobEvent>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT detail FROM job_observations WHERE attempt_id=? ORDER BY seq DESC LIMIT 500",
+        )?;
+        let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+        rows.map(|s| serde_json::from_str(&s?).map_err(|_| rusqlite::Error::InvalidQuery))
+            .collect()
+    }
+
+    /// Startup recovery never requeues the original document.
+    pub(crate) fn unfinished(&self) -> rusqlite::Result<Vec<Attempt>> {
+        let conn = self.lock_conn()?;
+        let mut stmt=conn.prepare("SELECT tracking_json FROM task_history_jobs WHERE observing=1 ORDER BY rowid LIMIT 512")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|s| serde_json::from_str(&s?).map_err(|_| rusqlite::Error::InvalidQuery))
+            .collect()
+    }
+
+    /// Only one due event per attempt may be in flight.
+    pub(crate) fn pending_details(
+        &self,
+        target: &str,
+        now: i64,
+    ) -> rusqlite::Result<Vec<(String, String)>> {
+        let conn = self.lock_conn()?;
+        let mut stmt=conn.prepare("SELECT event_id,payload FROM job_outbox o WHERE target=? AND due<=? AND NOT EXISTS
+           (SELECT 1 FROM job_outbox p WHERE p.attempt_id=o.attempt_id AND p.seq<o.seq) ORDER BY rowid LIMIT 16")?;
+        let rows = stmt.query_map(params![target, now], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// Retry the exact payload, never regenerate an event identifier.
+    pub(crate) fn sent_detail(
+        &self,
+        id: &str,
+        success: bool,
+        due: i64,
+        max: u32,
+    ) -> rusqlite::Result<()> {
+        let conn = self.lock_conn()?;
+        if success {
+            conn.execute("DELETE FROM job_outbox WHERE event_id=?", [id])?;
+        } else {
+            conn.execute(
+                "UPDATE job_outbox SET retries=retries+1,due=? WHERE event_id=?",
+                params![due, id],
+            )?;
+            if conn.execute(
+                "DELETE FROM job_outbox WHERE event_id=? AND retries>=?",
+                params![id, max],
+            )? > 0
+            {
+                log::warn!("job_status delivery exhausted for {id}");
+            }
+        }
         Ok(())
     }
 
@@ -204,6 +458,10 @@ impl TaskHistoryStore {
             created_at: row.get(9)?,
             updated_at: row.get(10)?,
             finished_at: row.get(11)?,
+            tracking: row
+                .get::<_, Option<String>>(12)?
+                .and_then(|v| serde_json::from_str::<Attempt>(&v).ok())
+                .map(|v| v.event),
         })
     }
 
@@ -343,7 +601,6 @@ mod tests {
     #[test]
     fn all_terminal_statuses_set_finished_at() {
         for status in [
-            TaskHistoryStatus::Submitted,
             TaskHistoryStatus::Completed,
             TaskHistoryStatus::Failed,
             TaskHistoryStatus::Unknown,

@@ -42,16 +42,20 @@ async fn report_pending_once_marks_2xx_events_delivered() {
     let server = TestServer::start(response("204 No Content", ""));
     let state = state(server.url());
     let store = state.remote_store.as_ref().unwrap();
+    let target = print_bridge_lib::remote_store::destination(&state.config.read().await.remote);
     store
-        .insert_status_event(&NewRemoteStatusEvent {
-            job_id: "JOB-001",
-            request_id: "REQ-001",
-            batch_id: None,
-            status: RemoteReportStatus::Success,
-            message: None,
-            occurred_at: "1970-01-01T00:00:00Z",
-            next_retry_at: "1970-01-01T00:00:00Z",
-        })
+        .insert_status_at(
+            &NewRemoteStatusEvent {
+                job_id: "JOB-001",
+                request_id: "REQ-001",
+                batch_id: None,
+                status: RemoteReportStatus::Success,
+                message: None,
+                occurred_at: "1970-01-01T00:00:00Z",
+                next_retry_at: "1970-01-01T00:00:00Z",
+            },
+            &target,
+        )
         .unwrap();
 
     let outcome = report_pending_once(&state, &RemoteClient::default())

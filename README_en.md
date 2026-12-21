@@ -119,6 +119,8 @@ PrintBridge can run as a local agent on a workstation, store terminal, or wareho
 
 This is useful when the business system creates tasks and expects a specific local terminal to print them automatically, such as production labels, shipping labels, picking lists, and receipts.
 
+Desktop and Headless support [job tracking and read-only printer status](./docs/printbridge-technical_en.md#job-tracking-and-device-status). Direct probes and detailed remote callbacks are opt-in.
+
 ## Raw Printer Commands
 
 PrintBridge supports raw printer commands. Your business system can generate ESC/POS, TSPL, ZPL, EPL, PCL, PostScript, or other device commands, and PrintBridge will submit the bytes to the system print queue as-is.

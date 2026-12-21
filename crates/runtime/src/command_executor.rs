@@ -44,6 +44,21 @@ impl CommandExecutor for RuntimeCommandExecutor {
                 .await
                 .map(|config| CommandResult::Config(Box::new(config)))
                 .map_err(Self::runtime_error),
+            Command::Device {
+                printer_name,
+                action,
+            } => crate::devices::manage(&self.state, printer_name, action)
+                .await
+                .map(|v| CommandResult::Device(Box::new(v)))
+                .map_err(Self::runtime_error),
+            Command::TrackingEvents { attempt_id } => self
+                .state
+                .task_history
+                .as_ref()
+                .ok_or_else(|| Self::runtime_error("history unavailable"))?
+                .observations(&attempt_id)
+                .map(CommandResult::TrackingEvents)
+                .map_err(Self::runtime_error),
             Command::ListPrinters => self
                 .state
                 .printing
@@ -68,12 +83,12 @@ impl CommandExecutor for RuntimeCommandExecutor {
                     .unwrap_or_default();
                 Ok(CommandResult::TaskHistory(jobs))
             }
-            Command::GetTaskHistoryEvents { job_id } => {
+            Command::GetTaskHistoryEvents { job_id, attempt_id } => {
                 let events = self
                     .state
                     .task_history
                     .as_ref()
-                    .map(|store| store.events_for_job(&job_id))
+                    .map(|store| store.events_for_attempt(&job_id, attempt_id.as_deref()))
                     .transpose()
                     .map_err(Self::runtime_error)?
                     .unwrap_or_default();
