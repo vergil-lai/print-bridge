@@ -53,6 +53,7 @@ export interface AgentConfig {
     default_printer: string | null;
     default_paper: EffectivePaper | null;
     default_copies: number;
+    bitmap_printers?: string[];
   };
   limits: {
     max_file_size_mb: number;

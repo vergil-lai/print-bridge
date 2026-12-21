@@ -52,9 +52,22 @@ pub struct PrinterMediaTypeInfo {
     pub name: String,
 }
 
+/// Windows 作业在进入打印子进程前确定渲染方式。
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderMode {
+    #[default]
+    Hdc,
+    Bitmap,
+}
+
 /// 后端提交单个 PDF 打印任务所需的选项。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrintOptions {
+    #[cfg(windows)]
+    #[serde(default)]
+    pub render_mode: RenderMode,
     pub printer_name: String,
     pub paper: PaperInfo,
     pub copies: u16,

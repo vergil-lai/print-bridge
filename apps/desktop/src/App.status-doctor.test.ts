@@ -36,6 +36,8 @@ vi.mock('@/updater', () => ({
 vi.mock('@/onboarding', () => ({ useOnboarding: () => ({ replayOnboarding: vi.fn() }) }));
 
 import App from './App.vue';
+import PrinterCompatibility from '@/components/PrinterCompatibility.vue';
+import { Button } from '@/components/ui/button';
 import { i18n, setI18nLocale } from '@/i18n';
 import type { AgentConfig } from '@/types';
 
@@ -74,16 +76,17 @@ const BadgeStub = defineComponent({
   template: '<span><slot /></span>',
 });
 
-function mountApp() {
+function mountApp(renderStubDefaultSlot = false) {
   return shallowMount(App, {
     global: {
       plugins: [i18n],
+      renderStubDefaultSlot,
       stubs: { Badge: BadgeStub, StatusDoctorSheet: StatusDoctorSheetStub },
     },
   });
 }
 
-describe('App status Doctor integration', () => {
+describe('App integration', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setI18nLocale('zh-CN');
@@ -104,6 +107,37 @@ describe('App status Doctor integration', () => {
       command_path: '/usr/bin/print-bridge',
       path_ready: true,
     });
+  });
+
+  it('does not show Windows compatibility settings without a Windows config', async () => {
+    const wrapper = mountApp(true);
+    await flushPromises();
+    expect(wrapper.find('#default-printer').exists()).toBe(true);
+    expect(wrapper.findComponent(PrinterCompatibility).exists()).toBe(false);
+  });
+
+  it('saves compatibility for another printer without switching the default', async () => {
+    const windows = structuredClone(config);
+    windows.printing.default_printer = 'A';
+    windows.printing.bitmap_printers = [];
+    api.getConfig.mockResolvedValueOnce(windows);
+    api.fetchPrinters.mockResolvedValueOnce([{ name: 'A' }, { name: 'B' }]);
+    api.saveConfig.mockImplementationOnce(async (value) => value);
+    const wrapper = mountApp(true);
+    await flushPromises();
+    const compatibility = wrapper.getComponent(PrinterCompatibility);
+    expect(compatibility.props('defaultPrinter')).toBe('A');
+    compatibility.vm.$emit('update:modelValue', ['B']);
+    await nextTick();
+    const save = wrapper.findAllComponents(Button).find((button) => button.text() === '保存');
+    expect(save).toBeDefined();
+    await save!.trigger('click');
+    await flushPromises();
+    expect(api.saveConfig.mock.calls[0]?.[0].printing).toMatchObject({
+      default_printer: 'A',
+      bitmap_printers: ['B'],
+    });
+    expect(compatibility.props('modelValue')).toEqual(['B']);
   });
 
   it('opens the sheet and reflects its attention state', async () => {

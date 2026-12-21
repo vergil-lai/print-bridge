@@ -89,6 +89,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import PrinterCompatibility from '@/components/PrinterCompatibility.vue';
 import CliIntegrationRow from '@/components/CliIntegrationRow.vue';
 import StatusDoctorSheet from '@/components/StatusDoctorSheet.vue';
 import { DEFAULT_UI_LANGUAGE, isUiLanguage, setI18nLocale, type UiLanguage } from '@/i18n';
@@ -1379,6 +1380,15 @@ onBeforeUnmount(() => {
               </div>
 
               <Separator />
+
+              <template v-if="config.printing.bitmap_printers">
+                <PrinterCompatibility
+                  v-model="config.printing.bitmap_printers"
+                  :printers="printers"
+                  :default-printer="selectedPrinter"
+                />
+                <Separator />
+              </template>
 
               <div data-tour="service-settings" class="grid gap-4 md:grid-cols-2">
                 <div class="grid gap-2">

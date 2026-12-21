@@ -354,7 +354,7 @@ mod tests {
 
             assert_eq!(doc.pages.len(), 1);
             let page = &doc.pages[0];
-            // SumatraPDF 用 MediaBox 选纸，必须保留实际宽高而不是只打印尺寸文字。
+            // 校准页的 MediaBox 必须保留实际纸张宽高。
             // printpdf 将 MediaBox 四舍五入为整数 pt，允许半个 pt 的序列化误差。
             assert!(
                 (f64::from(page.media_box.width.0) - width_mm * 72.0 / 25.4).abs() < 0.51,

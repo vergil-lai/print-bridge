@@ -130,6 +130,28 @@ pub struct PrintingConfig {
     pub default_printer: Option<String>,
     pub default_paper: Option<EffectivePaper>,
     pub default_copies: u16,
+    /// 只记录启用图像打印的 Windows 队列，未列出的打印机均使用 HDC。
+    #[cfg(windows)]
+    #[serde(default)]
+    pub bitmap_printers: Vec<String>,
+}
+
+#[cfg(windows)]
+impl PrintingConfig {
+    /// 按实际目标队列选择模式，允许 Windows 打印机名的大小写差异。
+    pub fn render_mode(&self, printer: &str) -> crate::printing::RenderMode {
+        use crate::printing::RenderMode;
+        let name = printer.to_lowercase();
+        if self
+            .bitmap_printers
+            .iter()
+            .any(|p| p.to_lowercase() == name)
+        {
+            RenderMode::Bitmap
+        } else {
+            RenderMode::Hdc
+        }
+    }
 }
 
 /// 下载、批量任务和打印份数的运行时安全限制。
@@ -202,6 +224,8 @@ impl Default for AgentConfig {
                 default_printer: None,
                 default_paper: None,
                 default_copies: 1,
+                #[cfg(windows)]
+                bitmap_printers: Vec::new(),
             },
             limits: LimitsConfig {
                 max_file_size_mb: 20,
@@ -260,6 +284,28 @@ mod tests {
         sync::{Mutex, OnceLock},
     };
     use uuid::Uuid;
+
+    #[test]
+    fn printer_compatibility_is_windows_only_and_optional_for_old_configs() {
+        let old =
+            serde_json::json!({"default_printer":"A","default_paper":null,"default_copies":1});
+        let printing: PrintingConfig = serde_json::from_value(old.clone()).unwrap();
+        #[cfg(not(windows))]
+        assert_eq!(serde_json::to_value(printing).unwrap(), old);
+        #[cfg(windows)]
+        {
+            use crate::printing::RenderMode;
+            assert_eq!(printing.render_mode("A"), RenderMode::Hdc);
+            let mut saved = serde_json::to_value(printing).unwrap();
+            assert_eq!(saved["bitmap_printers"], serde_json::json!([]));
+            saved["bitmap_printers"] = serde_json::json!(["标签机 B", "C"]);
+            let restored: PrintingConfig = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(restored.render_mode("标签机 b"), RenderMode::Bitmap);
+            assert_eq!(restored.render_mode("C"), RenderMode::Bitmap);
+            assert_eq!(restored.render_mode("A"), RenderMode::Hdc);
+            assert_eq!(serde_json::to_value(restored).unwrap(), saved);
+        }
+    }
 
     fn test_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();

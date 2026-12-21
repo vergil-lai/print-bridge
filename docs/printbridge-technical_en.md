@@ -13,7 +13,7 @@
 | Backend           | Rust + [Axum](https://docs.rs/axum/latest/axum/) + [Tokio](https://tokio.rs/)        |
 | Storage           | JSON config file + [SQLite](https://www.sqlite.org/)                                 |
 | Office conversion | Windows: Microsoft Office → WPS Office → LibreOffice; macOS/Linux: LibreOffice  |
-| Platform printing | [SumatraPDF](https://www.sumatrapdfreader.org/)(Windows) / CUPS `lp` (macOS/Linux)   |
+| Platform printing | [PDFium](https://pdfium.googlesource.com/pdfium/) + GDI (Windows) / CUPS `lp` (macOS/Linux)   |
 
 ## Current Architecture
 
@@ -127,7 +127,7 @@ PrintBridge is a local print agent. It is not a printer driver and does not repl
 - The network security model combines a client IP allowlist with a WebSocket Origin allowlist.
 - The print queue is executed serially.
 - `submitted` / `success` means the job has been submitted to the system print queue. It does not mean that the printer has physically finished printing.
-- Windows uses the bundled SumatraPDF binary.
+- Windows uses the bundled PDFium library and GDI.
 - macOS and Linux use system CUPS command-line tools.
 
 ## Supported Inputs
@@ -720,17 +720,8 @@ Some Rust tests bind local TCP ports. If a sandbox or security tool blocks local
 
 ## Platform Notes
 
-Windows printing depends on the bundled SumatraPDF binary:
+On Windows, the desktop Agent starts a worker that loads the bundled `pdfium.dll`, configures paper, orientation and copies for each job, and submits it through GDI. The worker rejects unsupported orientations before submission. The installer includes `pdfium-licenses.zip`. See [third-party notices](../THIRD_PARTY_NOTICES.md) for the build and checksums.
 
-```text
-apps/desktop/src-tauri/resources/windows/SumatraPDF.exe
-```
-
-The current resource is from SumatraPDF 3.6.1 64-bit portable:
-
-```text
-ZIP SHA-256: 98b33a518d42986856d225064b0cd2d3643ecf78cbf84ab873d26cc51877a544
-EXE SHA-256: 719f689b34f47be8ca105ce8484948474dafde0e106bab599e4a89326070c3d0
-```
+On Windows, PDFium draws directly to the printer device context (HDC) by default. If a printer produces garbled text, missing content or blank pages, open **Settings → Print compatibility mode**, select the printer, check **Print PDF as image** and save. The setting is stored by Windows print queue name and leaves the default printer unchanged. PDF jobs, converted documents and calibration pages use the setting for their target printer. Image mode renders in bands at printer resolution and may take longer and use more memory. Clear the checkbox and save to restore HDC. RAW printing is unaffected.
 
 macOS and Linux printing depends on system CUPS command-line tools: `lpstat`, `lpoptions`, and `lp`. PrintBridge does not install CUPS or printer drivers automatically. If these commands are missing, the CLI and Agent return a clear error telling the user to install or enable CUPS first.

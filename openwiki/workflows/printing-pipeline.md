@@ -67,7 +67,7 @@ loop {
     │   └── PDF → normalize_pdf_path()（确保 .pdf 扩展名以适配打印工具）
     │
     ├── 通过平台后端提交到操作系统打印队列
-    │   ├── Windows: SumatraPDF.exe -silent -print-to ...
+    │   ├── Windows: PrintBridge.exe --print-worker → PDFium + GDI
     │   └── macOS/Linux: lp -d "{printer}" -n {copies} -o media={media}
     │
     ├── 跟踪状态（仅 CUPS）
@@ -132,7 +132,7 @@ HTML 和 raw-html 作业跳过下载阶段，由 `HtmlRenderer`（默认：`Brow
 | 平台 | 是否跟踪 | 方式 |
 |------|---------|------|
 | macOS/Linux | **是** | `lpstat -W completed -o`——检查系统作业 ID 是否出现在已完成列表中 |
-| Windows | **否** | SumatraPDF 和 Win32 Spooler API 不暴露可跟踪的状态；`tracking_supported: false` |
+| Windows | **否** | GDI 返回的任务 ID 仅用于诊断，PDF 和 RAW 均未启用队列追踪；`tracking_supported: false` |
 
 在 macOS/Linux 上，跟踪结果可能是 `Completed`、`Failed` 或 `Unknown`（如果找不到作业）。
 

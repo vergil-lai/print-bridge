@@ -3,7 +3,8 @@
   "bundle": {
     "externalBin": ["binaries/print-bridge"],
     "resources": {
-      "resources/windows/SumatraPDF.exe": "SumatraPDF.exe"
+      "resources/windows/pdfium.dll": "pdfium.dll",
+      "resources/windows/pdfium-licenses.zip": "pdfium-licenses.zip"
     }
   }
 }

@@ -1,9 +1,9 @@
 use super::diagnostics::record;
 use super::{
-    submitted_at_rfc3339, sumatra_print_settings,
+    layout, paper, submitted_at_rfc3339,
     windows_buffer::{read_buffer, BufferRead},
     windows_physical_paper_dimensions, PaperInfo, PrintBackend, PrintError, PrintOptions,
-    PrintResult, PrintSubmission, PrintTrackingOutcome, PrinterInfo, RawPrintOptions,
+    PrintResult, PrintSubmission, PrinterInfo, RawPrintOptions,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -15,12 +15,15 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::Graphics::Printing::{
-    ClosePrinter, DocumentPropertiesW, EndDocPrinter, EndPagePrinter, EnumFormsW, GetPrinterW,
-    OpenPrinterW, StartDocPrinterW, StartPagePrinter, WritePrinter, DOC_INFO_1W, FORM_INFO_1W,
-    PRINTER_HANDLE, PRINTER_INFO_8W, PRINTER_INFO_9W,
+    ClosePrinter, DocumentPropertiesW, EndDocPrinter, EndPagePrinter, EnumFormsW, EnumPrintersW,
+    GetPrinterW, OpenPrinterW, StartDocPrinterW, StartPagePrinter, WritePrinter, DOC_INFO_1W,
+    FORM_INFO_1W, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_4W,
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER},
+    Foundation::{
+        GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PRINTER_NAME,
+        ERROR_PRINTER_NOT_FOUND,
+    },
     Graphics::Gdi::{
         CreateICW, DeleteDC, GetDeviceCaps, DEVMODEW, DM_FORMNAME, DM_IN_BUFFER, DM_OUT_BUFFER,
         DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT,
@@ -30,26 +33,21 @@ use windows_sys::Win32::{
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-/// Windows 打印后端：用 PowerShell 发现打印机，用 SumatraPDF 执行打印。
-#[derive(Debug, Clone)]
-pub struct WindowsPrintBackend {
-    sumatra_path: PathBuf,
-}
+mod gdi;
+mod pdfium;
+mod worker;
+pub use worker::run_print_worker;
 
-impl Default for WindowsPrintBackend {
-    /// 使用应用二进制文件旁边打包的 SumatraPDF 可执行文件。
-    fn default() -> Self {
-        Self {
-            sumatra_path: bundled_sumatra_path(),
-        }
-    }
+#[derive(Debug, Clone, Default)]
+pub struct WindowsPrintBackend {
+    worker: Option<PathBuf>,
 }
 
 impl WindowsPrintBackend {
-    /// 使用显式 SumatraPDF 路径创建后端，主要用于应用初始化和测试。
-    pub fn new(sumatra_path: impl Into<PathBuf>) -> Self {
+    /// 创建仅由桌面 Agent 启动的打印后端。
+    pub fn new(worker: PathBuf) -> Self {
         Self {
-            sumatra_path: sumatra_path.into(),
+            worker: Some(worker),
         }
     }
 }
@@ -78,93 +76,20 @@ impl PrintBackend for WindowsPrintBackend {
 
     /// 读取可用纸型编号及当前驱动方向下已验证的物理毫米尺寸。
     fn list_papers(&self, printer_name: &str) -> PrintResult<Vec<PaperInfo>> {
-        ensure_printer_exists(self, printer_name)?;
         read_driver_papers(printer_name)
     }
 
-    /// 按任务尺寸选择驱动纸型，使用明确的份数和内容方向发送 PDF。
+    /// 将 PDF 和打印机验证一起交给受超时保护的工作进程。
     fn print_pdf(&self, path: &Path, options: &PrintOptions) -> PrintResult<PrintSubmission> {
-        let operation = uuid::Uuid::new_v4().to_string();
-        record(
-            &operation,
-            &options.printer_name,
-            "print_request",
-            json!({
-                "width_mm": options.paper.width_mm, "height_mm": options.paper.height_mm,
-                "copies": options.copies,
-            }),
-        );
-        let papers = self
-            .list_papers(&options.printer_name)
-            .inspect_err(|error| {
-                record(
-                    &operation,
-                    &options.printer_name,
-                    "paper_lookup_failed",
-                    json!({"error": error.to_string()}),
-                );
-            })?;
-        let settings = sumatra_print_settings(options.copies, &options.paper, &papers)
-            .inspect_err(|error| {
-                record(
-                    &operation,
-                    &options.printer_name,
-                    "paper_match_failed",
-                    json!({
-                        "error": error.to_string(), "available_papers": papers,
-                        "width_mm": options.paper.width_mm, "height_mm": options.paper.height_mm,
-                        "tolerance_mm": 0.1,
-                    }),
-                );
-            })?;
-        record(
-            &operation,
-            &options.printer_name,
-            "paper_matched",
-            json!({"settings": settings}),
-        );
-        let output = hidden_command(&self.sumatra_path)
-            .arg("-silent")
-            .arg("-print-to")
-            .arg(&options.printer_name)
-            .arg("-print-settings")
-            .arg(&settings)
-            .arg(path)
-            .output()
-            .inspect_err(|error| {
-                record(
-                    &operation,
-                    &options.printer_name,
-                    "submission_failed",
-                    json!({"error": error.to_string()}),
-                );
-            })
-            .map_err(|error| command_error("SumatraPDF.exe", error.to_string()))?;
-        record(
-            &operation,
-            &options.printer_name,
-            "submission_result",
-            json!({"success": output.status.success(), "exit_code": output.status.code()}),
-        );
-
-        if output.status.success() {
-            Ok(PrintSubmission {
-                submitted_at: submitted_at_rfc3339(),
-                backend: "windows-sumatra".to_string(),
-                system_job_id: None,
-                tracking_supported: false,
-            })
-        } else {
-            Err(command_error(
-                "SumatraPDF.exe",
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ))
-        }
+        let worker = self
+            .worker
+            .as_deref()
+            .ok_or_else(|| command_error("print worker", "desktop Agent required".into()))?;
+        worker::submit(worker, path, options)
     }
 
     /// 使用 Windows RAW spooler 把原始打印指令提交给打印机。
     fn print_raw(&self, data: &[u8], options: &RawPrintOptions) -> PrintResult<PrintSubmission> {
-        ensure_printer_exists(self, &options.printer_name)?;
         submit_raw_to_windows_printer(&options.printer_name, data)?;
 
         Ok(PrintSubmission {
@@ -174,39 +99,134 @@ impl PrintBackend for WindowsPrintBackend {
             tracking_supported: false,
         })
     }
+}
 
-    fn track_submission(
-        &self,
-        _submission: &PrintSubmission,
-        _options: &PrintOptions,
-    ) -> PrintTrackingOutcome {
-        PrintTrackingOutcome::Unknown {
-            message: "Windows SumatraPDF submission did not expose a system print job id"
-                .to_string(),
-        }
+struct DriverForm {
+    paper: PaperInfo,
+    mode: Vec<u64>,
+}
+
+struct PrinterHandle(PRINTER_HANDLE);
+
+struct Printer {
+    handle: PrinterHandle,
+    name: Vec<u16>,
+    default_mode: Vec<u64>,
+}
+
+impl Drop for PrinterHandle {
+    /// 关闭打开的驱动句柄。
+    fn drop(&mut self) {
+        unsafe { ClosePrinter(self.0) };
     }
 }
 
-/// 安全枚举表单，再验证驱动编号在 SumatraPDF 等效配置下的物理尺寸。
-fn read_driver_papers(printer_name: &str) -> PrintResult<Vec<PaperInfo>> {
-    let operation = uuid::Uuid::new_v4().to_string();
-    record(&operation, printer_name, "enumeration_started", json!({}));
-    let name = wide_null(printer_name);
+/// 只接受枚举结果中的完整队列名，返回系统提供的原始拼写。
+fn installed_name(buffer: &[u64], count: usize, requested: &str) -> PrintResult<Vec<u16>> {
+    let invalid = || command_error("EnumPrintersW", "invalid printer data".into());
+    let bytes = std::mem::size_of_val(buffer);
+    let stride = std::mem::size_of::<PRINTER_INFO_4W>();
+    if count > bytes / stride {
+        return Err(invalid());
+    }
+    let requested_lower = requested.to_lowercase();
+    // 缓冲区按 u64 对齐。只用内嵌指针计算偏移，再从缓冲区内读取 UTF-16。
+    let words = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u16>(), bytes / 2) };
+    for index in 0..count {
+        let info = unsafe { &*buffer.as_ptr().cast::<PRINTER_INFO_4W>().add(index) };
+        let offset = (info.pPrinterName as usize)
+            .checked_sub(buffer.as_ptr() as usize)
+            .filter(|n| *n >= count * stride && n.is_multiple_of(2))
+            .ok_or_else(invalid)?;
+        let tail = words.get(offset / 2..).ok_or_else(invalid)?;
+        let len = tail.iter().position(|&c| c == 0).ok_or_else(invalid)?;
+        let name = String::from_utf16(&tail[..len]).map_err(|_| invalid())?;
+        if len > 0 && name.to_lowercase() == requested_lower {
+            return Ok(tail[..=len].to_vec());
+        }
+    }
+    Err(PrintError::PrinterNotFound(requested.to_owned()))
+}
+
+/// OpenPrinterW 也接受服务器路径，只允许打开本机已安装或已连接的队列。
+fn open_installed_printer(printer_name: &str) -> PrintResult<(PrinterHandle, Vec<u16>)> {
+    let (buffer, count) = read_buffer("EnumPrintersW", |buffer| {
+        let mut needed = 0;
+        let mut count = 0;
+        let output = if buffer.is_empty() {
+            ptr::null_mut()
+        } else {
+            buffer.as_mut_ptr().cast()
+        };
+        let ok = unsafe {
+            EnumPrintersW(
+                PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS,
+                ptr::null(),
+                4,
+                output,
+                std::mem::size_of_val(buffer) as u32,
+                &mut needed,
+                &mut count,
+            )
+        };
+        buffer_read_result(ok, needed, count)
+    })?;
+    let name = installed_name(&buffer, count, printer_name)?;
     let mut printer = PRINTER_HANDLE {
         Value: ptr::null_mut(),
     };
     if unsafe { OpenPrinterW(name.as_ptr(), &mut printer, ptr::null()) } == 0 {
-        let error = command_error("OpenPrinterW", last_os_error());
-        record(
-            &operation,
-            printer_name,
-            "enumeration_failed",
-            json!({"error": error.to_string()}),
-        );
-        return Err(error);
+        let code = unsafe { GetLastError() };
+        if matches!(code, ERROR_INVALID_PRINTER_NAME | ERROR_PRINTER_NOT_FOUND) {
+            return Err(PrintError::PrinterNotFound(printer_name.to_owned()));
+        }
+        return Err(command_error(
+            "OpenPrinterW",
+            std::io::Error::from_raw_os_error(code as i32).to_string(),
+        ));
     }
-    let result = read_validated_papers(printer, &name, &operation, printer_name);
-    unsafe { ClosePrinter(printer) };
+    Ok((PrinterHandle(printer), name))
+}
+
+/// 打开队列并读取驱动默认设置。
+fn open_printer(printer_name: &str) -> PrintResult<Printer> {
+    let (handle, name) = open_installed_printer(printer_name)?;
+    let default_mode = read_default_devmode(|output, flags| unsafe {
+        DocumentPropertiesW(
+            ptr::null_mut(),
+            handle.0,
+            name.as_ptr(),
+            output,
+            ptr::null(),
+            flags,
+        )
+    })?;
+    Ok(Printer {
+        handle,
+        name,
+        default_mode,
+    })
+}
+
+/// 枚举已验证的表单并生成桌面选择器使用的唯一 ID。
+fn read_driver_papers(printer_name: &str) -> PrintResult<Vec<PaperInfo>> {
+    let operation = uuid::Uuid::new_v4().to_string();
+    record(&operation, printer_name, "enumeration_started", json!({}));
+    let result = open_printer(printer_name).and_then(|printer| {
+        read_validated_papers(
+            &printer,
+            None,
+            &mut |stage, details| {
+                record(&operation, printer_name, stage, details);
+                Ok(())
+            },
+            |form| form.paper,
+        )
+        .map(|mut papers| {
+            paper::assign_form_ids(&mut papers);
+            papers
+        })
+    });
     match &result {
         Ok(papers) => record(
             &operation,
@@ -224,16 +244,16 @@ fn read_driver_papers(printer_name: &str) -> PrintResult<Vec<PaperInfo>> {
     result
 }
 
-/// 对已打开的打印机读取表单，保留用户默认设置用于纸型编号的等效验证。
-fn read_validated_papers(
-    printer: PRINTER_HANDLE,
-    name: &[u16],
-    operation: &str,
-    printer_name: &str,
-) -> PrintResult<Vec<PaperInfo>> {
-    let trace = |stage: &str, details| record(operation, printer_name, stage, details);
-    let default_mode = read_default_devmode(printer, name)?;
-    trace("default_devmode", devmode_summary(&default_mode));
+/// 枚举时只返回公开字段，提交时为尺寸匹配的候选保留驱动验证过的完整配置。
+fn read_validated_papers<T>(
+    settings: &Printer,
+    request: Option<&PaperInfo>,
+    trace: &mut dyn FnMut(&str, serde_json::Value) -> PrintResult<()>,
+    collect: impl Fn(DriverForm) -> T,
+) -> PrintResult<Vec<T>> {
+    let printer = settings.handle.0;
+    let name = &settings.name;
+    trace("default_devmode", devmode_summary(&settings.default_mode))?;
     let (forms, count) = read_buffer("EnumFormsW", |buffer| {
         let mut needed = 0;
         let mut count = 0;
@@ -257,19 +277,30 @@ fn read_validated_papers(
     if count > forms.len() * 8 / std::mem::size_of::<FORM_INFO_1W>() {
         return Err(command_error("EnumFormsW", "invalid form count".into()));
     }
-    trace("forms_enumerated", json!({"count": count}));
+    trace("forms_enumerated", json!({"count": count}))?;
     let mut papers = Vec::new();
     for index in 0..count {
         let form = unsafe { &*forms.as_ptr().cast::<FORM_INFO_1W>().add(index) };
+        let form_width = f64::from(form.Size.cx) / 1000.0;
+        let form_height = f64::from(form.Size.cy) / 1000.0;
+        let mut paper = PaperInfo {
+            id: String::new(),
+            name: String::new(),
+            width_mm: form_width,
+            height_mm: form_height,
+        };
+        if request.is_some_and(|p| paper::candidate(p, &paper).is_none()) {
+            continue;
+        }
         trace(
             "form_read",
-            json!({"index": index, "width_mm": f64::from(form.Size.cx) / 1000.0, "height_mm": f64::from(form.Size.cy) / 1000.0}),
-        );
+            json!({"index":index,"width_mm":form_width,"height_mm":form_height}),
+        )?;
         if form.Size.cx <= 0 || form.Size.cy <= 0 || form.pName.is_null() {
             trace(
                 "form_rejected",
                 json!({"index": index, "reason": "invalid_dimensions_or_missing_name"}),
-            );
+            )?;
             continue;
         }
         let start = form.pName as usize;
@@ -284,14 +315,12 @@ fn read_validated_papers(
             trace(
                 "form_rejected",
                 json!({"index": index, "reason": "name_exceeds_devmode_capacity", "name_prefix": String::from_utf16_lossy(raw_name)}),
-            );
+            )?;
             continue;
         };
-        trace(
-            "form_name",
-            json!({"index": index, "name": String::from_utf16_lossy(&raw_name[..length])}),
-        );
-        let mut candidate = default_mode.clone();
+        paper.name = String::from_utf16_lossy(&raw_name[..length]);
+        trace("form_name", json!({"index":index,"name":paper.name}))?;
+        let mut candidate = settings.default_mode.clone();
         let mode = unsafe { &mut *candidate.as_mut_ptr().cast::<DEVMODEW>() };
         mode.dmFormName.fill(0);
         mode.dmFormName[..length].copy_from_slice(&raw_name[..length]);
@@ -303,83 +332,57 @@ fn read_validated_papers(
             trace(
                 "form_rejected",
                 json!({"index": index, "reason": "form_name_validation_failed", "return_code": status, "last_os_error": error}),
-            );
+            )?;
             continue;
         }
         trace(
             "form_name_resolved",
             json!({"index": index, "devmode": devmode_summary(&candidate)}),
-        );
-        let kind = unsafe {
-            (*candidate.as_ptr().cast::<DEVMODEW>())
-                .Anonymous1
-                .Anonymous1
-                .dmPaperSize
-        };
-        if kind <= 0
-            || papers
-                .iter()
-                .any(|paper: &PaperInfo| paper.id == kind.to_string())
-        {
+        )?;
+        let validated = unsafe { &*candidate.as_ptr().cast::<DEVMODEW>() };
+        let fields = unsafe { validated.Anonymous1.Anonymous1 };
+        let kind = fields.dmPaperSize;
+        let dimensions = DM_PAPERWIDTH | DM_PAPERLENGTH;
+        let explicit = (validated.dmFields & dimensions == dimensions)
+            .then_some((fields.dmPaperWidth, fields.dmPaperLength));
+        if !paper::valid_kind(kind, explicit, &paper) {
             trace(
                 "form_rejected",
-                json!({"index": index, "kind": kind, "reason": if kind <= 0 {"invalid_paper_kind"} else {"duplicate_paper_kind"}}),
-            );
+                json!({"index":index,"kind":kind,"reason":"invalid_paper_kind"}),
+            )?;
             continue;
         }
-        // SumatraPDF 3.6.1 只覆盖默认 DEVMODE 的纸型编号，再交给驱动验证。
-        let mut effective = default_mode.clone();
-        let mode = unsafe { &mut *effective.as_mut_ptr().cast::<DEVMODEW>() };
-        mode.Anonymous1.Anonymous1.dmPaperSize = kind;
-        mode.dmFields |= DM_PAPERSIZE;
-        let status = validate_devmode(printer, name, &mut effective);
-        if status != 1 {
-            let error = last_os_error();
-            trace(
-                "form_rejected",
-                json!({"index": index, "kind": kind, "reason": "paper_kind_validation_failed", "return_code": status, "last_os_error": error}),
-            );
-            continue;
-        }
-        trace(
-            "paper_kind_resolved",
-            json!({"index": index, "requested_kind": kind, "devmode": devmode_summary(&effective)}),
-        );
-        let (width_mm, height_mm) = match physical_paper_size(name, &effective) {
+        let (width_mm, height_mm) = match physical_paper_size(name, &candidate) {
             Ok(size) => size,
             Err(error) => {
                 trace(
                     "form_rejected",
                     json!({"index": index, "kind": kind, "reason": "physical_size_unavailable", "error": error.to_string()}),
-                );
+                )?;
                 continue;
             }
         };
         trace(
             "physical_size",
             json!({"index": index, "kind": kind, "width_mm": width_mm, "height_mm": height_mm}),
-        );
-        let form_width = f64::from(form.Size.cx) / 1000.0;
-        let form_height = f64::from(form.Size.cy) / 1000.0;
+        )?;
         let Some((width_mm, height_mm)) =
             windows_physical_paper_dimensions(form_width, form_height, width_mm, height_mm)
         else {
             trace(
                 "form_rejected",
                 json!({"index": index, "kind": kind, "reason": "physical_size_mismatch", "form_width_mm": form_width, "form_height_mm": form_height, "physical_width_mm": width_mm, "physical_height_mm": height_mm}),
-            );
+            )?;
             continue;
         };
-        papers.push(PaperInfo {
-            id: kind.to_string(),
-            name: String::from_utf16_lossy(&raw_name[..length]),
-            width_mm,
-            height_mm,
-        });
-        trace(
-            "form_accepted",
-            json!({"index": index, "paper": papers.last()}),
-        );
+        paper.id = kind.to_string();
+        paper.width_mm = width_mm;
+        paper.height_mm = height_mm;
+        trace("form_accepted", json!({"index":index,"paper":paper}))?;
+        papers.push(collect(DriverForm {
+            paper,
+            mode: candidate,
+        }));
     }
     Ok(papers)
 }
@@ -426,81 +429,56 @@ fn buffer_read_result(ok: i32, needed: u32, count: u32) -> BufferRead {
     }
 }
 
-/// 读取用户默认 DEVMODE，未设置用户配置时使用全局默认配置。
-fn read_default_devmode(printer: PRINTER_HANDLE, name: &[u16]) -> PrintResult<Vec<u64>> {
-    for level in [9, 8] {
-        let (buffer, _) = read_buffer("GetPrinterW", |buffer| {
-            let mut needed = 0;
-            let output = if buffer.is_empty() {
-                ptr::null_mut()
-            } else {
-                buffer.as_mut_ptr().cast()
-            };
-            let ok = unsafe {
-                GetPrinterW(
-                    printer,
-                    level,
-                    output,
-                    (buffer.len() * 8) as u32,
-                    &mut needed,
-                )
-            };
-            buffer_read_result(ok, needed, 1)
-        })?;
-        if buffer.len() * 8 < std::mem::size_of::<PRINTER_INFO_9W>() {
-            return Err(command_error(
-                "GetPrinterW",
-                "invalid printer configuration".into(),
-            ));
-        }
-        let source = unsafe {
-            if level == 9 {
-                (*buffer.as_ptr().cast::<PRINTER_INFO_9W>()).pDevMode
-            } else {
-                (*buffer.as_ptr().cast::<PRINTER_INFO_8W>()).pDevMode
-            }
+/// 按信息级别读取包含驱动内嵌指针的完整缓冲区。
+fn printer_info(printer: PRINTER_HANDLE, level: u32) -> PrintResult<Vec<u64>> {
+    read_buffer("GetPrinterW", |buffer| {
+        let mut needed = 0;
+        let output = if buffer.is_empty() {
+            ptr::null_mut()
+        } else {
+            buffer.as_mut_ptr().cast()
         };
-        if source.is_null() {
-            continue;
-        }
-        let start = source as usize;
-        let base = buffer.as_ptr() as usize;
-        let end = base + buffer.len() * 8;
-        if start < base || start + std::mem::size_of::<DEVMODEW>() > end {
-            return Err(command_error(
-                "GetPrinterW",
-                "invalid DEVMODE buffer".into(),
-            ));
-        }
-        let public_size = unsafe { usize::from((*source).dmSize) };
-        let length = public_size + unsafe { usize::from((*source).dmDriverExtra) };
-        if public_size < std::mem::size_of::<DEVMODEW>() || start + length > end {
-            return Err(command_error("GetPrinterW", "invalid DEVMODE size".into()));
-        }
-        // dmSize 和 dmDriverExtra 均为 WORD：完整 DEVMODE 最大为 2 * u16::MAX 字节。
-        // 保留该上界容量，DocumentProperties 合并时即使私有数据长度变化也不会越界。
-        let mut mode = vec![0_u64; (2 * usize::from(u16::MAX)).div_ceil(8)];
-        unsafe { ptr::copy_nonoverlapping(source.cast::<u8>(), mode.as_mut_ptr().cast(), length) };
-        // 与 SumatraPDF NewPrinter 一样，用驱动当前默认配置初始化完整 DEVMODE。
-        if unsafe {
-            DocumentPropertiesW(
-                ptr::null_mut(),
+        let ok = unsafe {
+            GetPrinterW(
                 printer,
-                name.as_ptr(),
-                mode.as_mut_ptr().cast(),
-                ptr::null(),
-                DM_OUT_BUFFER,
+                level,
+                output,
+                (buffer.len() * 8) as u32,
+                &mut needed,
             )
-        } != 1
-        {
-            return Err(command_error("DocumentPropertiesW", last_os_error()));
-        }
-        return Ok(mode);
+        };
+        buffer_read_result(ok, needed, 1)
+    })
+    .map(|(buffer, _)| buffer)
+}
+
+/// 查询默认配置所需字节数并让驱动填充，保留后续合并私有数据的容量。
+fn read_default_devmode(mut query: impl FnMut(*mut DEVMODEW, u32) -> i32) -> PrintResult<Vec<u64>> {
+    // dmSize 和 dmDriverExtra 都是 WORD，后续 DocumentPropertiesW 不接收缓冲区长度。
+    const MAX_BYTES: usize = 2 * u16::MAX as usize;
+    let required = query(ptr::null_mut(), 0);
+    if required <= 0 {
+        return Err(command_error("DocumentPropertiesW", last_os_error()));
     }
-    Err(command_error(
-        "GetPrinterW",
-        "printer has no default DEVMODE".into(),
-    ))
+    let minimum = std::mem::size_of::<DEVMODEW>();
+    if !(minimum..=MAX_BYTES).contains(&(required as usize)) {
+        return Err(command_error(
+            "DocumentPropertiesW",
+            "invalid DEVMODE size".into(),
+        ));
+    }
+    let mut mode = vec![0u64; MAX_BYTES.div_ceil(8)];
+    let output = mode.as_mut_ptr().cast::<DEVMODEW>();
+    if query(output, DM_OUT_BUFFER) != 1 {
+        return Err(command_error("DocumentPropertiesW", last_os_error()));
+    }
+    if usize::from(unsafe { (*output).dmSize }) < minimum {
+        return Err(command_error(
+            "DocumentPropertiesW",
+            "incomplete DEVMODE".into(),
+        ));
+    }
+    Ok(mode)
 }
 
 /// 在内存中让驱动验证完整 DEVMODE，不保存到打印机默认设置。
@@ -545,24 +523,14 @@ fn physical_paper_size(name: &[u16], mode: &[u64]) -> PrintResult<(f64, f64)> {
     ))
 }
 
+/// 向 Windows 队列写入未经渲染的原始指令。
 fn submit_raw_to_windows_printer(printer_name: &str, data: &[u8]) -> PrintResult<()> {
-    let printer_name_w = wide_null(printer_name);
+    let (handle, _) = open_installed_printer(printer_name)?;
+    let printer = handle.0;
     let document_name_w = wide_null("PrintBridge Raw Job");
     let data_type_w = wide_null("RAW");
-    let mut printer = PRINTER_HANDLE {
-        Value: ptr::null_mut(),
-    };
 
     unsafe {
-        if OpenPrinterW(
-            printer_name_w.as_ptr() as *mut _,
-            &mut printer,
-            ptr::null_mut(),
-        ) == 0
-        {
-            return Err(command_error("OpenPrinterW", last_os_error()));
-        }
-
         let doc_info = DOC_INFO_1W {
             pDocName: document_name_w.as_ptr() as *mut _,
             pOutputFile: ptr::null_mut(),
@@ -570,13 +538,11 @@ fn submit_raw_to_windows_printer(printer_name: &str, data: &[u8]) -> PrintResult
         };
 
         if StartDocPrinterW(printer, 1, &doc_info as *const _ as *mut _) == 0 {
-            ClosePrinter(printer);
             return Err(command_error("StartDocPrinterW", last_os_error()));
         }
 
         if StartPagePrinter(printer) == 0 {
             EndDocPrinter(printer);
-            ClosePrinter(printer);
             return Err(command_error("StartPagePrinter", last_os_error()));
         }
 
@@ -590,7 +556,6 @@ fn submit_raw_to_windows_printer(printer_name: &str, data: &[u8]) -> PrintResult
 
         EndPagePrinter(printer);
         EndDocPrinter(printer);
-        ClosePrinter(printer);
 
         if ok == 0 || written as usize != data.len() {
             return Err(command_error("WritePrinter", last_os_error()));
@@ -600,6 +565,7 @@ fn submit_raw_to_windows_printer(printer_name: &str, data: &[u8]) -> PrintResult
     Ok(())
 }
 
+/// 构造 Win32 使用的零结尾 UTF-16 名称。
 fn wide_null(value: &str) -> Vec<u16> {
     OsStr::new(value)
         .encode_wide()
@@ -607,6 +573,7 @@ fn wide_null(value: &str) -> Vec<u16> {
         .collect()
 }
 
+/// 格式化最近一次 Windows 调用的错误。
 fn last_os_error() -> String {
     std::io::Error::last_os_error().to_string()
 }
@@ -685,6 +652,7 @@ impl From<PowerShellPrinter> for PrinterInfo {
     }
 }
 
+/// 从驱动打印质量字段提取分辨率。
 fn parse_print_quality_dpi(value: &serde_json::Value) -> Option<u32> {
     match value {
         serde_json::Value::Number(number) => {
@@ -695,6 +663,7 @@ fn parse_print_quality_dpi(value: &serde_json::Value) -> Option<u32> {
     }
 }
 
+/// 解析驱动返回的 DPI 文本。
 fn parse_dpi_text(value: &str) -> Option<u32> {
     let lower = value.to_ascii_lowercase();
     let dpi_index = lower.find("dpi").unwrap_or(lower.len());
@@ -704,6 +673,7 @@ fn parse_dpi_text(value: &str) -> Option<u32> {
         .max()
 }
 
+/// 根据端口和驱动信息判断打印机类型。
 fn classify_windows_printer(
     name: &str,
     printer_type: Option<&str>,
@@ -747,32 +717,11 @@ fn classify_windows_printer(
     }
 }
 
-/// Ensures a printer exists before paper lookup or printing.
-fn ensure_printer_exists(backend: &WindowsPrintBackend, printer_name: &str) -> PrintResult<()> {
-    if backend
-        .list_printers()?
-        .iter()
-        .any(|printer| printer.name == printer_name)
-    {
-        Ok(())
-    } else {
-        Err(PrintError::PrinterNotFound(printer_name.to_string()))
-    }
-}
-
 /// 创建不打开独立控制台窗口的 Windows 子进程。
 fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     command.creation_flags(CREATE_NO_WINDOW);
     command
-}
-
-/// 在当前可执行文件旁查找打包的 SumatraPDF，并提供 PATH 兜底。
-fn bundled_sumatra_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|parent| parent.join("SumatraPDF.exe")))
-        .unwrap_or_else(|| PathBuf::from("SumatraPDF.exe"))
 }
 
 /// 为失败的平台命令构造 PrintError。
@@ -785,7 +734,106 @@ fn command_error(command: &str, message: String) -> PrintError {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_printers_json;
+    use super::{
+        installed_name, parse_printers_json, read_default_devmode, wide_null, PrintError, DEVMODEW,
+        DM_OUT_BUFFER, PRINTER_INFO_4W,
+    };
+
+    #[test]
+    fn only_installed_local_and_connected_queues_can_be_opened() {
+        let mut buffer = [0u64; 32];
+        let base = buffer.as_mut_ptr().cast::<u8>();
+        let mut next = 2 * std::mem::size_of::<PRINTER_INFO_4W>();
+        for (index, name) in ["标签机 A", r"\\server\Queue"].iter().enumerate() {
+            let wide = wide_null(name);
+            unsafe {
+                let target = base.add(next).cast::<u16>();
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
+                (*base.cast::<PRINTER_INFO_4W>().add(index)).pPrinterName = target;
+            }
+            next += wide.len() * 2;
+        }
+        assert_eq!(
+            installed_name(&buffer, 2, "标签机 a").unwrap(),
+            wide_null("标签机 A")
+        );
+        assert_eq!(
+            installed_name(&buffer, 2, r"\\SERVER\queue").unwrap(),
+            wide_null(r"\\server\Queue")
+        );
+        for name in [
+            "",
+            "标签机",
+            "标签机 A\0x",
+            r"\\server",
+            r"\\other\Queue",
+            "标签机 A, Job 1",
+        ] {
+            assert!(
+                matches!(installed_name(&buffer, 2, name), Err(PrintError::PrinterNotFound(n)) if n == name)
+            );
+        }
+        assert!(matches!(
+            installed_name(&[], 0, "A"),
+            Err(PrintError::PrinterNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_printer_records_fail_before_opening_a_queue() {
+        let mut buffer = [u64::MAX; 8];
+        let base = buffer.as_mut_ptr().cast::<u8>();
+        for offset in [0, 33, 62, 64, 66] {
+            unsafe {
+                (*base.cast::<PRINTER_INFO_4W>()).pPrinterName = base.wrapping_add(offset).cast()
+            };
+            assert!(matches!(
+                installed_name(&buffer, 1, "A"),
+                Err(PrintError::CommandFailed { .. })
+            ));
+        }
+        assert!(matches!(
+            installed_name(&buffer, usize::MAX, "A"),
+            Err(PrintError::CommandFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn default_mode_queries_size_then_reads_driver_private_data() {
+        let size = std::mem::size_of::<DEVMODEW>();
+        let mut calls = Vec::new();
+        let mode = read_default_devmode(|output, flags| {
+            calls.push((output.is_null(), flags));
+            if output.is_null() {
+                return size as i32 + 1;
+            }
+            unsafe {
+                (*output).dmSize = size as u16;
+                (*output).dmDriverExtra = 1;
+                *output.cast::<u8>().add(size) = 42;
+            }
+            1
+        })
+        .unwrap();
+        assert_eq!(calls, [(true, 0), (false, DM_OUT_BUFFER)]);
+        assert_eq!(unsafe { *mode.as_ptr().cast::<u8>().add(size) }, 42);
+        assert!(mode.len() * 8 >= 2 * usize::from(u16::MAX));
+        for required in [-1, 0, size as i32 - 1, 2 * i32::from(u16::MAX) + 1] {
+            assert!(read_default_devmode(|out, _| {
+                assert!(out.is_null());
+                required
+            })
+            .is_err());
+        }
+        for status in [-1, 1] {
+            assert!(read_default_devmode(|out, _| if out.is_null() {
+                size as i32
+            } else {
+                status
+            })
+            .is_err());
+        }
+    }
 
     #[test]
     fn parse_printers_json_accepts_null_default_flag() {

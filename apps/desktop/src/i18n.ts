@@ -157,6 +157,10 @@ export const messages = {
     cliUninstalled: '命令行工具已移除',
     cliOperationFailed: '命令行工具操作失败',
     enableRemoteTasks: '启用远程任务',
+    printCompatibility: '打印兼容模式',
+    printPdfAsImage: '以图像方式打印 PDF',
+    printPdfAsImageHint:
+      '当打印出现乱码、内容缺失、空白等异常时，可尝试开启。开启后可能增加打印耗时和内存占用。',
     defaultPrinter: '默认打印机',
     selectPrinter: '选择打印机',
     systemDefault: '系统默认',
@@ -453,6 +457,10 @@ export const messages = {
     cliUninstalled: 'Command-line tool removed',
     cliOperationFailed: 'Command-line tool operation failed',
     enableRemoteTasks: 'Enable remote tasks',
+    printCompatibility: 'Print compatibility mode',
+    printPdfAsImage: 'Print PDF as image',
+    printPdfAsImageHint:
+      'Try this if text is garbled, content is missing, or pages are blank. Printing may take longer and use more memory.',
     defaultPrinter: 'Default printer',
     selectPrinter: 'Select printer',
     systemDefault: 'System default',

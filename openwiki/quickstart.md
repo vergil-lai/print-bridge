@@ -16,7 +16,7 @@ PrintBridge 是一个运行在用户本地电脑上的打印代理。它允许�
 | 存储 | JSON 配置 + SQLite |
 | Office 转换 | LibreOffice（macOS/Linux）/ Windows：Microsoft Office → WPS Office → LibreOffice |
 | HTML 渲染 | 通过 CDP 的 Headless Chrome/Chromium/Edge（带 SSRF 防护代理） |
-| 平台打印 | SumatraPDF（Windows）/ CUPS `lp`（macOS/Linux） |
+| 平台打印 | PDFium + GDI（Windows）/ CUPS `lp`（macOS/Linux） |
 
 ## 工作原理
 
@@ -67,7 +67,7 @@ Cargo workspace（core、runtime、cli、desktop、server）、Axum 服务器、
 WebSocket 打印协议（消息类型、作业生命周期、状态事件、错误码），包括 HTML、raw-html、PDF、图片、Office 和 raw 格式。集成必备。
 
 ### [打印流水线](workflows/printing-pipeline.md)
-作业如何在串行队列中流转：HTML 渲染（Chrome/Chromium）、下载 → 格式检测 → 转换（Office/图片 → PDF）→ 平台特定的打印执行（Windows 使用 SumatraPDF，macOS/Linux 使用 CUPS `lp`）。
+作业如何在串行队列中流转：HTML 渲染（Chrome/Chromium）、下载 → 格式检测 → 转换（Office/图片 → PDF）→ 平台特定的打印执行（Windows 使用 PDFium + GDI，macOS/Linux 使用 CUPS `lp`）。
 
 ### [远程任务轮询](workflows/remote-polling.md)
 服务器发起的任务投递：轮询/报告 HTTP 协议、基于 SQLite 的去重、基于 outbox 的状态报告（带指数退避）以及配置错误处理。

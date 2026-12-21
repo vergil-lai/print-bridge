@@ -6,10 +6,21 @@ pub use print_bridge_core::printing::{
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod cups;
 pub mod diagnostics;
+#[cfg(any(test, windows))]
+#[path = "windows/layout.rs"]
+mod layout;
+#[cfg(any(test, windows))]
+#[path = "windows/paper.rs"]
+mod paper;
+#[cfg(any(test, windows))]
+#[path = "windows/transport.rs"]
+mod transport;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(any(test, target_os = "windows"))]
 mod windows_buffer;
+#[cfg(windows)]
+pub use windows::run_print_worker;
 
 /// 将像素测量值对应到表单的有序尺寸，保留纸张方向并容忍设备像素量化。
 #[cfg(any(test, target_os = "windows"))]
@@ -58,12 +69,10 @@ pub fn default_backend() -> Box<dyn PrintBackend + Send + Sync> {
     }
 }
 
-/// 使用显式 SumatraPDF 可执行文件路径创建 Windows 后端。
-#[cfg(target_os = "windows")]
-pub fn windows_backend(
-    sumatra_path: impl Into<std::path::PathBuf>,
-) -> Box<dyn PrintBackend + Send + Sync> {
-    Box::new(windows::WindowsPrintBackend::new(sumatra_path))
+/// 只有桌面 Agent 提供工作进程入口，离线 CLI 只需枚举驱动。
+#[cfg(windows)]
+pub fn windows_backend(worker: std::path::PathBuf) -> Box<dyn PrintBackend + Send + Sync> {
+    Box::new(windows::WindowsPrintBackend::new(worker))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -151,46 +160,6 @@ pub(crate) fn cups_media_option(paper: &PaperInfo) -> String {
     }
 }
 
-/// 按任务尺寸匹配 Windows 驱动纸型，并构造 SumatraPDF 的份数、方向和选纸参数。
-#[cfg(any(test, target_os = "windows"))]
-pub(crate) fn sumatra_print_settings(
-    copies: u16,
-    requested: &PaperInfo,
-    driver_papers: &[PaperInfo],
-) -> PrintResult<String> {
-    let matches = |width: f64, height: f64| {
-        (width - requested.width_mm).abs() < 0.1 && (height - requested.height_mm).abs() < 0.1
-    };
-    let paper = driver_papers
-        .iter()
-        .find(|paper| matches(paper.width_mm, paper.height_mm))
-        .ok_or_else(|| {
-            PrintError::PaperNotFound(format!(
-                "{}; configure this paper size and orientation in the Windows printer driver first",
-                paper_name(requested.width_mm, requested.height_mm)
-            ))
-        })?;
-    let paper_kind = paper
-        .id
-        .parse::<u16>()
-        .ok()
-        .filter(|id| *id > 0)
-        .ok_or_else(|| PrintError::PaperNotFound(paper.name.clone()))?;
-    let orientation = if requested.width_mm > requested.height_mm {
-        "landscape"
-    } else {
-        "portrait"
-    };
-
-    // paperkind 使用驱动编号，不依赖本地化纸型名称，也不让 PDF 首页覆盖任务选纸。
-    Ok(format!(
-        "{}x,fit,{},paperkind={}",
-        copies.max(1),
-        orientation,
-        paper_kind
-    ))
-}
-
 /// 根据纸张尺寸构造自定义 CUPS 介质选项。
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
 pub(crate) fn custom_media_option(width_mm: f64, height_mm: f64) -> String {
@@ -242,7 +211,7 @@ fn is_cups_media_token(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{cups_media_option, resolve_paper_for_print, sumatra_print_settings, PaperInfo};
+    use super::{cups_media_option, resolve_paper_for_print, PaperInfo};
 
     #[test]
     fn windows_paper_uses_measured_orientation_and_nominal_dimensions() {
@@ -262,100 +231,6 @@ mod tests {
             super::windows_physical_paper_dimensions(230.0, 230.5, 230.5, 230.0),
             Some((230.5, 230.0))
         );
-    }
-
-    #[test]
-    fn sumatra_settings_select_custom_driver_paper_and_landscape() {
-        let requested = windows_paper("custom_230x140mm", 230.0, 140.0);
-        let driver = windows_paper("256", 230.0, 140.0);
-        assert_eq!(
-            sumatra_print_settings(2, &requested, &[driver]).unwrap(),
-            "2x,fit,landscape,paperkind=256"
-        );
-    }
-
-    #[test]
-    fn sumatra_settings_require_at_least_one_copy() {
-        let paper = windows_paper("9", 210.0, 297.0);
-        assert_eq!(
-            sumatra_print_settings(0, &paper, std::slice::from_ref(&paper)).unwrap(),
-            "1x,fit,portrait,paperkind=9"
-        );
-    }
-
-    #[test]
-    fn sumatra_settings_reject_rotated_physical_paper() {
-        let requested = windows_paper("custom_297x210mm", 297.0, 210.0);
-        let driver = windows_paper("9", 210.0, 297.0);
-        assert!(sumatra_print_settings(1, &requested, &[driver]).is_err());
-    }
-
-    #[test]
-    fn sumatra_settings_accept_landscape_only_when_driver_physical_page_is_landscape() {
-        let requested = windows_paper("custom_297x210mm", 297.0, 210.0);
-        for ((physical_width, physical_height), allowed) in
-            [((210.0, 297.0), false), ((297.0, 210.0), true)]
-        {
-            let (width, height) = super::windows_physical_paper_dimensions(
-                210.0,
-                297.0,
-                physical_width,
-                physical_height,
-            )
-            .unwrap();
-            let driver = windows_paper("9", width, height);
-            let settings = sumatra_print_settings(1, &requested, &[driver]);
-            assert_eq!(settings.is_ok(), allowed);
-            if allowed {
-                assert_eq!(settings.unwrap(), "1x,fit,landscape,paperkind=9");
-            }
-        }
-    }
-
-    #[test]
-    fn sumatra_settings_prefer_exact_dimensions_over_rotated_match() {
-        let requested = windows_paper("custom", 230.0, 140.0);
-        let rotated = windows_paper("256", 140.0, 230.0);
-        let exact = windows_paper("257", 230.0, 140.0);
-        assert!(sumatra_print_settings(1, &requested, &[rotated, exact])
-            .unwrap()
-            .ends_with("paperkind=257"));
-    }
-
-    #[test]
-    fn sumatra_settings_reject_missing_driver_paper_instead_of_using_pdf_size() {
-        let requested = windows_paper("custom", 230.0, 140.0);
-        let a4 = windows_paper("9", 210.0, 297.0);
-        assert!(matches!(
-            sumatra_print_settings(1, &requested, &[a4]),
-            Err(super::PrintError::PaperNotFound(_))
-        ));
-    }
-
-    #[test]
-    fn sumatra_settings_reject_synthetic_paper_ids() {
-        let paper = windows_paper("label_60x40", 60.0, 40.0);
-        assert!(sumatra_print_settings(1, &paper, std::slice::from_ref(&paper)).is_err());
-    }
-
-    #[test]
-    fn sumatra_settings_keep_portrait_for_tall_and_square_paper() {
-        for (width, height) in [(140.0, 230.0), (50.0, 50.0)] {
-            let paper = windows_paper("256", width, height);
-            assert_eq!(
-                sumatra_print_settings(1, &paper, std::slice::from_ref(&paper)).unwrap(),
-                "1x,fit,portrait,paperkind=256"
-            );
-        }
-    }
-
-    fn windows_paper(id: &str, width_mm: f64, height_mm: f64) -> PaperInfo {
-        PaperInfo {
-            id: id.to_string(),
-            name: "2等分2".to_string(),
-            width_mm,
-            height_mm,
-        }
     }
 
     #[test]

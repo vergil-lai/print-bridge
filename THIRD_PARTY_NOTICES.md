@@ -3,22 +3,15 @@
 This project includes or may distribute third-party components under their own
 licenses.
 
-## SumatraPDF
+## PDFium for Windows x64
 
-PrintBridge includes the Windows portable SumatraPDF executable for PDF
-printing:
+PrintBridge loads `pdfium.dll` in the Windows print worker. The installer
+includes `pdfium-licenses.zip` next to the DLL. The archive contains the
+binary distribution's LICENSE and complete licenses/ directory, including
+the PDFium and third-party notices.
 
-```text
-src-tauri/resources/windows/SumatraPDF.exe
-```
-
-- Project: SumatraPDF
-- Website: https://www.sumatrapdfreader.org/
-- Source code: https://github.com/sumatrapdfreader/sumatrapdf
-- License: GNU General Public License version 3
-- Bundled version: 3.6.1 64-bit portable
-- ZIP SHA-256: `98b33a518d42986856d225064b0cd2d3643ecf78cbf84ab873d26cc51877a544`
-- EXE SHA-256: `719f689b34f47be8ca105ce8484948474dafde0e106bab599e4a89326070c3d0`
-
-SumatraPDF is not covered by this project's Apache License 2.0. Its own license
-terms apply when redistributing binaries that include it.
+- [PDFium source](https://pdfium.googlesource.com/pdfium/+/refs/heads/chromium/8218)
+- [Binaries and licenses](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8218)
+- Build 161.0.8218.0 for Windows x64, without V8 or XFA
+- `pdfium-win-x64.tgz` SHA-256 `b2618ee0062c49b784d42457f8ec9a7fa600f2068f3a3da29abed81966eae6ec`
+- `bin/pdfium.dll` SHA-256 `11d98455fb929224ae006ee7ff4166acd8e251a76bd258938e8baf8a4458d710`

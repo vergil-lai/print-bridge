@@ -1,0 +1,354 @@
+use super::{
+    command_error, devmode_summary, last_os_error,
+    layout::{Device, Layout},
+    open_printer, paper,
+    pdfium::{Document, Page},
+    physical_paper_size, printer_info, read_validated_papers, validate_devmode, wide_null,
+    DriverForm, PrintError, PrintOptions, PrintResult, Printer, PRINTER_HANDLE,
+};
+use crate::printing::{paper_name, transport::Event};
+use print_bridge_core::printing::RenderMode;
+use serde_json::{json, Value};
+use std::ptr;
+use windows_sys::Win32::{
+    Graphics::Gdi::{
+        CreateDCW, DeleteDC, GetDeviceCaps, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_TRUE, DM_COLLATE, DM_COPIES, DM_ORIENTATION, HDC,
+        HORZRES, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY,
+        PHYSICALWIDTH, SRCCOPY, VERTRES,
+    },
+    Graphics::Printing::PRINTER_INFO_5W,
+    Storage::Xps::{
+        AbortDoc, DeviceCapabilitiesW, EndDoc, EndPage, StartDocW, StartPage, DC_COPIES, DOCINFOW,
+    },
+};
+
+type Report<'a> = dyn FnMut(&str, Value) -> PrintResult<()> + 'a;
+
+struct Dc(HDC);
+impl Drop for Dc {
+    /// 释放设备上下文。
+    fn drop(&mut self) {
+        unsafe { DeleteDC(self.0) };
+    }
+}
+
+impl Dc {
+    /// 读取创建后实际生效的物理尺寸、硬边距和分辨率。
+    fn device(&self) -> Device {
+        let cap = |id: u32| unsafe { GetDeviceCaps(self.0, id as i32) };
+        Device {
+            physical: [cap(PHYSICALWIDTH), cap(PHYSICALHEIGHT)],
+            printable: [cap(HORZRES), cap(VERTRES)],
+            offset: [cap(PHYSICALOFFSETX), cap(PHYSICALOFFSETY)],
+            dpi: [cap(LOGPIXELSX), cap(LOGPIXELSY)],
+        }
+    }
+}
+
+struct Job<'a> {
+    dc: &'a Dc,
+    active: bool,
+}
+
+impl Drop for Job<'_> {
+    /// 异常退出时尝试撤销尚未结束的作业。
+    fn drop(&mut self) {
+        if self.active {
+            unsafe { AbortDoc(self.dc.0) };
+        }
+    }
+}
+
+/// 将 GDI 的非正返回值转换为带阶段的打印错误。
+fn check(result: i32, stage: &str) -> PrintResult<()> {
+    if result <= 0 {
+        Err(command_error(stage, last_os_error()))
+    } else {
+        Ok(())
+    }
+}
+
+/// DEVMODE 未提供有效份数时，用当前端口查询设备是否最多只能印一份。
+fn single_copy_only(printer: PRINTER_HANDLE, name: &[u16], mode: &DEVMODEW) -> PrintResult<bool> {
+    let info = printer_info(printer, 5)?;
+    let bytes = std::mem::size_of_val(info.as_slice());
+    if bytes < std::mem::size_of::<PRINTER_INFO_5W>() {
+        return Err(command_error(
+            "GetPrinterW",
+            "incomplete printer port data".into(),
+        ));
+    }
+    let port = unsafe { (*info.as_ptr().cast::<PRINTER_INFO_5W>()).pPortName };
+    let start = port as usize;
+    let base = info.as_ptr() as usize;
+    let end = base + bytes;
+    if start < base
+        || start >= end
+        || !start.is_multiple_of(2)
+        || !unsafe { std::slice::from_raw_parts(port, (end - start) / 2) }.contains(&0)
+    {
+        return Err(command_error("GetPrinterW", "invalid printer port".into()));
+    }
+    let max = unsafe { DeviceCapabilitiesW(name.as_ptr(), port, DC_COPIES, ptr::null_mut(), mode) };
+    Ok(max == 1)
+}
+
+/// 以驱动验证过的表单为起点，仅在宽高交换命中时翻转驱动方向。
+fn configure(
+    settings: &Printer,
+    form: &DriverForm,
+    multi_page: bool,
+    direction: paper::Match,
+    options: &PrintOptions,
+    report: &mut Report<'_>,
+) -> PrintResult<(Dc, Device, u16)> {
+    let printer = settings.handle.0;
+    let name = &settings.name;
+    let original = unsafe { &*form.mode.as_ptr().cast::<DEVMODEW>() };
+    let current = unsafe { original.Anonymous1.Anonymous1.dmOrientation };
+    let orientation = paper::orientation(current, direction)
+        .ok_or_else(|| PrintError::PaperNotFound("driver did not report an orientation".into()))?;
+    let driver_copies = original.dmFields & DM_COPIES != 0;
+    let can_collate = original.dmFields & DM_COLLATE != 0;
+    let copies = if driver_copies && (!multi_page || can_collate) {
+        i16::try_from(options.copies).unwrap_or(1)
+    } else {
+        1
+    };
+    let mut mode = form.mode.clone();
+    let mut repeats = None;
+    for requested in [copies, 1] {
+        mode.copy_from_slice(&form.mode);
+        let fields = unsafe { &mut *mode.as_mut_ptr().cast::<DEVMODEW>() };
+        if direction == paper::Match::Rotated {
+            fields.dmFields |= DM_ORIENTATION;
+            fields.Anonymous1.Anonymous1.dmOrientation = orientation;
+        }
+        if driver_copies {
+            fields.dmFields |= DM_COPIES;
+            fields.Anonymous1.Anonymous1.dmCopies = requested;
+        }
+        if multi_page && requested > 1 {
+            fields.dmFields |= DM_COLLATE;
+            fields.dmCollate = DMCOLLATE_TRUE;
+        }
+        if validate_devmode(printer, name, &mut mode) == 1 {
+            let actual = unsafe { &*mode.as_ptr().cast::<DEVMODEW>() };
+            let effective = (actual.dmFields & DM_COPIES != 0)
+                .then_some(unsafe { actual.Anonymous1.Anonymous1.dmCopies });
+            let ordered = !multi_page
+                || (actual.dmFields & DM_COLLATE != 0 && actual.dmCollate == DMCOLLATE_TRUE);
+            let single_only =
+                effective.is_none() && requested == 1 && single_copy_only(printer, name, actual)?;
+            repeats = paper::repetitions(options.copies, effective, ordered, single_only);
+            report(
+                "copy_validation",
+                json!({"requested":requested,"driver":effective,"ordered":ordered,"single_only":single_only,"repetitions":repeats}),
+            )?;
+            if repeats.is_some() {
+                break;
+            }
+        }
+        if requested == 1 {
+            break;
+        }
+    }
+    let repeats = repeats.ok_or_else(|| {
+        command_error(
+            "DocumentPropertiesW",
+            "driver rejected print settings or copies".into(),
+        )
+    })?;
+    let measured = physical_paper_size(name, &mode)?;
+    report(
+        "paper_validated",
+        json!({"paper":form.paper,"requested_orientation":orientation,
+        "devmode":devmode_summary(&mode),"measured_mm":measured,"repetitions":repeats}),
+    )?;
+    let verify = |actual: (f64, f64)| {
+        if paper::verified(&options.paper, actual) {
+            Ok(())
+        } else {
+            Err(PrintError::PaperNotFound(format!(
+                "requested {}, driver returned {}",
+                paper_name(options.paper.width_mm, options.paper.height_mm),
+                paper_name(actual.0, actual.1)
+            )))
+        }
+    };
+    verify(measured)?;
+    let handle = unsafe {
+        CreateDCW(
+            ptr::null(),
+            name.as_ptr(),
+            ptr::null(),
+            mode.as_ptr().cast(),
+        )
+    };
+    if handle.is_null() {
+        return Err(command_error("CreateDCW", last_os_error()));
+    }
+    let dc = Dc(handle);
+    let device = dc.device();
+    report("printer_dc", json!(device))?;
+    // CreateDCW 可能悄然采用默认配置，必须在 StartDocW 前重新验证。
+    let [w, h] = device.physical.map(f64::from);
+    let [x, y] = device.dpi.map(f64::from);
+    verify((w * 25.4 / x, h * 25.4 / y))?;
+    Ok((dc, device, repeats))
+}
+
+/// 先试同向纸张，再尝试需要驱动翻转方向的表单。
+fn select(
+    printer: &Printer,
+    options: &PrintOptions,
+    multi_page: bool,
+    report: &mut Report<'_>,
+) -> PrintResult<(Dc, Device, u16)> {
+    let request = &options.paper;
+    let forms = read_validated_papers(printer, Some(request), report, |form| form)?;
+    let mut matches: Vec<_> = forms
+        .into_iter()
+        .filter_map(|form| paper::candidate(request, &form.paper).map(|kind| (kind, form)))
+        .collect();
+    matches.sort_by_key(|(kind, _)| *kind);
+    let mut error = PrintError::PaperNotFound(paper_name(request.width_mm, request.height_mm));
+    for (direction, form) in matches {
+        match configure(printer, &form, multi_page, direction, options, report) {
+            Ok(config) => return Ok(config),
+            Err(e) => {
+                report(
+                    "form_rejected",
+                    json!({"form":form.paper.name,"reason":e.to_string()}),
+                )?;
+                error = e;
+            }
+        }
+    }
+    Err(error)
+}
+
+/// 两种路径共用相同的设备坐标和旋转角度，打印途中不切换模式。
+pub(super) fn render_page(
+    page: &Page<'_>,
+    dc: HDC,
+    layout: &Layout,
+    mode: RenderMode,
+) -> PrintResult<()> {
+    match mode {
+        RenderMode::Hdc => page.render(dc, layout),
+        RenderMode::Bitmap => page.render_bands(layout, |y, height, pixels| {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: layout.width,
+                    biHeight: -height, // PDFium 的第一行是顶行。
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let copied = unsafe {
+                StretchDIBits(
+                    dc,
+                    layout.x,
+                    layout.y + y,
+                    layout.width,
+                    height,
+                    0,
+                    0,
+                    layout.width,
+                    height,
+                    pixels.as_ptr().cast(),
+                    &info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                )
+            };
+            if copied != height {
+                return Err(command_error(
+                    "StretchDIBits",
+                    format!("copied {copied} of {height} rows at row {y}"),
+                ));
+            }
+            Ok(())
+        }),
+    }
+}
+
+/// 使用父进程按实际打印机确定的渲染模式提交文档。
+pub(super) fn print(
+    document: &Document,
+    options: &PrintOptions,
+    report: &mut dyn FnMut(Event) -> PrintResult<()>,
+) -> PrintResult<()> {
+    let printer = open_printer(&options.printer_name)?;
+    print_to(&printer, document, options, report, None)
+}
+
+/// 仅 Windows 虚拟打印回归测试指定输出路径，生产请求不接受任意输出文件。
+pub(super) fn print_to(
+    printer: &Printer,
+    document: &Document,
+    options: &PrintOptions,
+    report: &mut dyn FnMut(Event) -> PrintResult<()>,
+    output: Option<&std::path::Path>,
+) -> PrintResult<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let output = output.map(|p| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>());
+    let mode = options.render_mode;
+    report(Event::Trace("render_mode".into(), json!({"mode":mode})))?;
+    let (dc, device, repeats) = select(
+        printer,
+        options,
+        document.count > 1,
+        &mut |stage, details| report(Event::Trace(stage.into(), details)),
+    )?;
+    let title = wide_null("PrintBridge PDF");
+    let info = DOCINFOW {
+        cbSize: std::mem::size_of::<DOCINFOW>() as i32,
+        lpszDocName: title.as_ptr(),
+        lpszOutput: output.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+        ..Default::default()
+    };
+    let mut job = Job {
+        dc: &dc,
+        active: false,
+    };
+    let mut id = 0;
+    for (copy, index) in paper::page_order(document.count, repeats) {
+        let page = document.page(index)?;
+        let size = page.size();
+        let layout = device.fit(size).ok_or_else(|| {
+            command_error(
+                "layout",
+                format!("invalid dimensions for page {}", index + 1),
+            )
+        })?;
+        if copy == 0 && index < 10 {
+            report(Event::Trace(
+                "page_layout".into(),
+                json!({"page":index+1,"points":size,"layout":layout}),
+            ))?;
+        }
+        if !job.active {
+            report(Event::Submitting(document.count))?;
+            id = unsafe { StartDocW(dc.0, &info) };
+            if let Err(error) = check(id, "StartDocW") {
+                return report(Event::StartRejected(error.to_string()));
+            }
+            job.active = true;
+            report(Event::JobStarted(id))?;
+        }
+        check(unsafe { StartPage(dc.0) }, "StartPage")?;
+        render_page(&page, dc.0, &layout, mode)?;
+        check(unsafe { EndPage(dc.0) }, "EndPage")?;
+    }
+    check(unsafe { EndDoc(dc.0) }, "EndDoc")?;
+    job.active = false;
+    // 系统已接收，必须在 DeleteDC、ClosePrinter 等可能阻塞的清理之前确认。
+    report(Event::Submitted(id))
+}

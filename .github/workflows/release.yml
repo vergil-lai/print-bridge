@@ -199,6 +199,10 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
           security find-identity -v -p codesigning "$KEYCHAIN_PATH"
 
+      - name: Verify bundled PDFium and licenses
+        if: startsWith(matrix.platform, 'windows')
+        run: node scripts/verify-windows-pdfium.mjs
+
       - name: Prepare Windows CLI sidecar
         if: startsWith(matrix.platform, 'windows')
         run: node scripts/prepare-windows-cli.mjs x86_64-pc-windows-msvc

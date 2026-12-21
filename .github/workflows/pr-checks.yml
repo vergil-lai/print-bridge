@@ -116,6 +116,9 @@ jobs:
       - name: Test Windows CLI preparation script
         run: node --test scripts/prepare-windows-cli.test.mjs
 
+      - name: Verify bundled PDFium and licenses
+        run: node scripts/verify-windows-pdfium.mjs
+
       - name: Prepare Windows CLI sidecar
         run: node scripts/prepare-windows-cli.mjs x86_64-pc-windows-msvc
 
@@ -124,6 +127,15 @@ jobs:
 
       - name: Test Rust workspace
         run: cargo test --workspace
+
+      - name: Check alternating A4 orientation with Microsoft Print to PDF
+        shell: pwsh
+        run: |
+          if (Get-Printer -Name 'Microsoft Print to PDF' -ErrorAction SilentlyContinue) {
+            cargo test -p print-bridge-runtime microsoft_pdf_alternates_a4_orientation -- --ignored
+          } else {
+            Write-Output '::notice::Microsoft Print to PDF is unavailable on this runner'
+          }
 
       - name: Typecheck desktop frontend
         run: pnpm --dir apps/desktop typecheck

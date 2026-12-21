@@ -16,8 +16,6 @@ use state::AgentState;
 #[cfg(test)]
 use std::io;
 use std::sync::Arc;
-#[cfg(target_os = "windows")]
-use tauri::path::BaseDirectory;
 use tauri::Manager;
 
 #[cfg(test)]
@@ -81,7 +79,7 @@ pub fn run() {
             tray::setup_tray(app, config.app.language)?;
             #[cfg(target_os = "macos")]
             app.set_dock_visibility(false);
-            let printing = print_backend(app)?;
+            let printing = print_backend()?;
             let paths = RuntimePaths::new(
                 config_path,
                 app_config_dir.clone(),
@@ -159,19 +157,14 @@ pub fn run_cli_from_env() -> i32 {
     cli::run_cli_from_env()
 }
 
-/// 选择当前平台的打印后端，并在需要时注入打包资源。
-fn print_backend(app: &tauri::App) -> tauri::Result<Box<dyn printing::PrintBackend + Send + Sync>> {
-    #[cfg(target_os = "windows")]
+/// Windows 仅由桌面 Agent 启动自身的独立打印模式。
+fn print_backend() -> tauri::Result<Box<dyn printing::PrintBackend + Send + Sync>> {
+    #[cfg(windows)]
     {
-        let sumatra_path = app
-            .path()
-            .resolve("SumatraPDF.exe", BaseDirectory::Resource)?;
-        Ok(printing::windows_backend(sumatra_path))
+        Ok(printing::windows_backend(std::env::current_exe()?))
     }
-
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(windows))]
     {
-        let _ = app;
         Ok(printing::default_backend())
     }
 }

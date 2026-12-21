@@ -1,8 +1,8 @@
 use crate::{
     config::AgentConfig,
     document::{calibration_page_to_pdf, DocumentError},
-    printing::{paper_name, PaperInfo, PrintError, PrintOptions},
-    protocol::EffectivePaper,
+    printing::{PrintError, PrintOptions},
+    queue::paper_info_from_effective,
     state::AgentState,
 };
 use std::path::{Path, PathBuf};
@@ -32,67 +32,47 @@ pub async fn print_calibration_page_with_config(
     state: &AgentState,
     config: AgentConfig,
 ) -> Result<(), TestPrintError> {
-    let printer_name = config
-        .printing
-        .default_printer
-        .ok_or(TestPrintError::PrinterNotConfigured)?;
-    let paper = config
-        .printing
-        .default_paper
-        .ok_or(TestPrintError::PaperNotConfigured)?;
     let path = calibration_temp_path();
-    let result = print_calibration_page_inner(state, printer_name, paper, &path).await;
+    let result = print_calibration_page_inner(state, &config, &path).await;
     let _ = std::fs::remove_file(&path);
 
     result
 }
 
+/// 使用传入的设置快照打印校准页，允许测试尚未保存的渲染选项。
 async fn print_calibration_page_inner(
     state: &AgentState,
-    printer_name: String,
-    paper: EffectivePaper,
+    config: &AgentConfig,
     path: &Path,
 ) -> Result<(), TestPrintError> {
-    calibration_page_to_pdf(&paper, path)?;
+    let printer_name = config
+        .printing
+        .default_printer
+        .as_ref()
+        .ok_or(TestPrintError::PrinterNotConfigured)?;
+    let paper = config
+        .printing
+        .default_paper
+        .as_ref()
+        .ok_or(TestPrintError::PaperNotConfigured)?;
+    calibration_page_to_pdf(paper, path)?;
 
     let options = PrintOptions {
-        printer_name,
-        paper: paper_info_from_effective(&paper),
+        #[cfg(windows)]
+        render_mode: config.printing.render_mode(printer_name),
+        printer_name: printer_name.clone(),
+        paper: paper_info_from_effective(paper),
         copies: 1,
     };
-    let _print_guard = state.print_lock.lock().await;
-    state.printing.print_pdf(path, &options)?;
+    crate::queue::submit_pdf(state, path, &options).await?;
 
     Ok(())
 }
 
+/// 为每次校准生成独立的临时路径。
 fn calibration_temp_path() -> PathBuf {
     std::env::temp_dir().join(format!(
         "print-bridge-calibration-{}.pdf",
         uuid::Uuid::new_v4()
     ))
-}
-
-fn paper_info_from_effective(paper: &EffectivePaper) -> PaperInfo {
-    PaperInfo {
-        id: format!(
-            "custom_{}x{}mm",
-            format_paper_dimension(paper.width_mm),
-            format_paper_dimension(paper.height_mm)
-        ),
-        name: paper_name(paper.width_mm, paper.height_mm),
-        width_mm: paper.width_mm,
-        height_mm: paper.height_mm,
-    }
-}
-
-fn format_paper_dimension(value: f64) -> String {
-    if value.fract().abs() < f64::EPSILON {
-        format!("{value:.0}")
-    } else {
-        format!("{value:.2}")
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
-    }
 }

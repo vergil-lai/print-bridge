@@ -422,4 +422,4 @@ PrintBridge 运行在用户本机，能够访问本机打印机。部署时请�
 
 [Apache License 2.0](./LICENSE)。
 
-Windows 版本随包使用的 SumatraPDF 适用其自身许可证。详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+Windows 版本随包使用的 PDFium 适用其自身许可证。详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

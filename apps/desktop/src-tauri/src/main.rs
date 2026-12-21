@@ -1,7 +1,13 @@
 // 防止 Windows release 版本额外弹出控制台窗口，请勿删除！！
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+/// 在初始化桌面应用前分流 Windows 打印子进程和命令行调用。
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--print-worker")) {
+        std::process::exit(print_bridge_lib::printing::run_print_worker());
+    }
+
     #[cfg(not(target_os = "windows"))]
     if is_cli_invocation() {
         std::process::exit(print_bridge_lib::run_cli_from_env());

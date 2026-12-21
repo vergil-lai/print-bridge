@@ -63,7 +63,7 @@ PrintBridge/                       # Cargo workspace（5 个成员）
 │   │       │   ├── product_cli.rs # 桌面产品适配器（自启动、语言）
 │   │       │   ├── commands.rs    # Tauri 命令（配置、日志、测试打印）
 │   │       │   └── tray.rs        # 系统托盘
-│   │       ├── resources/         # SumatraPDF.exe（Windows）
+│   │       ├── resources/         # pdfium.dll（Windows）
 │   │       └── tests/             # 集成测试
 │   └── server/                    # Linux headless 二进制
 │       ├── src/
@@ -123,9 +123,9 @@ AgentRuntime 生命周期、平台适配器和所有后台任务。
 | 文件 | 职责 | 注意事项 |
 |------|------|---------|
 | `queue.rs` | `QueueState`（FIFO + 去重），`run_worker`（串行循环），`process_job_inner`（下载 → 转换 → 打印）。`html`、`raw-html` 和 `raw` 作业有独立路径。 | 单 worker = 严格串行执行。`print_html_job` 渲染为临时 PDF 后复用 PDF 提交路径。临时文件清理至关重要。 |
-| `printing/mod.rs` | 平台分发（`default_backend`），`sumatra_print_settings`。 | 后端在编译时选择（`#[cfg(target_os = ...)]`）。 |
+| `printing/mod.rs` | 平台分发（`default_backend`），`windows_backend`。 | 后端在编译时选择（`#[cfg(target_os = ...)]`）。 |
 | `printing/cups.rs` | macOS/Linux 后端：`lp`、`lpstat`、`lpoptions`。通过 `lpstat -W completed` 跟踪作业。 | 从 `lp` 输出解析作业 ID 较脆弱。 |
-| `printing/windows.rs` | Windows 后端：PDF 使用 SumatraPDF CLI，raw 使用 Win32 Spooler API。 | 无作业跟踪（`tracking_supported: false`）。 |
+| `printing/windows.rs` | Windows 后端：PDF 使用 PDFium + GDI，raw 使用 Win32 Spooler API。 | 无作业跟踪（`tracking_supported: false`）。 |
 | `document.rs` | Magic byte 检测（PDF/PNG/JPEG），通过 `printpdf` 进行图片→PDF 转换。 | 标签打印机假设 203 DPI。 |
 | `office.rs` + `office/` | Office 格式检测 + 转换。macOS/Linux：LibreOffice（`libreoffice.rs`）。Windows：Microsoft Office → WPS Office → LibreOffice（`windows.rs`）。 | 仅在转换器不可用时回退；转换保真度取决于实际软件。120 秒转换超时。 |
 | `download.rs` | `download_to_temp`：HTTP/HTTPS 流式 + data URL。双层大小限制。超时。 | Content-Length 检查 + 流式字节计数。出错时清理部分文件。 |
@@ -210,7 +210,7 @@ AgentRuntime 生命周期、平台适配器和所有后台任务。
 | 路径 | 用途 |
 |------|------|
 | `apps/desktop/src-tauri/tauri.conf.json` | 应用配置：标识符 `com.vergil.printbridge`，窗口 960×680，更新器端点 |
-| `apps/desktop/src-tauri/tauri.windows.conf.json` | Windows 覆盖配置：打包 `SumatraPDF.exe` 作为资源 |
+| `apps/desktop/src-tauri/tauri.windows.conf.json` | Windows 覆盖配置：打包 `pdfium.dll` 作为资源 |
 | `apps/desktop/src-tauri/capabilities/default.json` | 主窗口权限：core、dialog、opener 默认 |
 | `apps/desktop/src-tauri/capabilities/desktop.json` | 桌面权限：自启动、日志、更新器、进程、dialog、opener |
 | `apps/server/packaging/deb/control` | deb 包元数据（`print-bridge-server`，依赖 systemd + cups-client + libreoffice） |

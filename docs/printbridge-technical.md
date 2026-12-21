@@ -13,7 +13,7 @@
 | 后端        | Rust + [Axum](https://docs.rs/axum/latest/axum/) + [Tokio](https://tokio.rs/)        |
 | 存储        | JSON配置文件 + [SQLite](https://www.sqlite.org/)                                     |
 | Office 转换 | Windows：Microsoft Office → WPS Office → LibreOffice；macOS/Linux：LibreOffice     |
-| 平台打印    | [SumatraPDF](https://www.sumatrapdfreader.org/)(Windows) / CUPS `lp` (macOS/Linux)   |
+| 平台打印    | [PDFium](https://pdfium.googlesource.com/pdfium/) + GDI (Windows) / CUPS `lp` (macOS/Linux)   |
 
 ## 当前架构
 
@@ -127,7 +127,7 @@ PrintBridge 是本机打印 Agent，不是打印机驱动，也不替代系统�
 - 网络安全模型同时包含客户端 IP 白名单和 WebSocket Origin 白名单
 - 打印队列串行执行
 - `submitted` / `success` 表示已提交到系统打印队列，不表示打印机已经真实出纸
-- Windows 使用随包资源中的 SumatraPDF
+- Windows 使用随包的 PDFium 和系统 GDI
 - macOS 和 Linux 使用系统 CUPS 命令行工具
 
 ## 支持范围
@@ -720,17 +720,8 @@ cargo test --workspace
 
 ## 平台说明
 
-Windows 打印依赖随包资源中的 SumatraPDF：
+Windows 桌面 Agent 通过独立工作进程加载随包的 `pdfium.dll`，按任务配置纸型、方向和份数，再通过 GDI 提交打印。驱动拒绝所需方向时，任务在提交前失败。安装目录中的 `pdfium-licenses.zip` 包含第三方许可，版本和校验值见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 
-```text
-apps/desktop/src-tauri/resources/windows/SumatraPDF.exe
-```
-
-当前资源来自 SumatraPDF 3.6.1 64-bit portable：
-
-```text
-ZIP SHA-256: 98b33a518d42986856d225064b0cd2d3643ecf78cbf84ab873d26cc51877a544
-EXE SHA-256: 719f689b34f47be8ca105ce8484948474dafde0e106bab599e4a89326070c3d0
-```
+Windows 默认由 PDFium 直接绘制到打印机设备上下文（HDC）。如某台打印机出现乱码、内容缺失或空白，请在桌面端「设置」的「打印兼容模式」中选择该打印机，勾选「以图像方式打印 PDF」并保存。该设置按 Windows 打印队列名称保存，不改变默认打印机。任务使用实际目标打印机对应的设置，包括转换为 PDF 的文件和校准页。图像模式按打印分辨率分块渲染，可能增加耗时和内存占用。取消勾选并保存即可恢复 HDC。RAW 打印不受影响。
 
 macOS 和 Linux 打印依赖系统 CUPS 命令行工具：`lpstat`、`lpoptions` 和 `lp`。PrintBridge 不会自动安装 CUPS 或打印机驱动；如果系统缺少这些命令，CLI 和 Agent 会返回明确错误，提示先安装或启用 CUPS。

@@ -422,4 +422,4 @@ If you encounter a problem or have an improvement to suggest, feel free to open 
 
 [Apache License 2.0](./LICENSE).
 
-The Windows build bundles SumatraPDF, which is covered by its own license. See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+The Windows build bundles PDFium, which is covered by its own license. See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).

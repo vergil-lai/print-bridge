@@ -287,6 +287,35 @@ async fn print_downloaded_file(
     result
 }
 
+/// 普通任务和校准页共用串行锁。等待方取消后，阻塞作业仍持锁直到子进程退出。
+pub(crate) async fn submit_pdf(
+    state: &AgentState,
+    path: &Path,
+    options: &PrintOptions,
+) -> Result<crate::printing::PrintSubmission, PrintError> {
+    #[cfg(windows)]
+    {
+        let guard = state.print_lock.clone().lock_owned().await;
+        let backend = state.printing.clone();
+        let path = path.to_owned();
+        let options = options.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            backend.print_pdf(&path, &options)
+        })
+        .await
+        .map_err(|error| PrintError::CommandFailed {
+            command: "PDF print worker".into(),
+            message: error.to_string(),
+        })?
+    }
+    #[cfg(not(windows))]
+    {
+        let _guard = state.print_lock.lock().await;
+        state.printing.print_pdf(path, options)
+    }
+}
+
 /// 把 PDF 提交给系统打印队列，并复用既有状态追踪和历史记录逻辑。
 async fn submit_pdf_and_track(
     state: &AgentState,
@@ -302,12 +331,7 @@ async fn submit_pdf_and_track(
         Some(options),
     )
     .await;
-    let print_result = {
-        let _print_guard = state.print_lock.lock().await;
-        state.printing.print_pdf(pdf_path, options)
-    };
-
-    let submission = print_result?;
+    let submission = submit_pdf(state, pdf_path, options).await?;
     push_log_with_metadata(
         state,
         queued_job,
@@ -344,14 +368,6 @@ fn resolve_print_options(
     queued_job: &QueuedJob,
     config: &AgentConfig,
 ) -> Result<PrintOptions, ProcessJobError> {
-    resolve_file_print_options(queued_job, config)
-}
-
-/// 解析文件类打印任务的打印机、纸张和份数设置。
-fn resolve_file_print_options(
-    queued_job: &QueuedJob,
-    config: &AgentConfig,
-) -> Result<PrintOptions, ProcessJobError> {
     let printer_name = resolve_printer_name(queued_job, config)?;
     let paper = queued_job
         .job
@@ -366,6 +382,8 @@ fn resolve_file_print_options(
     }
 
     Ok(PrintOptions {
+        #[cfg(windows)]
+        render_mode: config.printing.render_mode(&printer_name),
         printer_name,
         paper: paper_info_from_effective(&paper),
         copies,
@@ -517,7 +535,7 @@ fn office_format_name(format: OfficeFormat) -> &'static str {
 }
 
 /// 把协议中的纸张尺寸转换为打印后端使用的纸张结构。
-fn paper_info_from_effective(paper: &EffectivePaper) -> PaperInfo {
+pub(crate) fn paper_info_from_effective(paper: &EffectivePaper) -> PaperInfo {
     PaperInfo {
         id: format!(
             "custom_{}x{}mm",
@@ -816,6 +834,29 @@ mod worker_tests {
     }
 
     #[test]
+    fn resolve_print_options_enforces_copy_limits_and_defaults_to_one() {
+        let mut config = config_with_defaults(Some(default_paper()));
+        config.limits.max_copies = 3;
+        let mut queued = queued_job(job_with(
+            "copies",
+            SupportedFormat::Pdf,
+            "http://127.0.0.1/file.pdf",
+            3,
+            None,
+        ));
+        assert_eq!(resolve_print_options(&queued, &config).unwrap().copies, 3);
+        queued.job.copies = None;
+        assert_eq!(resolve_print_options(&queued, &config).unwrap().copies, 1);
+        for copies in [0, 4] {
+            queued.job.copies = Some(copies);
+            assert!(matches!(
+                resolve_print_options(&queued, &config),
+                Err(ProcessJobError::CopiesOutOfRange)
+            ));
+        }
+    }
+
+    #[test]
     fn resolve_print_options_uses_default_paper_when_job_has_none() {
         let config = config_with_defaults(Some(EffectivePaper {
             width_mm: 80.0,
@@ -851,6 +892,40 @@ mod worker_tests {
         let options = resolve_print_options(&queued, &config).unwrap();
 
         assert_eq!(options.printer_name, "Printer B");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn render_mode_follows_the_target_printer_and_calibration_draft() {
+        use print_bridge_core::printing::RenderMode;
+        let mut config = config_with_defaults(Some(default_paper()));
+        config.printing.bitmap_printers.push("Printer A".into());
+        let mut job = job_with(
+            "mode",
+            SupportedFormat::Pdf,
+            "http://127.0.0.1/file.pdf",
+            1,
+            None,
+        );
+        job.printer_name = None;
+        let default = resolve_print_options(&queued_job(job.clone()), &config).unwrap();
+        assert_eq!(default.render_mode, RenderMode::Bitmap);
+        job.printer_name = Some("Printer B".into());
+        let options = resolve_print_options(&queued_job(job), &config).unwrap();
+        assert_eq!(options.render_mode, RenderMode::Hdc);
+        let backend = MockPrintBackend::default();
+        let calls = backend.calls.clone();
+        let state = AgentState::with_printing(config.clone(), Box::new(backend));
+        config.printing.bitmap_printers.clear();
+        crate::test_print::print_calibration_page_with_config(&state, config)
+            .await
+            .unwrap();
+        crate::test_print::print_calibration_page(&state)
+            .await
+            .unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0].options.render_mode, RenderMode::Hdc);
+        assert_eq!(calls[1].options.render_mode, RenderMode::Bitmap);
     }
 
     #[tokio::test]
@@ -1584,6 +1659,8 @@ mod worker_tests {
                 default_printer: Some("Printer A".to_string()),
                 default_paper,
                 default_copies: 1,
+                #[cfg(windows)]
+                bitmap_printers: Vec::new(),
             },
             ..AgentConfig::default()
         }

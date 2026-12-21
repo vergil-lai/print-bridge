@@ -78,6 +78,8 @@ fn agent_config_json_roundtrips() {
                 height_mm: 40.0,
             }),
             default_copies: 2,
+            #[cfg(windows)]
+            bitmap_printers: vec!["TSC TE244".into()],
         },
         limits: LimitsConfig {
             max_file_size_mb: 10,
