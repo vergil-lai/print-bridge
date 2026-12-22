@@ -199,7 +199,9 @@ pub enum UiLanguage {
 
 /// 远程任务轮询和状态回报设置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RemoteConfig {
+    pub heartbeat: HeartbeatConfig,
     pub enabled: bool,
     pub endpoint_url: Option<String>,
     pub bearer_token: Option<String>,
@@ -210,9 +212,181 @@ pub struct RemoteConfig {
     pub history_retention_days: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeartbeatConfig {
+    pub enabled: bool,
+    pub endpoint_url: Option<String>,
+    pub bearer_token: Option<String>,
+    pub interval_seconds: u64,
+    pub include_printers: bool,
+    pub include_virtual_printers: bool,
+}
+
+impl Default for HeartbeatConfig {
+    /// Old installations never start monitoring implicitly.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint_url: None,
+            bearer_token: None,
+            interval_seconds: 30,
+            include_printers: true,
+            include_virtual_printers: false,
+        }
+    }
+}
+
+pub const HEARTBEAT_INTERVAL: std::ops::RangeInclusive<u64> = 10..=3600;
+
+#[derive(PartialEq, Eq)]
+pub struct HeartbeatTarget<'a> {
+    pub url: url::Url,
+    pub token: Option<&'a str>,
+    pub device_id: &'a str,
+    pub device_name: Option<&'a str>,
+    pub inherited: bool,
+}
+
+/// Normalize blank optional fields at the configuration boundary.
+fn nonempty(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+impl RemoteConfig {
+    /// Heartbeat-only edits must not interrupt receipt delivery.
+    pub fn same_task_settings(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.endpoint_url == other.endpoint_url
+            && self.bearer_token == other.bearer_token
+            && self.device_id == other.device_id
+            && self.device_name == other.device_name
+            && self.poll_interval_seconds == other.poll_interval_seconds
+            && self.max_report_retries == other.max_report_retries
+            && self.history_retention_days == other.history_retention_days
+    }
+
+    /// Compare only the inputs used by heartbeat scheduling and authentication.
+    pub fn same_heartbeat_settings(&self, other: &Self) -> bool {
+        self.heartbeat == other.heartbeat
+            && self.device_id == other.device_id
+            && self.device_name == other.device_name
+            && (nonempty(&self.heartbeat.endpoint_url).is_some()
+                || (self.endpoint_url == other.endpoint_url
+                    && self.bearer_token == other.bearer_token))
+    }
+
+    /// Assign an identity only for an explicit configuration change.
+    pub fn ensure_device_id(&mut self) {
+        if nonempty(&self.device_id).is_none() {
+            self.device_id = Some(uuid::Uuid::now_v7().to_string());
+        }
+    }
+
+    /// Invalid settings from a manual edit must not block unrelated saves or shutdown.
+    pub fn validate_heartbeat_change(&self, previous: &Self) -> Result<(), &'static str> {
+        let h = &self.heartbeat;
+        if h == &previous.heartbeat && (!h.enabled || self.same_heartbeat_settings(previous)) {
+            return Ok(());
+        }
+        if !h.enabled && previous.heartbeat.enabled {
+            let mut disabled = previous.heartbeat.clone();
+            disabled.enabled = false;
+            if h == &disabled {
+                return Ok(());
+            }
+        }
+        self.validate_heartbeat()
+    }
+
+    /// Validate stored settings without requiring a task endpoint for independent monitoring.
+    pub fn validate_heartbeat(&self) -> Result<(), &'static str> {
+        if self.heartbeat.enabled {
+            return self.resolve_heartbeat_target().map(|_| ());
+        }
+        self.validate_interval()?;
+        if let Some(raw) = nonempty(&self.heartbeat.endpoint_url) {
+            heartbeat_url(raw)?;
+        }
+        Ok(())
+    }
+
+    /// Apply the same limits to saved settings and unsaved tests.
+    fn validate_interval(&self) -> Result<(), &'static str> {
+        if !HEARTBEAT_INTERVAL.contains(&self.heartbeat.interval_seconds) {
+            return Err("heartbeat interval must be 10–3600 seconds");
+        }
+        Ok(())
+    }
+
+    /// Select credentials by configuration intent, including when both URLs are identical.
+    pub fn resolve_heartbeat_target(&self) -> Result<HeartbeatTarget<'_>, &'static str> {
+        self.validate_interval()?;
+        let explicit = nonempty(&self.heartbeat.endpoint_url);
+        let raw = explicit
+            .or_else(|| nonempty(&self.endpoint_url))
+            .ok_or("set a task URL or an independent heartbeat URL")?;
+        let target = HeartbeatTarget {
+            url: heartbeat_url(raw)?,
+            token: if explicit.is_some() {
+                nonempty(&self.heartbeat.bearer_token)
+            } else {
+                nonempty(&self.bearer_token)
+            },
+            device_id: nonempty(&self.device_id).ok_or("heartbeat device ID missing")?,
+            device_name: nonempty(&self.device_name),
+            inherited: explicit.is_none(),
+        };
+        if [Some(target.device_id), target.device_name, target.token]
+            .into_iter()
+            .flatten()
+            .any(|s| s.chars().any(char::is_control))
+        {
+            return Err("invalid heartbeat header");
+        }
+        Ok(target)
+    }
+
+    /// Exclude credentials and URL parameters from command output.
+    pub fn redacted(mut self) -> Self {
+        self.bearer_token = None;
+        self.heartbeat.bearer_token = None;
+        for field in [&mut self.endpoint_url, &mut self.heartbeat.endpoint_url] {
+            *field = nonempty(field)
+                .and_then(|s| heartbeat_url(s).ok())
+                .map(|mut u| {
+                    u.set_query(None);
+                    u.to_string()
+                });
+        }
+        self
+    }
+}
+
+/// Reject userinfo, fragments and ambiguous relative URLs.
+fn heartbeat_url(raw: &str) -> Result<url::Url, &'static str> {
+    let invalid = "invalid HTTP(S) heartbeat URL";
+    let u = url::Url::parse(raw).map_err(|_| invalid)?;
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host_str().is_none()
+        || !raw
+            .get(u.scheme().len()..)
+            .is_some_and(|s| s.starts_with("://") && !s.starts_with(":///"))
+        || raw.contains('\\')
+        || raw.chars().any(char::is_whitespace)
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(invalid);
+    }
+    Ok(u)
+}
+
 impl Default for RemoteConfig {
     fn default() -> Self {
         Self {
+            heartbeat: HeartbeatConfig::default(),
             enabled: false,
             endpoint_url: None,
             bearer_token: None,
@@ -264,6 +438,13 @@ impl Default for AgentConfig {
 impl AgentConfig {
     /// 保持兼容字段为本机默认值；服务端实际监听地址由 server 模块决定。
     pub fn normalized(mut self) -> Self {
+        let h = &mut self.remote.heartbeat;
+        h.endpoint_url = nonempty(&h.endpoint_url).map(str::to_owned);
+        h.bearer_token = h
+            .endpoint_url
+            .as_ref()
+            .and_then(|_| nonempty(&h.bearer_token))
+            .map(str::to_owned);
         self.service.host = "127.0.0.1".to_string();
         self.security.allowed_ips = normalize_allowed_ips(self.security.allowed_ips);
         self

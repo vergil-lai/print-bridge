@@ -32,6 +32,11 @@ enum CliCommand {
     Paper(PaperArgs),
     Origin(OriginArgs),
     Remote(RemoteArgs),
+    /// Opt-in monitoring. Device and queue names can reveal internal information.
+    Heartbeat {
+        #[command(subcommand)]
+        command: HeartbeatCommand,
+    },
     Task(TaskArgs),
     Logs,
     TestRemote,
@@ -87,6 +92,8 @@ enum ExportField {
     ServicePort,
     AllowedOrigins,
     AllowedIps,
+    Heartbeat,
+    HeartbeatToken,
     RemoteEnabled,
     RemoteUrl,
     RemoteToken,
@@ -99,6 +106,10 @@ fn export_options(fields: &[ExportField]) -> ExportConfigOptions {
         return ExportConfigOptions::all();
     }
     ExportConfigOptions {
+        heartbeat: fields.iter().any(|f| matches!(f, ExportField::Heartbeat)),
+        heartbeat_token: fields
+            .iter()
+            .any(|f| matches!(f, ExportField::HeartbeatToken)),
         service_port: fields
             .iter()
             .any(|field| matches!(field, ExportField::ServicePort)),
@@ -223,7 +234,8 @@ async fn monitor(
             )
         }
         MonitorCommand::Tracking { enabled, report } => {
-            let mut cfg = get_config(service).await?;
+            let expected = get_config(service).await?;
+            let mut cfg = expected.clone();
             if let Some(v) = enabled {
                 cfg.printing.track_jobs = v;
             }
@@ -234,7 +246,7 @@ async fn monitor(
                 &serde_json::json!({"track_jobs":cfg.printing.track_jobs,"report_job_status":cfg.printing.report_job_status}),
             )?;
             if enabled.is_some() || report.is_some() {
-                save_config(service, cfg).await?;
+                save_config(service, cfg, expected).await?;
             }
             return Ok(result);
         }
@@ -313,6 +325,120 @@ struct OriginArgs {
 enum OriginCommand {
     Add { origin: String },
     Delete { origin: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum HeartbeatCommand {
+    Set(HeartbeatOptions),
+    /// Send a single test POST without persisting overrides.
+    Test(HeartbeatOptions),
+    Status,
+    Retry,
+}
+
+#[derive(Debug, Args)]
+struct HeartbeatOptions {
+    #[arg(long)]
+    enabled: Option<bool>,
+    /// Select a separate endpoint. Omit --token-file to use no authorization.
+    #[arg(long, conflicts_with = "inherit")]
+    url: Option<String>,
+    #[arg(long, conflicts_with = "token_file")]
+    inherit: bool,
+    #[arg(long, conflicts_with = "clear_token")]
+    token_file: Option<std::path::PathBuf>,
+    #[arg(long)]
+    clear_token: bool,
+    #[arg(long)]
+    interval: Option<u64>,
+    #[arg(long)]
+    printers: Option<bool>,
+    #[arg(long)]
+    virtual_printers: Option<bool>,
+}
+
+/// Apply a single atomic edit to the draft used by save or test.
+async fn heartbeat(
+    command: HeartbeatCommand,
+    service: &CommandService,
+) -> Result<String, CommandError> {
+    let test = matches!(command, HeartbeatCommand::Test(_));
+    let opts = match command {
+        HeartbeatCommand::Status => {
+            let CommandResult::Heartbeat(status) =
+                service.execute(Command::HeartbeatStatus).await?
+            else {
+                return unexpected();
+            };
+            let remote = get_config(service).await?.remote;
+            let target = remote.resolve_heartbeat_target().ok();
+            let auth = target
+                .as_ref()
+                .map(|t| match (t.inherited, t.token.is_some()) {
+                    (_, false) => "none",
+                    (true, true) => "task",
+                    (false, true) => "heartbeat",
+                });
+            let mut details = serde_json::to_value(status).expect("heartbeat status");
+            details["enabled"] = remote.heartbeat.enabled.into();
+            details["authentication"] = serde_json::json!(auth);
+            details["endpoint_url"] = serde_json::json!(target.map(|mut t| {
+                t.url.set_query(None);
+                t.url.to_string()
+            }));
+            return json(&details);
+        }
+        HeartbeatCommand::Retry => {
+            service.execute(Command::RetryHeartbeat).await?;
+            return Ok("heartbeat retry requested\n".into());
+        }
+        HeartbeatCommand::Set(v) | HeartbeatCommand::Test(v) => v,
+    };
+    let expected = get_config(service).await?;
+    let mut config = expected.clone();
+    let h = &mut config.remote.heartbeat;
+    let invalid = |msg| CommandError::new(CommandErrorKind::InvalidInput, msg);
+    if opts.inherit {
+        h.endpoint_url = None;
+        h.bearer_token = None;
+    }
+    if let Some(url) = opts.url {
+        if url.trim().is_empty() {
+            return Err(invalid("enter a heartbeat URL or use --inherit"));
+        }
+        h.endpoint_url = Some(url);
+        h.bearer_token = None;
+    }
+    if opts.clear_token {
+        h.bearer_token = None;
+    }
+    if let Some(file) = opts.token_file {
+        if h.endpoint_url.is_none() {
+            return Err(invalid("heartbeat token requires an explicit URL"));
+        }
+        h.bearer_token = Some(
+            std::fs::read_to_string(file)
+                .map_err(|_| invalid("cannot read heartbeat credential"))?,
+        );
+    }
+    if let Some(v) = opts.enabled {
+        h.enabled = v;
+    }
+    if let Some(v) = opts.interval {
+        h.interval_seconds = v;
+    }
+    if let Some(v) = opts.printers {
+        h.include_printers = v;
+    }
+    if let Some(v) = opts.virtual_printers {
+        h.include_virtual_printers = v;
+    }
+    if test {
+        service.execute(Command::TestHeartbeat { config }).await?;
+        return Ok("heartbeat test succeeded\n".into());
+    }
+    save_config(service, config, expected).await?;
+    Ok("heartbeat configuration updated\n".into())
 }
 
 #[derive(Debug, Args)]
@@ -474,6 +600,7 @@ async fn execute(
         CliCommand::Printer(args) => printer(args, service).await,
         CliCommand::Paper(args) => paper(args, service).await,
         CliCommand::Origin(args) => origin(args, service).await,
+        CliCommand::Heartbeat { command } => heartbeat(command, service).await,
         CliCommand::Remote(args) => remote(args, service).await,
         CliCommand::Task(args) => task(args, service).await,
         CliCommand::Logs => result_json(service.execute(Command::GetLogs).await?),
@@ -529,7 +656,11 @@ async fn config(
     interaction: &dyn CliInteraction,
 ) -> Result<String, CommandError> {
     match args.command {
-        None => result_json(service.execute(Command::GetConfig).await?),
+        None => {
+            let mut config = get_config(service).await?;
+            config.remote = config.remote.redacted();
+            result_json(CommandResult::Config(Box::new(config)))
+        }
         Some(ConfigCommand::Validate { path }) => {
             service.execute(Command::ValidateConfig { path }).await?;
             Ok("configuration is valid\n".into())
@@ -540,12 +671,20 @@ async fn config(
             password_file,
             allow_empty_password,
         }) => {
+            let options = export_options(&only);
+            if options.heartbeat_token && !options.heartbeat {
+                return Err(CommandError::new(
+                    CommandErrorKind::InvalidInput,
+                    "--only heartbeat-token requires --only heartbeat",
+                ));
+            }
             let password = export_password(password_file.as_deref(), interaction)?;
             let config = get_config(service).await?;
-            let options = export_options(&only);
             if password.is_empty()
-                && options.remote_bearer_token
-                && config.remote.bearer_token.is_some()
+                && ((options.remote_bearer_token && config.remote.bearer_token.is_some())
+                    || (options.heartbeat
+                        && options.heartbeat_token
+                        && config.remote.heartbeat.bearer_token.is_some()))
             {
                 approve_empty_password(allow_empty_password, interaction)?;
             }
@@ -688,7 +827,8 @@ async fn service_config(
     args: ServiceArgs,
     service: &CommandService,
 ) -> Result<String, CommandError> {
-    let mut config = get_config(service).await?;
+    let expected = get_config(service).await?;
+    let mut config = expected.clone();
     match args.command {
         None => json(&config.service),
         Some(ServiceCommand::SetPort { port }) => {
@@ -711,14 +851,15 @@ async fn service_config(
                     })?;
             }
             config.service.port = port;
-            save_config(service, config).await?;
+            save_config(service, config, expected).await?;
             Ok("service port updated; restart the agent to apply it\n".into())
         }
     }
 }
 
 async fn ip(args: IpArgs, service: &CommandService) -> Result<String, CommandError> {
-    let mut config = get_config(service).await?;
+    let expected = get_config(service).await?;
+    let mut config = expected.clone();
     match args.command {
         None => return json(&config.security.allowed_ips),
         Some(IpCommand::Add { entry }) => {
@@ -741,16 +882,17 @@ async fn ip(args: IpArgs, service: &CommandService) -> Result<String, CommandErr
             config.security.allowed_ips = normalize_allowed_ips(config.security.allowed_ips);
         }
     }
-    save_config(service, config).await?;
+    save_config(service, config, expected).await?;
     Ok("allowed IPs updated\n".into())
 }
 
 async fn printer(args: PrinterArgs, service: &CommandService) -> Result<String, CommandError> {
     match (args.command, args.printer_name) {
         (Some(PrinterCommand::SetDefault { printer_name }), None) => {
-            let mut config = get_config(service).await?;
+            let expected = get_config(service).await?;
+            let mut config = expected.clone();
             config.printing.default_printer = Some(printer_name);
-            save_config(service, config).await?;
+            save_config(service, config, expected).await?;
             Ok("default printer updated\n".into())
         }
         (None, name) => match service.execute(Command::ListPrinters).await? {
@@ -783,12 +925,13 @@ async fn paper(args: PaperArgs, service: &CommandService) -> Result<String, Comm
                     "paper dimensions must be positive finite numbers",
                 ));
             }
-            let mut config = get_config(service).await?;
+            let expected = get_config(service).await?;
+            let mut config = expected.clone();
             config.printing.default_paper = Some(EffectivePaper {
                 width_mm: width,
                 height_mm: height,
             });
-            save_config(service, config).await?;
+            save_config(service, config, expected).await?;
             Ok("default paper updated\n".into())
         }
         None => {
@@ -809,7 +952,8 @@ async fn paper(args: PaperArgs, service: &CommandService) -> Result<String, Comm
 }
 
 async fn origin(args: OriginArgs, service: &CommandService) -> Result<String, CommandError> {
-    let mut config = get_config(service).await?;
+    let expected = get_config(service).await?;
+    let mut config = expected.clone();
     match args.command {
         None => return json(&config.security.allowed_origins),
         Some(OriginCommand::Add { origin }) => {
@@ -825,14 +969,15 @@ async fn origin(args: OriginArgs, service: &CommandService) -> Result<String, Co
             .allowed_origins
             .retain(|item| item != &origin),
     }
-    save_config(service, config).await?;
+    save_config(service, config, expected).await?;
     Ok("allowed origins updated\n".into())
 }
 
 async fn remote(args: RemoteArgs, service: &CommandService) -> Result<String, CommandError> {
-    let mut config = get_config(service).await?;
+    let expected = get_config(service).await?;
+    let mut config = expected.clone();
     match args.command {
-        None => return json(&config.remote),
+        None => return json(&config.remote.redacted()),
         Some(RemoteCommand::Enable) => config.remote.enabled = true,
         Some(RemoteCommand::Disable) => config.remote.enabled = false,
         Some(RemoteCommand::SetUrl { url }) => {
@@ -844,6 +989,9 @@ async fn remote(args: RemoteArgs, service: &CommandService) -> Result<String, Co
                     CommandErrorKind::InvalidInput,
                     "remote URL must use http or https",
                 ));
+            }
+            if config.remote.endpoint_url.as_deref() != Some(url.as_str()) {
+                config.remote.bearer_token = None;
             }
             config.remote.endpoint_url = Some(url);
         }
@@ -868,7 +1016,7 @@ async fn remote(args: RemoteArgs, service: &CommandService) -> Result<String, Co
             config.remote.device_id = Some(uuid::Uuid::now_v7().to_string());
         }
     }
-    save_config(service, config).await?;
+    save_config(service, config, expected).await?;
     Ok("remote configuration updated\n".into())
 }
 
@@ -899,8 +1047,19 @@ async fn get_config(service: &CommandService) -> Result<AgentConfig, CommandErro
     }
 }
 
-async fn save_config(service: &CommandService, config: AgentConfig) -> Result<(), CommandError> {
-    match service.execute(Command::SaveConfig(config)).await? {
+/// Do not overwrite settings changed while this command was preparing its edit.
+async fn save_config(
+    service: &CommandService,
+    config: AgentConfig,
+    expected: AgentConfig,
+) -> Result<(), CommandError> {
+    match service
+        .execute(Command::SaveConfigIfCurrent {
+            config: Box::new(config),
+            expected: Box::new(expected),
+        })
+        .await?
+    {
         CommandResult::Config(_) => Ok(()),
         _ => unexpected(),
     }

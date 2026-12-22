@@ -116,10 +116,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
+            commands::generate_device_id,
             commands::save_config,
             commands::export_config_file,
             commands::preview_config_import,
             commands::import_config_file,
+            commands::heartbeat_status,
+            commands::test_heartbeat,
+            commands::retry_heartbeat,
             commands::test_remote_connection,
             commands::get_logs,
             commands::get_task_history,

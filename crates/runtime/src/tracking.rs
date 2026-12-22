@@ -475,10 +475,13 @@ pub(crate) async fn report(s: &AgentState, client: &RemoteClient) -> rusqlite::R
     if !remote.enabled || !config.printing.report_job_status {
         return Ok(());
     }
-    let target = destination(remote);
+    let target = match &s.remote_store {
+        Some(store) => store.task_target(remote)?,
+        None => destination(remote),
+    };
     for (id, body) in h.pending_details(&target, now())? {
         let current = s.config.read().await;
-        if !current.printing.report_job_status || current.remote != *remote {
+        if !current.printing.report_job_status || !current.remote.same_task_settings(remote) {
             break;
         }
         drop(current);

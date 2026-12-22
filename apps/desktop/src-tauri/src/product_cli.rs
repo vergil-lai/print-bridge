@@ -37,8 +37,14 @@ impl DesktopProductCommandAdapter {
         }
     }
 
-    async fn save(&self, config: AgentConfig) -> Result<(), CommandError> {
-        self.service.execute(Command::SaveConfig(config)).await?;
+    /// Apply product preferences only to the snapshot the user edited.
+    async fn save(&self, config: AgentConfig, expected: AgentConfig) -> Result<(), CommandError> {
+        self.service
+            .execute(Command::SaveConfigIfCurrent {
+                config: Box::new(config),
+                expected: Box::new(expected),
+            })
+            .await?;
         Ok(())
     }
 }
@@ -50,15 +56,26 @@ impl ProductCommandAdapter for DesktopProductCommandAdapter {
     }
 
     async fn set_autostart(&self, enabled: bool) -> Result<(), CommandError> {
+        let expected = self.config().await?;
         if enabled {
             self.autostart.enable()
         } else {
             self.autostart.disable()
         }
         .map_err(runtime_error)?;
-        let mut config = self.config().await?;
+        let mut config = expected.clone();
         config.app.autostart = enabled;
-        self.save(config).await
+        if let Err(error) = self.save(config, expected).await {
+            let current = self.config().await?;
+            if current.app.autostart {
+                self.autostart.enable()
+            } else {
+                self.autostart.disable()
+            }
+            .map_err(runtime_error)?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn set_language(&self, language: &str) -> Result<(), CommandError> {
@@ -72,9 +89,10 @@ impl ProductCommandAdapter for DesktopProductCommandAdapter {
                 ))
             }
         };
-        let mut config = self.config().await?;
+        let expected = self.config().await?;
+        let mut config = expected.clone();
         config.app.language = language;
-        self.save(config).await
+        self.save(config, expected).await
     }
 }
 

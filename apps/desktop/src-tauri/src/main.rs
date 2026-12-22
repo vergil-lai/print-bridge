@@ -3,6 +3,7 @@
 
 /// 在初始化桌面应用前分流 Windows 打印子进程和命令行调用。
 fn main() {
+    print_bridge_lib::printing::run_queue_worker_if_requested();
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--print-worker")) {
         std::process::exit(print_bridge_lib::printing::run_print_worker());

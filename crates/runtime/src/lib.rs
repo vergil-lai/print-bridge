@@ -27,6 +27,7 @@ pub use agent::{AgentHandle, AgentRuntime, RuntimeError};
 pub use builder::{RuntimeBuilder, RuntimePaths};
 pub use command_executor::RuntimeCommandExecutor;
 
+mod heartbeat;
 mod tracking;
 
 pub mod devices;

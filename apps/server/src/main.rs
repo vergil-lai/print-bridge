@@ -15,8 +15,14 @@ use print_bridge_cli::{
 };
 use print_bridge_runtime::{ipc, RuntimeBuilder, RuntimeCommandExecutor};
 
+/// Run the short-lived spooler reader without starting the server runtime.
+fn main() {
+    print_bridge_runtime::printing::run_queue_worker_if_requested();
+    run()
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     let argv = std::env::args_os().collect::<Vec<_>>();
     if argv.len() == 1 {
         print!("{}", CliArgs::command().render_long_help());

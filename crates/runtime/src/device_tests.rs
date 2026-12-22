@@ -6,6 +6,14 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use tokio::net::TcpListener;
+async fn read_device(
+    s: &AgentState,
+    link: Link,
+    force: bool,
+) -> Result<PrinterSnapshot, &'static str> {
+    let revision = s.devices.config.lock().await.clone();
+    super::read_device(s, link, force, &revision).await
+}
 struct Printer;
 impl PrintBackend for Printer {
     fn list_printers(&self) -> PrintResult<Vec<PrinterInfo>> {
@@ -102,6 +110,18 @@ async fn read_only_cache_is_shared_but_binding_secrets_are_never_echoed() {
         assert_eq!(snap.reachability, Reachability::Unknown);
     }
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    let (mut pending, revision) = bindings(&s).await;
+    manage(&s, "A".into(), DeviceAction::Disable {})
+        .await
+        .unwrap();
+    let revoked = pending.remove(&queue_key("A")).unwrap();
+    assert_eq!(
+        super::read_device(&s, revoked, false, &revision)
+            .await
+            .unwrap_err(),
+        "disabled"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
     let secret = Link {
         endpoint: "snmp://127.0.0.1:161".into(),
         secret: "never-export".into(),
@@ -172,6 +192,55 @@ fn binding_requires_explicit_protocol_and_credentials() {
         r#"{"type":"printer_status","endpoint":"ipp://host"}"#
     )
     .is_err());
+}
+
+fn tlv(tag: u8, data: &[u8]) -> Vec<u8> {
+    assert!(data.len() < 128);
+    [vec![tag, data.len() as u8], data.to_vec()].concat()
+}
+
+fn snmp_reply(request_id: &[u8], suffix: &[u8], value: Vec<u8>) -> Vec<u8> {
+    let oid = tlv(6, &[&[43, 6, 1, 2, 1][..], suffix].concat());
+    let vars = tlv(0x30, &tlv(0x30, &[oid, value].concat()));
+    let pdu = tlv(
+        0xa2,
+        &[tlv(2, request_id), tlv(2, &[0]), tlv(2, &[0]), vars].concat(),
+    );
+    tlv(0x30, &[tlv(2, &[1]), tlv(4, b"test-ro"), pdu].concat())
+}
+
+#[tokio::test]
+async fn dropping_probe_stops_the_native_walk_before_its_next_request() {
+    let (_tmp, s) = setup();
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let link = Link {
+        endpoint: format!("snmp://{}", socket.local_addr().unwrap()),
+        secret: "test-ro".into(),
+        ..Default::default()
+    };
+    let mut buf = [0; 1024];
+    let (n, peer) = {
+        let probe = read_device(&s, link, false);
+        tokio::select! {
+            _ = probe => panic!("walk ended before its first request"),
+            packet = socket.recv_from(&mut buf) => packet.unwrap(),
+        }
+    };
+    let request = snmp2::Pdu::from_bytes(&buf[..n]).unwrap();
+    let reply = snmp_reply(
+        &request.req_id.to_be_bytes(),
+        &[25, 3, 5, 1, 1, 7],
+        tlv(2, &[3]),
+    );
+    socket.send_to(&reply, peer).await.unwrap();
+    let _idle = tokio::time::timeout(Duration::from_secs(2), s.devices.native.acquire_many(4))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        socket.try_recv(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[tokio::test]
@@ -283,10 +352,6 @@ with socket.socket() as sock:
 #[tokio::test]
 async fn snmp_walk_uses_actual_indices_and_only_reports_device_alerts() {
     // Build a small BER fixture for an agent exposing printer index 7 and tray 5.
-    fn tlv(tag: u8, data: &[u8]) -> Vec<u8> {
-        assert!(data.len() < 128);
-        [vec![tag, data.len() as u8], data.to_vec()].concat()
-    }
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let uri = format!("snmp://{}", socket.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -340,19 +405,7 @@ async fn snmp_walk_uses_actual_indices_and_only_reports_device_alerts() {
                 }
                 assert_eq!(p.community, b"test-ro");
                 assert!(buffer[..n].contains(&0xa1));
-                let oid = tlv(6, &[vec![43, 6, 1, 2, 1], suffix].concat());
-                let varbinds = tlv(0x30, &tlv(0x30, &[oid, value].concat()));
-                let pdu = tlv(
-                    0xa2,
-                    &[
-                        tlv(2, &p.req_id.to_be_bytes()),
-                        tlv(2, &[0]),
-                        tlv(2, &[0]),
-                        varbinds,
-                    ]
-                    .concat(),
-                );
-                let message = tlv(0x30, &[tlv(2, &[1]), tlv(4, b"test-ro"), pdu].concat());
+                let message = snmp_reply(&p.req_id.to_be_bytes(), &suffix, value);
                 socket.send_to(&message, peer).await.unwrap();
             }
         }

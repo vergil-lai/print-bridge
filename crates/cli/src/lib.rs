@@ -12,7 +12,7 @@ pub use command::Command;
 pub use interaction::{CliInteraction, TerminalInteraction};
 pub use output::{
     AgentStatus, CommandError, CommandErrorKind, CommandResult, DoctorCheck, DoctorReport,
-    DoctorStatus, DoctorSummary, ProductKind,
+    DoctorStatus, DoctorSummary, HeartbeatStatus, ProductKind,
 };
 pub use policy::CommandPolicy;
 pub use product::{ProductCommandAdapter, UnsupportedProductCommandAdapter};

@@ -36,6 +36,14 @@ pub async fn run_doctor(
         checks.push(systemd_check(state.config_path.as_deref()));
     }
     checks.push(remote_check(&config));
+    if let Err(message) = config.remote.validate_heartbeat() {
+        checks.push(check(
+            "heartbeat.configuration",
+            DoctorStatus::Warn,
+            message,
+            Some("Check the heartbeat endpoint, interval and device ID."),
+        ));
+    }
     DoctorReport::new(checks)
 }
 
@@ -262,9 +270,7 @@ fn remote_check(config: &AgentConfig) -> DoctorCheck {
             None,
         );
     }
-    let complete = config.remote.endpoint_url.is_some()
-        && config.remote.bearer_token.is_some()
-        && config.remote.device_id.is_some();
+    let complete = config.remote.endpoint_url.is_some() && config.remote.device_id.is_some();
     if complete {
         check(
             "remote.configuration",
@@ -277,7 +283,7 @@ fn remote_check(config: &AgentConfig) -> DoctorCheck {
             "remote.configuration",
             DoctorStatus::Warn,
             "Remote tasks are enabled but required settings are incomplete.",
-            Some("Configure the URL, bearer token, and device ID."),
+            Some("Configure the URL and device ID."),
         )
     }
 }

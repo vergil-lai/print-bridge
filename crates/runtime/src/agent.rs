@@ -15,6 +15,7 @@ type RuntimeTasks = (
     JoinHandle<Result<(), server::ServerError>>,
     JoinHandle<()>,
     JoinHandle<()>,
+    JoinHandle<()>,
     JoinHandle<Result<(), io::Error>>,
 );
 
@@ -94,6 +95,10 @@ impl AgentRuntime {
             shutdown.child_token(),
         ));
 
+        let heartbeat_task = tokio::spawn(crate::heartbeat::run(
+            self.state.clone(),
+            shutdown.child_token(),
+        ));
         Ok(AgentHandle {
             state: self.state,
             listen_addr,
@@ -103,6 +108,7 @@ impl AgentRuntime {
                 server_task,
                 queue_task,
                 remote_task,
+                heartbeat_task,
                 ipc_task,
             ))),
         })
@@ -131,7 +137,7 @@ impl AgentHandle {
     /// 通知所有后台任务停止并等待清理完成。
     pub async fn shutdown(&self) -> Result<(), RuntimeError> {
         self.shutdown.cancel();
-        let Some((tracking_task, server_task, queue_task, remote_task, ipc_task)) =
+        let Some((tracking_task, server_task, queue_task, remote_task, heartbeat_task, ipc_task)) =
             self.tasks.lock().await.take()
         else {
             return Ok(());
@@ -139,6 +145,7 @@ impl AgentHandle {
         tracking_task.await?;
         queue_task.await?;
         remote_task.await?;
+        heartbeat_task.await?;
         ipc_task.await??;
         server_task.await??;
         Ok(())

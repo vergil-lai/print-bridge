@@ -330,6 +330,10 @@ async fn remote_delivery_rejection_is_isolated_and_does_not_cross_endpoints() {
     process_job(&s, j).await;
     let h = s.task_history.as_ref().unwrap();
     let client = RemoteClient::default();
+    let mut upgraded = s.config.read().await.clone();
+    upgraded.remote.heartbeat.enabled = true;
+    let upgraded = s.save_config(upgraded).await.unwrap();
+    assert_ne!(target, destination(&upgraded.remote));
     report(&s, &client).await.unwrap();
     let first = rx.try_recv().unwrap();
     assert_eq!(first["event"], "job_status");

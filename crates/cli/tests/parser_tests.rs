@@ -107,9 +107,11 @@ impl CommandExecutor for ConfigExecutor {
             Command::GetConfig => Ok(CommandResult::Config(Box::new(
                 self.0.lock().unwrap().clone(),
             ))),
-            Command::SaveConfig(config) => {
-                *self.0.lock().unwrap() = config.clone();
-                Ok(CommandResult::Config(Box::new(config)))
+            Command::SaveConfigIfCurrent { config, expected } => {
+                let mut current = self.0.lock().unwrap();
+                assert_eq!(*current, *expected);
+                *current = *config.clone();
+                Ok(CommandResult::Config(config))
             }
             _ => panic!("unexpected command: {command:?}"),
         }

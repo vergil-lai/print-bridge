@@ -74,6 +74,28 @@ fn product() -> Arc<UnsupportedProductCommandAdapter> {
 }
 
 #[tokio::test]
+async fn heartbeat_token_export_requires_the_endpoint_before_prompting() {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let err = run_cli_from(
+        [
+            "print-bridge",
+            "config",
+            "export",
+            "config.json",
+            "--only",
+            "heartbeat-token",
+        ],
+        service(commands.clone()),
+        product(),
+        Interaction::interactive(&[]),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("requires --only heartbeat"));
+    assert!(commands.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn export_only_maps_to_selected_transfer_fields() {
     let commands = Arc::new(Mutex::new(Vec::new()));
     run_cli_from(
@@ -86,6 +108,10 @@ async fn export_only_maps_to_selected_transfer_fields() {
             "service-port",
             "--only",
             "allowed-ips",
+            "--only",
+            "heartbeat",
+            "--only",
+            "heartbeat-token",
         ],
         service(commands.clone()),
         product(),
@@ -99,6 +125,7 @@ async fn export_only_maps_to_selected_transfer_fields() {
         panic!("expected export command");
     };
     assert!(options.service_port);
+    assert!(options.heartbeat && options.heartbeat_token);
     assert!(options.allowed_ips);
     assert!(!options.allowed_origins);
     assert!(!options.remote_bearer_token);

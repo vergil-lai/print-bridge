@@ -110,7 +110,13 @@ where
     let payload = serde_json::to_vec(&request)
         .map_err(|error| CommandError::new(CommandErrorKind::Runtime, error.to_string()))?;
     write_frame(stream, &payload).await?;
-    let response_payload = tokio::time::timeout(Duration::from_secs(10), read_frame(stream))
+    // A test can wait behind one active collection and POST.
+    let seconds = if matches!(request.command, Command::TestHeartbeat { .. }) {
+        20
+    } else {
+        10
+    };
+    let response_payload = tokio::time::timeout(Duration::from_secs(seconds), read_frame(stream))
         .await
         .map_err(|_| CommandError::new(CommandErrorKind::Runtime, "IPC request timed out"))??;
     let response: CommandResponse = serde_json::from_slice(&response_payload)

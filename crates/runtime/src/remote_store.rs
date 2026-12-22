@@ -69,6 +69,12 @@ pub struct RemoteStatusEvent {
     pub last_error: Option<String>,
 }
 
+/// Avoid storing device identifiers in the task database.
+fn identity_hash(id: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(id.as_bytes()).into()
+}
+
 impl RemoteStore {
     /// 打开或创建磁盘上的远程任务存储。
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
@@ -87,6 +93,59 @@ impl RemoteStore {
         };
         store.initialize_schema()?;
         Ok(store)
+    }
+
+    /// Remember automatic upgrades even if the original task URL is no longer configured.
+    pub(crate) fn bind_anonymous_target(
+        &self,
+        previous: &crate::config::RemoteConfig,
+        id: &str,
+    ) -> rusqlite::Result<()> {
+        let mut identified = previous.clone();
+        identified.device_id = Some(id.to_owned());
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO remote_generated_ids (identity_hash) VALUES (?1)",
+            [identity_hash(id)],
+        )?;
+        // A GET already in flight may create its first row after the configuration is saved.
+        if previous
+            .endpoint_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+        {
+            tx.execute(
+                "INSERT INTO remote_target_aliases (target, original) VALUES (?1, ?2)",
+                params![destination(&identified), destination(previous)],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Resolve only this URL's anonymous history and only for a locally generated identity.
+    pub(crate) fn task_target(
+        &self,
+        config: &crate::config::RemoteConfig,
+    ) -> rusqlite::Result<String> {
+        let target = destination(config);
+        let Some(id) = config.device_id.as_deref() else {
+            return Ok(target);
+        };
+        let anonymous = destination(&crate::config::RemoteConfig {
+            endpoint_url: config.endpoint_url.clone(),
+            ..Default::default()
+        });
+        self.conn.lock().unwrap().query_row(
+            "SELECT COALESCE(
+                (SELECT original FROM remote_target_aliases WHERE target=?1),
+                CASE WHEN EXISTS (SELECT 1 FROM remote_generated_ids WHERE identity_hash=?2)
+                    AND (EXISTS (SELECT 1 FROM remote_jobs WHERE target=?3)
+                      OR EXISTS (SELECT 1 FROM remote_status_events WHERE target=?3))
+                    THEN ?3 ELSE ?1 END)",
+            params![target, identity_hash(id), anonymous],
+            |row| row.get(0),
+        )
     }
 
     /// 记录远程任务并返回是否为首次出现。
@@ -279,6 +338,10 @@ impl RemoteStore {
         }
         tx.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS remote_generated_ids (identity_hash BLOB PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS remote_target_aliases (
+                target TEXT PRIMARY KEY, original TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS remote_jobs (
                 job_id TEXT NOT NULL,
                 request_id TEXT NOT NULL,

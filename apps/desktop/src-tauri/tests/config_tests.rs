@@ -94,6 +94,7 @@ fn agent_config_json_roundtrips() {
             language: UiLanguage::En,
         },
         remote: RemoteConfig {
+            heartbeat: Default::default(),
             enabled: true,
             endpoint_url: Some("https://api.example.com/print-task".to_string()),
             bearer_token: Some("secret-token".to_string()),

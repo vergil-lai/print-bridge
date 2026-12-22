@@ -57,6 +57,13 @@ impl std::fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatStatus {
+    pub last_success_at: Option<String>,
+    pub last_error: Option<String>,
+    pub paused: bool,
+}
+
 /// Agent 运行状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStatus {
@@ -129,6 +136,7 @@ impl DoctorReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "result", content = "payload", rename_all = "snake_case")]
 pub enum CommandResult {
+    Heartbeat(HeartbeatStatus),
     Empty,
     Config(Box<AgentConfig>),
     Printers(Vec<PrinterInfo>),

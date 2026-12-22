@@ -10,7 +10,10 @@ use crate::{config_transfer::ExportConfigOptions, CommandPolicy, ProductKind};
 #[serde(tag = "command", content = "payload", rename_all = "snake_case")]
 pub enum Command {
     GetConfig,
-    SaveConfig(AgentConfig),
+    SaveConfigIfCurrent {
+        config: Box<AgentConfig>,
+        expected: Box<AgentConfig>,
+    },
     ListPrinters,
     Device {
         printer_name: String,
@@ -44,6 +47,11 @@ pub enum Command {
         password: String,
         expected_file_hash: String,
     },
+    HeartbeatStatus,
+    RetryHeartbeat,
+    TestHeartbeat {
+        config: AgentConfig,
+    },
     TestRemoteConnection {
         config: AgentConfig,
     },
@@ -66,11 +74,14 @@ impl Command {
             Self::Device { .. }
             | Self::TrackingEvents { .. }
             | Self::GetLogs
+            | Self::RetryHeartbeat
+            | Self::HeartbeatStatus
+            | Self::TestHeartbeat { .. }
             | Self::TestRemoteConnection { .. }
             | Self::TestPrint { .. }
             | Self::Status => CommandPolicy::OnlineOnly,
             Self::GetConfig
-            | Self::SaveConfig(_)
+            | Self::SaveConfigIfCurrent { .. }
             | Self::ListPrinters
             | Self::ListPapers { .. }
             | Self::GetTaskHistory

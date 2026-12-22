@@ -118,6 +118,9 @@ pub enum PrintError {
 /// 平台打印后端统一返回结果。
 pub type PrintResult<T> = Result<T, PrintError>;
 
+/// Dropping a heartbeat query must stop the work without occupying a native thread.
+pub type QueueQuery<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
 /// 队列 worker 和功能入口使用的平台打印抽象。
 pub trait PrintBackend {
     /// Provide a unique spool token and a channel for early receipts.
@@ -145,6 +148,18 @@ pub trait PrintBackend {
     /// Human-readable backend identifier before a final receipt is available.
     fn backend_id(&self, _raw: bool) -> &'static str {
         "system"
+    }
+
+    /// Enumerate queue names and flags without querying print settings.
+    fn list_queues(&self) -> QueueQuery<PrintResult<Vec<PrinterInfo>>> {
+        Box::pin(async { Err(PrintError::UnsupportedPlatform) })
+    }
+    /// Query the spooler without inferring physical device health.
+    fn observe_queue(
+        &self,
+        _queue: String,
+    ) -> QueueQuery<Option<crate::tracking::PrinterSnapshot>> {
+        Box::pin(async { None })
     }
 
     /// 列出已安装打印机。

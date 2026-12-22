@@ -72,6 +72,7 @@ async fn report_pending_once_marks_2xx_events_delivered() {
 fn state(endpoint_url: String) -> AgentState {
     let config = AgentConfig {
         remote: RemoteConfig {
+            heartbeat: Default::default(),
             enabled: true,
             endpoint_url: Some(endpoint_url),
             bearer_token: None,

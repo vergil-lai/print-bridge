@@ -187,11 +187,23 @@ fn toggle_autostart(app: &tauri::AppHandle) {
         return;
     };
 
+    let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mut config = state.config.read().await.clone();
+        let expected = state.config.read().await.clone();
+        let mut config = expected.clone();
         config.app.autostart = next_enabled;
-        if let Err(error) = state.save_config(config).await {
+        if let Err(error) = state.save_config_if_current(config, Some(&expected)).await {
             tauri_plugin_log::log::error!("failed to persist autostart config: {error}");
+            let enabled = state.config.read().await.app.autostart;
+            let autolaunch = app.autolaunch();
+            let rollback = if enabled {
+                autolaunch.enable()
+            } else {
+                autolaunch.disable()
+            };
+            if let Err(error) = rollback {
+                tauri_plugin_log::log::error!("failed to restore autostart: {error}");
+            }
         }
     });
 }

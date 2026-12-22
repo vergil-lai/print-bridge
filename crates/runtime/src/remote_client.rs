@@ -41,6 +41,65 @@ impl Default for RemoteClient {
 }
 
 impl RemoteClient {
+    /// Only the selected target receives the allowlisted snapshot. Never consume a response body.
+    pub(crate) async fn report_heartbeat(
+        &self,
+        target: &crate::config::HeartbeatTarget<'_>,
+        body: &serde_json::Value,
+        test: bool,
+    ) -> Result<(), crate::heartbeat::Failure> {
+        use crate::heartbeat::Failure;
+        let response = headers(
+            self.client.post(target.url.clone()),
+            target.token,
+            Some(target.device_id),
+            target.device_name,
+            test,
+        )
+        .timeout(std::time::Duration::from_secs(5))
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| {
+            Failure::Transient(
+                if e.is_timeout() {
+                    "heartbeat timeout"
+                } else {
+                    "heartbeat request failed"
+                }
+                .into(),
+                None,
+            )
+        })?;
+        let code = response.status().as_u16();
+        let message = format!("HTTP {code}");
+        match code {
+            200..=299 => Ok(()),
+            429 => {
+                let after = response
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| {
+                        v.parse::<u64>().ok().or_else(|| {
+                            let date = time::OffsetDateTime::parse(
+                                v,
+                                &time::format_description::well_known::Rfc2822,
+                            )
+                            .ok()?;
+                            (date - time::OffsetDateTime::now_utc())
+                                .whole_seconds()
+                                .try_into()
+                                .ok()
+                        })
+                    });
+                Err(Failure::Transient(message, after.map(|n| n.clamp(1, 3600))))
+            }
+            408 | 500..=599 => Err(Failure::Transient(message, None)),
+            _ => Err(Failure::Paused(message)),
+        }
+    }
+
     /// Send only the serialized allowlisted outbox entry, with the same authentication.
     pub(crate) async fn report_detail(
         &self,
@@ -52,7 +111,8 @@ impl RemoteClient {
             .header("Content-Type", "application/json")
             .body(body)
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             return Err(RemoteClientError::HttpStatus(response.status().as_u16()));
         }
@@ -67,7 +127,8 @@ impl RemoteClient {
         let url = endpoint_url(config)?;
         let response = with_common_headers(self.client.get(url), config, false)
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let status = response.status();
         if status == reqwest::StatusCode::NO_CONTENT {
             return Ok(Vec::new());
@@ -76,7 +137,8 @@ impl RemoteClient {
             return Err(RemoteClientError::HttpStatus(status.as_u16()));
         }
 
-        parse_remote_tasks(&response.text().await?).map_err(RemoteClientError::Protocol)
+        parse_remote_tasks(&response.text().await.map_err(reqwest::Error::without_url)?)
+            .map_err(RemoteClientError::Protocol)
     }
 
     /// 向远程任务服务回报单个任务状态事件。
@@ -89,7 +151,8 @@ impl RemoteClient {
         let response = with_common_headers(self.client.post(url), config, false)
             .json(&StatusReportBody::new(config, event))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let status = response.status();
         if status.is_success() {
             Ok(())
@@ -103,7 +166,8 @@ impl RemoteClient {
         let url = endpoint_url(config)?;
         let get_response = with_common_headers(self.client.get(url.clone()), config, true)
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !get_response.status().is_success() {
             return Err(RemoteClientError::HttpStatus(
                 get_response.status().as_u16(),
@@ -113,7 +177,8 @@ impl RemoteClient {
         let post_response = with_common_headers(self.client.post(url), config, true)
             .json(&ConnectionTestBody::new(config))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if post_response.status().is_success() {
             Ok(())
         } else {
@@ -205,15 +270,30 @@ fn with_common_headers(
     config: &RemoteConfig,
     is_test: bool,
 ) -> RequestBuilder {
-    let mut request = request;
+    headers(
+        request,
+        configured_value(config.bearer_token.as_deref()),
+        configured_value(config.device_id.as_deref()),
+        configured_value(config.device_name.as_deref()),
+        is_test,
+    )
+}
 
-    if let Some(token) = configured_value(config.bearer_token.as_deref()) {
+/// Apply only explicitly selected identity and authentication headers.
+fn headers(
+    mut request: RequestBuilder,
+    token: Option<&str>,
+    id: Option<&str>,
+    name: Option<&str>,
+    is_test: bool,
+) -> RequestBuilder {
+    if let Some(token) = token {
         request = request.bearer_auth(token);
     }
-    if let Some(device_id) = configured_value(config.device_id.as_deref()) {
+    if let Some(device_id) = id {
         request = request.header("X-PrintBridge-Device-Id", device_id);
     }
-    if let Some(device_name) = configured_value(config.device_name.as_deref()) {
+    if let Some(device_name) = name {
         request = request.header("X-PrintBridge-Device-Name", device_name);
     }
     if is_test {

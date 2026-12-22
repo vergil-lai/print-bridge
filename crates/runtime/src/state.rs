@@ -18,6 +18,7 @@ const STATUS_EVENT_CAPACITY: usize = 128;
 /// Tauri 命令、HTTP 路由和 worker 共享的运行时状态。
 #[derive(Clone)]
 pub struct AgentState {
+    pub(crate) heartbeat: Arc<crate::heartbeat::Heartbeat>,
     pub(crate) devices: Arc<crate::devices::Devices>,
     pub(crate) monitor: Arc<crate::tracking::Monitor>,
     pub config: Arc<RwLock<AgentConfig>>,
@@ -26,7 +27,7 @@ pub struct AgentState {
     pub status_events: broadcast::Sender<TaskLogEntry>,
     pub queue: Arc<Mutex<QueueState>>,
     pub queue_notify: Arc<Notify>,
-    pub remote_notify: Arc<Notify>,
+    pub remote_notify: tokio::sync::watch::Sender<()>,
     pub print_lock: Arc<Mutex<()>>,
     pub printing: Arc<dyn PrintBackend + Send + Sync>,
     pub html_renderer: Arc<dyn HtmlRenderer>,
@@ -95,6 +96,7 @@ impl AgentState {
     ) -> Self {
         let (status_events, _) = broadcast::channel(STATUS_EVENT_CAPACITY);
         Self {
+            heartbeat: Arc::default(),
             monitor: Arc::default(),
             devices: Arc::default(),
             config: Arc::new(RwLock::new(config.normalized())),
@@ -103,7 +105,7 @@ impl AgentState {
             status_events,
             queue: Arc::new(Mutex::new(QueueState::default())),
             queue_notify: Arc::new(Notify::new()),
-            remote_notify: Arc::new(Notify::new()),
+            remote_notify: tokio::sync::watch::channel(()).0,
             print_lock: Arc::new(Mutex::new(())),
             printing: Arc::from(printing),
             html_renderer,
@@ -126,6 +128,15 @@ impl AgentState {
 
     /// 校验、按需持久化并应用新配置。
     pub async fn save_config(&self, config: AgentConfig) -> Result<AgentConfig, io::Error> {
+        self.save_config_if_current(config, None).await
+    }
+
+    /// Compare the caller's snapshot with both the running Agent and any offline writers.
+    pub async fn save_config_if_current(
+        &self,
+        config: AgentConfig,
+        expected: Option<&AgentConfig>,
+    ) -> Result<AgentConfig, io::Error> {
         for origin in &config.security.allowed_origins {
             validate_origin(origin)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -134,7 +145,64 @@ impl AgentState {
             validate_allowed_ip_entry(entry)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         }
-        let config = config.normalized();
+        let mut config = config.normalized();
+        let mut current = self.config.write().await;
+        if expected.is_some_and(|snapshot| snapshot != &*current) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "configuration changed; reload before saving",
+            ));
+        }
+        let _file_lock = if let Some(path) = &self.config_path {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut lock_path = path.as_os_str().to_owned();
+            lock_path.push(".lock");
+            let lock = std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(lock_path)?;
+            lock.try_lock()?;
+            if (path.exists() || expected.is_some()) && AgentConfig::load(path)? != *current {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "configuration changed on disk; reload before saving",
+                ));
+            }
+            Some(lock)
+        } else {
+            None
+        };
+        let previous = &current.remote;
+        let heartbeat_edited = !config.remote.same_heartbeat_settings(previous);
+        let needs_id = (config.remote.enabled && !previous.enabled)
+            || (config.remote.heartbeat.enabled && previous.heartbeat != config.remote.heartbeat);
+        let generated_id = if needs_id
+            && config
+                .remote
+                .device_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            config.remote.device_id.clone_from(&previous.device_id);
+            config.remote.ensure_device_id();
+            config
+                .remote
+                .device_id
+                .as_deref()
+                .filter(|_| previous.device_id != config.remote.device_id)
+        } else {
+            None
+        };
+        // Enabling tasks can assign a shared ID without editing a broken heartbeat.
+        if heartbeat_edited {
+            config
+                .remote
+                .validate_heartbeat_change(previous)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
         if config.remote.poll_interval_seconds < MIN_REMOTE_POLL_INTERVAL_SECONDS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -148,12 +216,29 @@ impl AgentState {
             ));
         }
 
+        if let (Some(id), Some(store)) = (generated_id, &self.remote_store) {
+            store
+                .bind_anonymous_target(previous, id)
+                .map_err(io::Error::other)?;
+        }
         if let Some(path) = &self.config_path {
-            config.save(path)?;
+            let temp = tempfile::NamedTempFile::new_in(
+                path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+            )?;
+            config.save(temp.path())?;
+            temp.persist(path).map_err(|error| error.error)?;
         }
 
-        *self.config.write().await = config.clone();
-        self.remote_notify.notify_waiters();
+        let changed = !previous.same_heartbeat_settings(&config.remote);
+        let tasks_changed = !previous.same_task_settings(&config.remote);
+        *current = config.clone();
+        if changed {
+            *self.heartbeat.status.lock().unwrap() = Default::default();
+            self.heartbeat.changed.send_replace(());
+        }
+        if tasks_changed {
+            self.remote_notify.send_replace(());
+        }
         Ok(config)
     }
 
@@ -176,6 +261,96 @@ fn default_html_renderer() -> Arc<dyn HtmlRenderer> {
 mod tests {
     use super::*;
     use crate::config::{AgentConfig, MIN_REMOTE_POLL_INTERVAL_SECONDS};
+
+    #[tokio::test]
+    async fn first_save_creates_the_config_directory_before_locking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new/config.json");
+        let old = AgentConfig::default();
+        let state = AgentState::with_config_path(old.clone(), path.clone());
+        let mut draft = old.clone();
+        draft.remote.enabled = true;
+        let saved = state
+            .save_config_if_current(draft, Some(&old))
+            .await
+            .unwrap();
+        assert!(saved.remote.device_id.is_some());
+        assert_eq!(AgentConfig::load(&path).unwrap(), saved);
+    }
+
+    #[tokio::test]
+    async fn disk_lock_and_reload_protect_independent_offline_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut old = AgentConfig::default();
+        old.remote.heartbeat.endpoint_url = Some("https://a.test/monitor".into());
+        old.remote.heartbeat.bearer_token = Some("revoked".into());
+        old.save(&path).unwrap();
+        let first = AgentState::with_config_path(old.clone(), path.clone());
+        let second = AgentState::with_config_path(old.clone(), path.clone());
+        let mut edited = old.clone();
+        edited.remote.heartbeat.endpoint_url = Some("https://b.test/monitor".into());
+        edited.remote.heartbeat.bearer_token = None;
+        let held = std::fs::File::create(dir.path().join("config.json.lock")).unwrap();
+        held.lock().unwrap();
+        assert_eq!(
+            second
+                .save_config_if_current(edited.clone(), Some(&old))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(held);
+        second
+            .save_config_if_current(edited.clone(), Some(&old))
+            .await
+            .unwrap();
+        let mut stale = old.clone();
+        stale.app.autostart = true;
+        assert_eq!(
+            first
+                .save_config_if_current(stale, Some(&old))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(AgentConfig::load(&path).unwrap(), edited);
+    }
+
+    #[tokio::test]
+    async fn invalid_manual_heartbeat_allows_shutdown_and_independent_saves() {
+        for (url, interval) in [("bad", 30), ("https://a.test", 9), ("https://a.test", 3601)] {
+            let mut cfg = AgentConfig::default();
+            cfg.remote.enabled = true;
+            cfg.remote.heartbeat.enabled = true;
+            cfg.remote.heartbeat.endpoint_url = Some(url.into());
+            cfg.remote.heartbeat.interval_seconds = interval;
+            let state = AgentState::new(cfg.clone());
+            cfg.remote.enabled = false;
+            let saved = state.save_config(cfg.clone()).await.unwrap();
+            assert!(!saved.remote.enabled && saved.remote.device_id.is_none());
+            cfg.remote.enabled = true;
+            cfg = state.save_config(cfg).await.unwrap();
+            assert!(cfg.remote.enabled && cfg.remote.device_id.is_some());
+            cfg.remote.heartbeat.enabled = false;
+            state.save_config(cfg.clone()).await.unwrap();
+            cfg.app.autostart = true;
+            state.save_config(cfg.clone()).await.unwrap();
+            cfg.remote.heartbeat.enabled = true;
+            assert!(state.save_config(cfg.clone()).await.is_err());
+            cfg.remote.heartbeat.interval_seconds = 30;
+            cfg.remote.heartbeat.endpoint_url = Some("https://b.test".into());
+            assert!(state
+                .save_config(cfg)
+                .await
+                .unwrap()
+                .remote
+                .device_id
+                .is_some());
+        }
+    }
 
     #[tokio::test]
     async fn save_config_rejects_remote_poll_interval_below_minimum() {

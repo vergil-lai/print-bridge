@@ -50,16 +50,18 @@ pub async fn run_worker(state: AgentState) {
 /// 运行远程 worker，并在取消后停止下一轮轮询。
 pub async fn run_worker_until(state: AgentState, shutdown: CancellationToken) {
     let client = RemoteClient::default();
+    let mut changes = state.remote_notify.subscribe();
 
     loop {
         if shutdown.is_cancelled() {
             break;
         }
+        changes.borrow_and_update();
         let config = state.config.read().await.remote.clone();
         if !config.enabled {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                _ = state.remote_notify.notified() => {}
+                _ = changes.changed() => {}
             }
             continue;
         }
@@ -69,7 +71,7 @@ pub async fn run_worker_until(state: AgentState, shutdown: CancellationToken) {
         if is_configuration_error(&poll_result) || is_configuration_error(&report_result) {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                _ = state.remote_notify.notified() => {}
+                _ = changes.changed() => {}
             }
             continue;
         }
@@ -97,7 +99,7 @@ pub async fn poll_once(
         .as_ref()
         .ok_or(RemoteWorkerError::MissingStore)?;
     let now = now_string();
-    let target = crate::tracking::destination(&config);
+    let target = store.task_target(&config)?;
     let tasks = client.fetch_tasks(&config).await?;
     let mut outcome = PollOutcome {
         received: tasks.len(),
@@ -185,11 +187,11 @@ pub async fn report_pending_once(
             log::warn!("receipt reconciliation: {e}");
         }
     }
-    let events = store.pending_at(&now, 20, Some(&crate::tracking::destination(&config)))?;
+    let events = store.pending_at(&now, 20, Some(&store.task_target(&config)?))?;
     let mut outcome = ReportOutcome::default();
 
     for event in events {
-        if state.config.read().await.remote != config {
+        if !state.config.read().await.remote.same_task_settings(&config) {
             break;
         }
         match client.report_status(&config, &event).await {

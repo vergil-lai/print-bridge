@@ -30,6 +30,10 @@ const GCM_TAG_BYTES: u8 = 16;
 /// 导出配置时各配置项是否包含在文件中的选项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportConfigOptions {
+    #[serde(default)]
+    pub heartbeat: bool,
+    #[serde(default)]
+    pub heartbeat_token: bool,
     pub service_port: bool,
     pub allowed_origins: bool,
     pub allowed_ips: bool,
@@ -44,6 +48,8 @@ impl ExportConfigOptions {
     /// 返回包含所有可导出配置项的默认选项。
     pub fn all() -> Self {
         Self {
+            heartbeat: true,
+            heartbeat_token: true,
             service_port: true,
             allowed_origins: true,
             allowed_ips: true,
@@ -113,9 +119,31 @@ pub struct PartialSecurityTransferConfig {
     pub allowed_ips: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PartialHeartbeat {
+    pub enabled: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub endpoint_url: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub bearer_token: Option<Option<String>>,
+    pub interval_seconds: Option<u64>,
+    pub include_printers: Option<bool>,
+    pub include_virtual_printers: Option<bool>,
+}
+
 /// 配置迁移载荷中的远程任务设置。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PartialRemoteTransferConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<PartialHeartbeat>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(
@@ -271,7 +299,16 @@ fn build_remote_transfer(
     config: &AgentConfig,
     options: &ExportConfigOptions,
 ) -> Option<PartialRemoteTransferConfig> {
+    let h = &config.remote.heartbeat;
     let remote = PartialRemoteTransferConfig {
+        heartbeat: options.heartbeat.then(|| PartialHeartbeat {
+            enabled: Some(h.enabled),
+            endpoint_url: Some(h.endpoint_url.clone()),
+            bearer_token: options.heartbeat_token.then(|| h.bearer_token.clone()),
+            interval_seconds: Some(h.interval_seconds),
+            include_printers: Some(h.include_printers),
+            include_virtual_printers: Some(h.include_virtual_printers),
+        }),
         enabled: options.remote_enabled.then_some(config.remote.enabled),
         endpoint_url: options
             .remote_endpoint_url
@@ -287,7 +324,8 @@ fn build_remote_transfer(
             .then_some(config.remote.max_report_retries),
     };
 
-    if remote.enabled.is_some()
+    if remote.heartbeat.is_some()
+        || remote.enabled.is_some()
         || remote.endpoint_url.is_some()
         || remote.bearer_token.is_some()
         || remote.poll_interval_seconds.is_some()
@@ -403,6 +441,9 @@ pub fn merge_payload(
 
         if let Some(endpoint_url) = &remote.endpoint_url {
             next.remote.endpoint_url = normalize_endpoint_url(endpoint_url.as_deref())?;
+            if next.remote.endpoint_url != current.remote.endpoint_url {
+                next.remote.bearer_token = None;
+            }
         }
 
         if let Some(bearer_token) = &remote.bearer_token {
@@ -415,6 +456,31 @@ pub fn merge_payload(
             }
         }
 
+        if let Some(patch) = &remote.heartbeat {
+            let h = &mut next.remote.heartbeat;
+            if let Some(url) = &patch.endpoint_url {
+                let url = normalize_endpoint_url(url.as_deref())?;
+                if h.endpoint_url != url {
+                    h.bearer_token = None;
+                }
+                h.endpoint_url = url;
+            }
+            if let Some(token) = &patch.bearer_token {
+                h.bearer_token = token.clone();
+            }
+            if let Some(v) = patch.enabled {
+                h.enabled = v;
+            }
+            if let Some(v) = patch.interval_seconds {
+                h.interval_seconds = v;
+            }
+            if let Some(v) = patch.include_printers {
+                h.include_printers = v;
+            }
+            if let Some(v) = patch.include_virtual_printers {
+                h.include_virtual_printers = v;
+            }
+        }
         if let Some(seconds) = remote.poll_interval_seconds {
             if seconds < MIN_REMOTE_POLL_INTERVAL_SECONDS {
                 return Err(ConfigTransferError::InvalidField(format!(
@@ -434,6 +500,14 @@ pub fn merge_payload(
         }
     }
 
+    // Only the saving Agent can bind a generated identity to anonymous task history.
+    let mut draft = next.remote.clone();
+    if draft.heartbeat.enabled && draft.heartbeat != current.remote.heartbeat {
+        draft.ensure_device_id();
+    }
+    draft
+        .validate_heartbeat_change(&current.remote)
+        .map_err(|e| ConfigTransferError::InvalidField(e.into()))?;
     Ok(next.normalized())
 }
 
@@ -488,6 +562,30 @@ pub fn preview_payload(
     }
 
     if let Some(remote) = &payload.config.remote {
+        if let Some(patch) = &remote.heartbeat {
+            let summary = |c: &AgentConfig| {
+                let h = c.remote.clone().redacted().heartbeat;
+                format!(
+                    "{} · {} · {} · 打印机 {} · 虚拟 {} · Token {}",
+                    display_bool(h.enabled),
+                    h.endpoint_url.as_deref().unwrap_or("继承任务接口"),
+                    display_seconds(h.interval_seconds),
+                    display_bool(h.include_printers),
+                    display_bool(h.include_virtual_printers),
+                    display_token_current(c.remote.heartbeat.bearer_token.as_deref())
+                )
+            };
+            let mut after = summary(&next);
+            if patch.bearer_token.is_some() && next.remote.heartbeat.bearer_token.is_some() {
+                after.push_str("（将覆盖）");
+            }
+            items.push(preview_item(
+                "remote.heartbeat",
+                "设备心跳",
+                summary(current),
+                after,
+            ));
+        }
         if remote.enabled.is_some() {
             items.push(preview_item(
                 "remote.enabled",
@@ -501,17 +599,22 @@ pub fn preview_payload(
             items.push(preview_item(
                 "remote.endpoint_url",
                 "远程任务 URL",
-                display_optional_string(current.remote.endpoint_url.as_deref()),
-                display_optional_string(next.remote.endpoint_url.as_deref()),
+                display_optional_string(current.remote.clone().redacted().endpoint_url.as_deref()),
+                display_optional_string(next.remote.clone().redacted().endpoint_url.as_deref()),
             ));
         }
 
-        if remote.bearer_token.is_some() {
+        if remote.bearer_token.is_some() || current.remote.bearer_token != next.remote.bearer_token
+        {
             items.push(preview_item(
                 "remote.bearer_token",
                 "远程任务 Authorization Token",
                 display_token_current(current.remote.bearer_token.as_deref()),
-                display_token_next(remote.bearer_token.as_ref()),
+                if current.remote.bearer_token.is_some() && next.remote.bearer_token.is_none() {
+                    "清空".into()
+                } else {
+                    display_token_next(remote.bearer_token.as_ref())
+                },
             ));
         }
 
@@ -662,6 +765,7 @@ mod tests {
         config.security.allowed_origins = vec!["https://example.com".to_string()];
         config.security.allowed_ips = vec!["127.0.0.1".to_string(), "192.168.1.0/24".to_string()];
         config.remote = RemoteConfig {
+            heartbeat: Default::default(),
             enabled: true,
             endpoint_url: Some("https://api.example.com/tasks".to_string()),
             bearer_token: Some("secret-token".to_string()),
@@ -678,6 +782,8 @@ mod tests {
     fn build_payload_only_includes_selected_fields() {
         let config = sample_config();
         let options = ExportConfigOptions {
+            heartbeat: false,
+            heartbeat_token: false,
             service_port: true,
             allowed_origins: false,
             allowed_ips: true,
@@ -954,6 +1060,19 @@ mod tests {
             merge_payload(&current, &invalid_poll).unwrap_err(),
             ConfigTransferError::InvalidField(_)
         ));
+    }
+
+    #[test]
+    fn heartbeat_url_only_import_revokes_secret_and_keeps_local_id() {
+        let mut current = sample_config();
+        current.remote.heartbeat.endpoint_url = Some("https://a.test/?secret=old".into());
+        current.remote.heartbeat.bearer_token = Some("OLD_TOKEN".into());
+        let payload=serde_json::from_value(serde_json::json!({"format":"printbridge-config","version":1,"config":{"remote":{"heartbeat":{"endpoint_url":"https://b.test/?secret=new","enabled":true}}}})).unwrap();
+        let next = merge_payload(&current, &payload).unwrap();
+        assert_eq!(next.remote.device_id, current.remote.device_id);
+        assert!(next.remote.heartbeat.bearer_token.is_none());
+        let preview = serde_json::to_string(&preview_payload(&current, &payload).unwrap()).unwrap();
+        assert!(!preview.contains("secret=") && !preview.contains("OLD_TOKEN"));
     }
 
     #[test]

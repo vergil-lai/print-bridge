@@ -68,6 +68,7 @@ async fn report_status_rejects_non_2xx_status() {
 
 fn config(endpoint_url: String) -> RemoteConfig {
     RemoteConfig {
+        heartbeat: Default::default(),
         enabled: true,
         endpoint_url: Some(endpoint_url),
         bearer_token: Some("secret-token".to_string()),

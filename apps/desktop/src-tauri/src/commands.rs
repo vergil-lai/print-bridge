@@ -103,11 +103,18 @@ async fn run_cli_integration(
         .map_err(|error| CommandError::new(print_bridge_cli::CommandErrorKind::Runtime, error))
 }
 
+/// 仅为编辑中的配置生成设备 ID。
+#[tauri::command]
+pub fn generate_device_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
 /// 应用应用层设置，并保存完整 Agent 配置。
 #[tauri::command]
 pub async fn save_config(
     app: tauri::AppHandle,
     config: AgentConfig,
+    expected: AgentConfig,
     state: State<'_, AgentState>,
     service: State<'_, Arc<CommandService>>,
 ) -> Result<AgentConfig, CommandError> {
@@ -123,11 +130,19 @@ pub async fn save_config(
         CommandError::new(print_bridge_cli::CommandErrorKind::Runtime, message)
     })?;
 
-    let saved = match service.execute(Command::SaveConfig(config)).await {
+    let saved = match service
+        .execute(Command::SaveConfigIfCurrent {
+            config: Box::new(config),
+            expected: Box::new(expected),
+        })
+        .await
+    {
         Ok(CommandResult::Config(config)) => *config,
         Ok(_) => unreachable!("SaveConfig returned an unexpected result"),
         Err(error) => {
-            if let Err(rollback_error) = apply_autostart(&app, current.app.autostart) {
+            if let Err(rollback_error) =
+                apply_autostart(&app, state.config.read().await.app.autostart)
+            {
                 return Err(CommandError::new(
                     print_bridge_cli::CommandErrorKind::Runtime,
                     format!(
@@ -202,6 +217,34 @@ pub async fn import_config_file(
         CommandResult::Config(config) => Ok(*config),
         _ => unreachable!("ImportConfig returned an unexpected result"),
     }
+}
+
+/// Read only the current worker's redacted diagnostics.
+#[tauri::command]
+pub async fn heartbeat_status(
+    service: State<'_, Arc<CommandService>>,
+) -> Result<print_bridge_cli::HeartbeatStatus, CommandError> {
+    match service.execute(Command::HeartbeatStatus).await? {
+        CommandResult::Heartbeat(status) => Ok(status),
+        _ => unreachable!("unexpected heartbeat status"),
+    }
+}
+
+/// Retry a paused worker with its saved configuration.
+#[tauri::command]
+pub async fn retry_heartbeat(service: State<'_, Arc<CommandService>>) -> Result<(), CommandError> {
+    service.execute(Command::RetryHeartbeat).await?;
+    Ok(())
+}
+
+/// Validate an unsaved draft using only a test POST.
+#[tauri::command]
+pub async fn test_heartbeat(
+    config: AgentConfig,
+    service: State<'_, Arc<CommandService>>,
+) -> Result<(), CommandError> {
+    service.execute(Command::TestHeartbeat { config }).await?;
+    Ok(())
 }
 
 /// 使用远程配置执行 GET/POST 连接测试。
@@ -436,6 +479,16 @@ mod tests {
             vec![Command::Doctor {
                 product: ProductKind::Desktop,
             }]
+        );
+    }
+
+    #[test]
+    fn desktop_generates_uuid_v7() {
+        assert_eq!(
+            uuid::Uuid::parse_str(&super::generate_device_id())
+                .unwrap()
+                .get_version_num(),
+            7
         );
     }
 

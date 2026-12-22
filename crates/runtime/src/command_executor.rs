@@ -26,6 +26,16 @@ impl RuntimeCommandExecutor {
         Self { state, listen_addr }
     }
 
+    /// Distinguish concurrent changes from invalid input and storage failures.
+    fn save_error(error: std::io::Error) -> CommandError {
+        let kind = match error.kind() {
+            std::io::ErrorKind::WouldBlock => CommandErrorKind::Conflict,
+            std::io::ErrorKind::InvalidInput => CommandErrorKind::InvalidInput,
+            _ => CommandErrorKind::Runtime,
+        };
+        CommandError::new(kind, error.to_string())
+    }
+
     fn runtime_error(error: impl ToString) -> CommandError {
         CommandError::new(CommandErrorKind::Runtime, error.to_string())
     }
@@ -38,12 +48,12 @@ impl CommandExecutor for RuntimeCommandExecutor {
             Command::GetConfig => Ok(CommandResult::Config(Box::new(
                 self.state.config.read().await.clone(),
             ))),
-            Command::SaveConfig(config) => self
+            Command::SaveConfigIfCurrent { config, expected } => self
                 .state
-                .save_config(config)
+                .save_config_if_current(*config, Some(&expected))
                 .await
                 .map(|config| CommandResult::Config(Box::new(config)))
-                .map_err(Self::runtime_error),
+                .map_err(Self::save_error),
             Command::Device {
                 printer_name,
                 action,
@@ -142,10 +152,25 @@ impl CommandExecutor for RuntimeCommandExecutor {
                     decrypt_payload(&encrypted, &password).map_err(Self::runtime_error)?;
                 let merged = merge_payload(&current, &payload).map_err(Self::runtime_error)?;
                 self.state
-                    .save_config(merged)
+                    .save_config_if_current(merged, Some(&current))
                     .await
                     .map(|config| CommandResult::Config(Box::new(config)))
-                    .map_err(Self::runtime_error)
+                    .map_err(Self::save_error)
+            }
+            Command::RetryHeartbeat => {
+                if self.state.heartbeat.status.lock().unwrap().paused {
+                    self.state.heartbeat.changed.send_replace(());
+                }
+                Ok(CommandResult::Empty)
+            }
+            Command::HeartbeatStatus => Ok(CommandResult::Heartbeat(
+                self.state.heartbeat.status.lock().unwrap().clone(),
+            )),
+            Command::TestHeartbeat { config } => {
+                crate::heartbeat::test(&self.state, config.remote)
+                    .await
+                    .map_err(Self::runtime_error)?;
+                Ok(CommandResult::Empty)
             }
             Command::TestRemoteConnection { config } => {
                 if config.remote.enabled {
@@ -153,6 +178,16 @@ impl CommandExecutor for RuntimeCommandExecutor {
                         .test_connection(&config.remote)
                         .await
                         .map_err(Self::runtime_error)?;
+                    if self
+                        .state
+                        .config
+                        .read()
+                        .await
+                        .remote
+                        .same_task_settings(&config.remote)
+                    {
+                        self.state.remote_notify.send_replace(());
+                    }
                 }
                 Ok(CommandResult::Empty)
             }
@@ -168,7 +203,11 @@ impl CommandExecutor for RuntimeCommandExecutor {
                     .ok_or_else(|| {
                         CommandError::new(CommandErrorKind::InvalidInput, "config path is required")
                     })?;
-                AgentConfig::load(&path).map_err(Self::runtime_error)?;
+                AgentConfig::load(&path)
+                    .map_err(Self::runtime_error)?
+                    .remote
+                    .validate_heartbeat()
+                    .map_err(Self::runtime_error)?;
                 Ok(CommandResult::Empty)
             }
             Command::Doctor { product } => Ok(CommandResult::Doctor(

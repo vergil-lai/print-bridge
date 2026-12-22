@@ -31,7 +31,7 @@ tempfile = "3"
 thiserror = "2.0.18"
 snmp2 = { version = "0.5.3", default-features = false }
 sha2 = "0.10"
-time = { version = "0.3.53", features = ["formatting", "macros"] }
+time = { version = "0.3.53", features = ["formatting", "macros", "parsing"] }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net", "io-util"] }
 tokio-util = { version = "0.7.18", features = ["rt"] }
 url = "2.5.8"

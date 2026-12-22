@@ -55,7 +55,33 @@ impl WindowsPrintBackend {
 }
 
 impl PrintBackend for WindowsPrintBackend {
-    /// 通过 PowerShell JSON 输出列出 Windows 打印机。
+    /// Read spooler status without consulting print preferences.
+    fn observe_queue(
+        &self,
+        queue: String,
+    ) -> super::QueueQuery<Option<print_bridge_core::tracking::PrinterSnapshot>> {
+        Box::pin(super::isolated_queue_snapshot(queue))
+    }
+
+    /// Enumerate configured queues only, without DPI or paper queries.
+    fn list_queues(&self) -> super::QueueQuery<PrintResult<Vec<PrinterInfo>>> {
+        Box::pin(async {
+            let output = tokio::process::Command::from(hidden_command("powershell"))
+            .kill_on_drop(true)
+            .args(["-NoProfile", "-Command", "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Printer | Select-Object Name,Default,PortName,DriverName | ConvertTo-Json"])
+            .output().await
+            .map_err(|error| command_error("powershell",error.to_string()))?;
+            if !output.status.success() {
+                return Err(command_error(
+                    "powershell",
+                    "queue enumeration failed".into(),
+                ));
+            }
+            parse_printers_json(&String::from_utf8_lossy(&output.stdout))
+        })
+    }
+
+    /// Read full print settings for local clients.
     fn list_printers(&self) -> PrintResult<Vec<PrinterInfo>> {
         let output = hidden_command("powershell")
             .args([

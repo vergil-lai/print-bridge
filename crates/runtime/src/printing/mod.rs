@@ -1,6 +1,7 @@
 pub use print_bridge_core::printing::{
     PaperInfo, PrintBackend, PrintError, PrintOptions, PrintResult, PrintSubmission,
-    PrintTrackingOutcome, PrinterInfo, PrinterMediaTypeInfo, PrinterTrayInfo, RawPrintOptions,
+    PrintTrackingOutcome, PrinterInfo, PrinterMediaTypeInfo, PrinterTrayInfo, QueueQuery,
+    RawPrintOptions,
 };
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -9,6 +10,53 @@ mod cups;
 mod cups_query;
 #[cfg(unix)]
 pub(crate) use cups_query::queue_snapshot;
+/// Handle a read-only worker invocation before launching the GUI or the Agent.
+pub fn run_queue_worker_if_requested() {
+    use std::io::Read;
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--queue-status-worker"))
+    {
+        return;
+    }
+    let Ok(name) = serde_json::from_reader::<_, String>(std::io::stdin().take(16384)) else {
+        std::process::exit(2);
+    };
+    if name.trim().is_empty() || name.contains('\0') {
+        std::process::exit(2);
+    }
+    let result = serde_json::to_writer(std::io::stdout().lock(), &queue_snapshot(&name));
+    std::process::exit(i32::from(result.is_err()));
+}
+
+/// Run blocking spooler calls outside the Agent so a deadline can stop a hung driver.
+async fn isolated_queue_snapshot(
+    queue: String,
+) -> Option<print_bridge_core::tracking::PrinterSnapshot> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let mut command = tokio::process::Command::new(std::env::current_exe().ok()?);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let mut child = command
+        .arg("--queue-status-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    child
+        .stdin
+        .take()?
+        .write_all(&serde_json::to_vec(&queue).ok()?)
+        .await
+        .ok()?;
+    let output = child.wait_with_output().await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
 pub mod diagnostics;
 #[cfg(any(test, windows))]
 #[path = "windows/layout.rs"]

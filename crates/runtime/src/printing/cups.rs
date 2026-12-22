@@ -58,7 +58,37 @@ impl CupsPrintBackend {
 }
 
 impl PrintBackend for CupsPrintBackend {
-    /// 列出 CUPS 目标，并标记当前默认打印机。
+    /// Read the configured CUPS queue state.
+    fn observe_queue(
+        &self,
+        queue: String,
+    ) -> super::QueueQuery<Option<print_bridge_core::tracking::PrinterSnapshot>> {
+        Box::pin(super::isolated_queue_snapshot(queue))
+    }
+
+    /// Enumerate configured queues only, without DPI or paper queries.
+    fn list_queues(&self) -> super::QueueQuery<PrintResult<Vec<PrinterInfo>>> {
+        Box::pin(async {
+            let (output, default) = tokio::join!(heartbeat_lpstat("-v"), heartbeat_lpstat("-d"));
+            let output = output?;
+            let ports = parse_lpstat_devices(&output);
+            if ports.len() != output.lines().filter(|l| !l.trim().is_empty()).count() {
+                return Err(command_error("lpstat", "unrecognized queue list".into()));
+            }
+            let mut names = ports.keys().cloned().collect::<Vec<_>>();
+            names.sort();
+            Ok(parse_lpstat_destinations(
+                &names.join("\n"),
+                default
+                    .ok()
+                    .and_then(|v| parse_default_destination(&v))
+                    .as_deref(),
+                &ports,
+            ))
+        })
+    }
+
+    /// Read full print settings for local clients.
     fn list_printers(&self) -> PrintResult<Vec<PrinterInfo>> {
         let printers_output = run_command("lpstat", &["-e"])?;
         let default_printer = current_default_printer();
@@ -278,6 +308,21 @@ fn parse_lpstat_destinations(
             Some(printer)
         })
         .collect()
+}
+
+/// Unlike interactive print commands, inventory must be cancellable on every tick.
+async fn heartbeat_lpstat(flag: &str) -> PrintResult<String> {
+    let output = tokio::process::Command::new("lpstat")
+        .env("LC_ALL", "C")
+        .arg(flag)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| command_error("lpstat", e.to_string()))?;
+    if !output.status.success() {
+        return Err(command_error("lpstat", "queue enumeration failed".into()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// 读取当前默认 CUPS 目标。
@@ -614,6 +659,7 @@ fn command_error(command: &str, message: String) -> PrintError {
 /// 运行命令，并在命令成功退出时返回 stdout。
 fn run_command(command: &str, args: &[&str]) -> PrintResult<String> {
     let output = Command::new(command)
+        .env("LC_ALL", "C")
         .args(args)
         .output()
         .map_err(|error| command_error(command, error.to_string()))?;
