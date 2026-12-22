@@ -53,7 +53,20 @@ async fn shutdown_stops_listener_and_workers() {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], handle.listen_addr().port()));
 
     assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
-    handle.shutdown().await.unwrap();
+    // A calibration worker can still hold the print lock outside the queue task.
+    let state = handle.state();
+    let printing = state.print_lock.lock().await;
+    let shutdown = handle.shutdown();
+    tokio::pin!(shutdown);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), &mut shutdown)
+            .await
+            .is_err()
+    );
+    drop(printing);
+    shutdown.await.unwrap();
+    #[cfg(unix)]
+    assert!(!print_bridge_runtime::ipc::socket_path(&runtime_dir).exists());
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     assert!(data_dir.join("remote.sqlite3").exists());
     assert!(data_dir.join("task_history.sqlite3").exists());

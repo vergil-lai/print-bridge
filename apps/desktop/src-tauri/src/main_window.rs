@@ -316,6 +316,14 @@ pub(crate) fn handle_event(app: &AppHandle, event: &RunEvent) {
                 exiting(app);
             }
         }
+        // Tauri 在 Exit 回调返回后才清理或重启，关闭最后一个窗口不会走到这里。
+        RunEvent::Exit => {
+            if let Some(handle) = app.try_state::<print_bridge_runtime::AgentHandle>() {
+                if let Err(err) = tauri::async_runtime::block_on(handle.shutdown()) {
+                    error!("failed to shut down Agent: {err}");
+                }
+            }
+        }
         _ => {}
     }
 }

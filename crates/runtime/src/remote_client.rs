@@ -230,7 +230,7 @@ impl<'a> StatusReportBody<'a> {
                 event.message.as_deref()
             },
             occurred_at: &event.occurred_at,
-            device_id: configured_value(config.device_id.as_deref()),
+            device_id: config.effective_device_id(),
             device_name: configured_value(config.device_name.as_deref()),
         }
     }
@@ -253,7 +253,7 @@ impl<'a> ConnectionTestBody<'a> {
             event: "connection_test",
             event_id: Uuid::now_v7().to_string(),
             status: "test",
-            device_id: configured_value(config.device_id.as_deref()),
+            device_id: config.effective_device_id(),
             device_name: configured_value(config.device_name.as_deref()),
         }
     }
@@ -273,7 +273,7 @@ fn with_common_headers(
     headers(
         request,
         configured_value(config.bearer_token.as_deref()),
-        configured_value(config.device_id.as_deref()),
+        config.effective_device_id(),
         configured_value(config.device_name.as_deref()),
         is_test,
     )

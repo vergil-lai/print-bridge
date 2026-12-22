@@ -129,7 +129,7 @@ impl RemoteStore {
         config: &crate::config::RemoteConfig,
     ) -> rusqlite::Result<String> {
         let target = destination(config);
-        let Some(id) = config.device_id.as_deref() else {
+        let Some(id) = config.effective_device_id() else {
             return Ok(target);
         };
         let anonymous = destination(&crate::config::RemoteConfig {

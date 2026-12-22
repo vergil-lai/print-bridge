@@ -254,6 +254,11 @@ fn nonempty(value: &Option<String>) -> Option<&str> {
 }
 
 impl RemoteConfig {
+    /// 请求、去重和回执使用同一个设备标识，空白值视为未配置。
+    pub fn effective_device_id(&self) -> Option<&str> {
+        nonempty(&self.device_id)
+    }
+
     /// Heartbeat-only edits must not interrupt receipt delivery.
     pub fn same_task_settings(&self, other: &Self) -> bool {
         self.enabled == other.enabled
@@ -278,7 +283,7 @@ impl RemoteConfig {
 
     /// Assign an identity only for an explicit configuration change.
     pub fn ensure_device_id(&mut self) {
-        if nonempty(&self.device_id).is_none() {
+        if self.effective_device_id().is_none() {
             self.device_id = Some(uuid::Uuid::now_v7().to_string());
         }
     }
@@ -333,7 +338,9 @@ impl RemoteConfig {
             } else {
                 nonempty(&self.bearer_token)
             },
-            device_id: nonempty(&self.device_id).ok_or("heartbeat device ID missing")?,
+            device_id: self
+                .effective_device_id()
+                .ok_or("heartbeat device ID missing")?,
             device_name: nonempty(&self.device_name),
             inherited: explicit.is_none(),
         };
@@ -438,6 +445,7 @@ impl Default for AgentConfig {
 impl AgentConfig {
     /// 保持兼容字段为本机默认值；服务端实际监听地址由 server 模块决定。
     pub fn normalized(mut self) -> Self {
+        self.remote.device_id = self.remote.effective_device_id().map(str::to_owned);
         let h = &mut self.remote.heartbeat;
         h.endpoint_url = nonempty(&h.endpoint_url).map(str::to_owned);
         h.bearer_token = h

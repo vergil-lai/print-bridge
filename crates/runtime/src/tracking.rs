@@ -58,7 +58,7 @@ pub fn destination(config: &crate::config::RemoteConfig) -> String {
         Sha256::digest(format!(
             "{}\n{}",
             config.endpoint_url.as_deref().unwrap_or_default().trim(),
-            config.device_id.as_deref().unwrap_or_default()
+            config.effective_device_id().unwrap_or_default()
         ))
     )
 }

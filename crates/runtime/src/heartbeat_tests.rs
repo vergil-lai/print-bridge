@@ -94,6 +94,56 @@ fn config(a: &Server) -> AgentConfig {
     cfg
 }
 #[tokio::test]
+async fn shutdown_interrupts_a_stalled_remote_poll() {
+    let mut server = Server::start(String::new()).await;
+    server.code.store(0, SeqCst);
+    let mut cfg = config(&server);
+    cfg.remote.enabled = true;
+    cfg.remote.heartbeat.enabled = false;
+    let state = AgentState::new(cfg).with_remote_store(RemoteStore::open_in_memory().unwrap());
+    let stop = state.monitor.stop.clone();
+    let worker = tokio::spawn(remote_worker::run_worker_until(state, stop.child_token()));
+    assert_eq!(server.next().await.0, Method::GET);
+    stop.cancel();
+    timeout(Duration::from_secs(2), worker)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn trimming_device_id_does_not_requeue_the_same_remote_job() {
+    let mut server = Server::start(String::new()).await;
+    server.code.store(200, SeqCst);
+    let mut cfg = config(&server);
+    cfg.remote.enabled = true;
+    cfg.remote.device_id = Some(" warehouse ".into());
+    let state =
+        AgentState::new(cfg.clone()).with_remote_store(RemoteStore::open_in_memory().unwrap());
+    let client = RemoteClient::default();
+    let first = remote_worker::poll_once(&state, &client).await.unwrap();
+    assert_eq!(first.enqueued, 1);
+    assert_eq!(
+        server.next().await.2["x-printbridge-device-id"],
+        "warehouse"
+    );
+    cfg.remote.device_id = Some("warehouse".into());
+    state.save_config(cfg).await.unwrap();
+    let second = remote_worker::poll_once(&state, &client).await.unwrap();
+    assert_eq!(
+        server.next().await.2["x-printbridge-device-id"],
+        "warehouse"
+    );
+    assert_eq!((second.enqueued, second.duplicated), (0, 1));
+    let mut queue = state.queue.lock().await;
+    assert_eq!(
+        queue.pop_next().unwrap().remote_device_id.as_deref(),
+        Some("warehouse")
+    );
+    assert!(queue.pop_next().is_none());
+}
+
+#[tokio::test]
 async fn anonymous_upgrade_keeps_dedup_and_receipts_after_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("remote.db");
@@ -498,6 +548,18 @@ async fn switches_hot_reload_backoff_and_receipts_are_independent() {
 #[tokio::test(start_paused = true)]
 async fn invalid_start_inflight_switch_disable_and_retry() {
     use print_bridge_cli::{Command, CommandExecutor};
+    // 模拟服务收到请求时客户端还未处理响应，等待状态更新且不推进暂停的 Tokio 时钟。
+    async fn wait_for_status(state: &AgentState, ready: fn(&HeartbeatStatus) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !ready(&state.heartbeat.status.lock().unwrap()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "heartbeat status did not update"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
     let mut a = Server::start(String::new()).await;
     let mut b = Server::start(a.url.clone()).await;
     let mut c = config(&a);
@@ -522,13 +584,11 @@ async fn invalid_start_inflight_switch_disable_and_retry() {
     s.save_config(c.clone()).await.unwrap();
     let Request(_, _, headers, _) = b.next().await;
     assert!(!headers.contains_key("authorization"));
-    settle().await;
-    assert!(s.heartbeat.status.lock().unwrap().paused);
+    wait_for_status(&s, |status| status.paused).await;
     b.code.store(204, SeqCst);
     executor.execute(Command::RetryHeartbeat).await.unwrap();
     b.next().await;
-    settle().await;
-    assert!(s.heartbeat.status.lock().unwrap().last_success_at.is_some());
+    wait_for_status(&s, |status| status.last_success_at.is_some()).await;
     b.code.store(0, SeqCst);
     advance(Duration::from_secs(11)).await;
     b.next().await;

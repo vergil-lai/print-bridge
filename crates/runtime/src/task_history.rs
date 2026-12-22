@@ -215,26 +215,37 @@ impl TaskHistoryStore {
         }
     }
 
-    /// 读取指定任务的所有状态事件。
+    /// 按任务号查询最近一次打印，旧版事件的 attempt_id 为空。
     pub fn events_for_job(&self, job_id: &str) -> rusqlite::Result<Vec<TaskHistoryEvent>> {
-        self.events_for_attempt(job_id, None)
+        self.query_events(job_id, None, true)
     }
 
+    /// 精确读取选中的一次打印，None 仅表示迁移前的历史行。
     pub fn events_for_attempt(
         &self,
         job_id: &str,
         attempt_id: Option<&str>,
     ) -> rusqlite::Result<Vec<TaskHistoryEvent>> {
+        self.query_events(job_id, attempt_id, false)
+    }
+
+    /// 在同一条查询中确定打印尝试和事件，避免并发入队时混入另一条记录。
+    fn query_events(
+        &self,
+        job_id: &str,
+        attempt_id: Option<&str>,
+        latest: bool,
+    ) -> rusqlite::Result<Vec<TaskHistoryEvent>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, job_id, status, message, occurred_at
             FROM task_history_events
-            WHERE job_id = ?1 AND attempt_id IS COALESCE(?2,
-                CASE WHEN NOT EXISTS (SELECT 1 FROM task_history_jobs WHERE row_key='legacy/' || ?1)
-                THEN (SELECT attempt_id FROM task_history_events WHERE job_id=?1 ORDER BY id DESC LIMIT 1) END)
+            WHERE job_id = ?1 AND attempt_id IS CASE WHEN ?3 THEN
+                (SELECT attempt_id FROM task_history_events WHERE job_id=?1 ORDER BY id DESC LIMIT 1)
+                ELSE ?2 END
             ORDER BY occurred_at ASC, id ASC",
         )?;
-        let rows = stmt.query_map(params![job_id, attempt_id], Self::row_to_event)?;
+        let rows = stmt.query_map(params![job_id, attempt_id, latest], Self::row_to_event)?;
 
         rows.collect()
     }

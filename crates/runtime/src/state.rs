@@ -159,11 +159,17 @@ impl AgentState {
             }
             let mut lock_path = path.as_os_str().to_owned();
             lock_path.push(".lock");
-            let lock = std::fs::File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(lock_path)?;
+            let lock = match std::fs::File::create_new(&lock_path) {
+                Ok(file) => {
+                    #[cfg(unix)]
+                    inherit_config_access(&file, path)?;
+                    file
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    std::fs::File::options().write(true).open(lock_path)?
+                }
+                Err(e) => return Err(e),
+            };
             lock.try_lock()?;
             if (path.exists() || expected.is_some()) && AgentConfig::load(path)? != *current {
                 return Err(io::Error::new(
@@ -226,6 +232,8 @@ impl AgentState {
                 path.parent().unwrap_or_else(|| std::path::Path::new(".")),
             )?;
             config.save(temp.path())?;
+            #[cfg(unix)]
+            inherit_config_access(temp.as_file(), path)?;
             temp.persist(path).map_err(|error| error.error)?;
         }
 
@@ -253,6 +261,32 @@ impl AgentState {
     }
 }
 
+/// 离线 CLI 可能以 root 运行，原子替换配置和新建锁都要保留服务账户的访问权。
+#[cfg(unix)]
+fn inherit_config_access(file: &std::fs::File, path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+
+    let created = file.metadata()?;
+    let (owner, mode) = match path.metadata() {
+        Ok(meta) => {
+            let mode = meta.mode() & 0o660;
+            (meta, mode)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if created.uid() != 0 {
+                return Ok(());
+            }
+            let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+            (parent.metadata()?, 0o600)
+        }
+        Err(e) => return Err(e),
+    };
+    if (created.uid(), created.gid()) != (owner.uid(), owner.gid()) {
+        fchown(file, Some(owner.uid()), Some(owner.gid()))?;
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
 fn default_html_renderer() -> Arc<dyn HtmlRenderer> {
     Arc::new(BrowserHtmlRenderer::new(ResourcePolicy::system()))
 }
@@ -276,6 +310,30 @@ mod tests {
             .unwrap();
         assert!(saved.remote.device_id.is_some());
         assert_eq!(AgentConfig::load(&path).unwrap(), saved);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn offline_save_preserves_config_access() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = AgentConfig::default();
+        cfg.save(&path).unwrap();
+        #[cfg(target_os = "linux")]
+        if path.metadata().unwrap().uid() == 0 {
+            std::os::unix::fs::chown(&path, Some(65534), Some(65534)).unwrap();
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let original = path.metadata().unwrap();
+        let state = AgentState::with_config_path(cfg.clone(), path.clone());
+        state.save_config(cfg.clone()).await.unwrap();
+        let saved = path.metadata().unwrap();
+        let lock = dir.path().join("config.json.lock").metadata().unwrap();
+        assert_eq!(saved.mode() & 0o777, 0o640);
+        assert_eq!((saved.uid(), saved.gid()), (original.uid(), original.gid()));
+        assert_eq!((lock.uid(), lock.gid()), (original.uid(), original.gid()));
+        assert_eq!(AgentConfig::load(&path).unwrap(), cfg);
     }
 
     #[tokio::test]

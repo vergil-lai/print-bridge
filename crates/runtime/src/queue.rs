@@ -337,9 +337,15 @@ pub(crate) async fn submit_pdf(
     path: &Path,
     options: &PrintOptions,
 ) -> Result<crate::printing::PrintSubmission, PrintError> {
+    let guard = state.print_lock.clone().lock_owned().await;
+    if state.monitor.stop.is_cancelled() {
+        return Err(PrintError::CommandFailed {
+            command: "calibration".into(),
+            message: "agent is shutting down".into(),
+        });
+    }
     #[cfg(windows)]
     {
-        let guard = state.print_lock.clone().lock_owned().await;
         let backend = state.printing.clone();
         let path = path.to_owned();
         let options = options.clone();
@@ -355,7 +361,7 @@ pub(crate) async fn submit_pdf(
     }
     #[cfg(not(windows))]
     {
-        let _guard = state.print_lock.lock().await;
+        let _guard = guard;
         state.printing.print_pdf(path, options)
     }
 }
@@ -896,6 +902,58 @@ mod worker_tests {
         let options = resolve_print_options(&queued, &config).unwrap();
 
         assert_eq!(options.printer_name, "Printer B");
+    }
+
+    #[tokio::test]
+    async fn shutdown_finishes_the_current_job_before_stopping_the_queue() {
+        let backend = MockPrintBackend::default();
+        let calls = backend.raw_calls.clone();
+        let state = AgentState::with_printing(
+            config_with_defaults(Some(default_paper())),
+            Box::new(backend),
+        );
+        let mut events = state.subscribe_status_events();
+        let guard = state.print_lock.lock().await;
+        for id in ["current", "next"] {
+            state
+                .queue
+                .lock()
+                .await
+                .accept_job(id.into(), raw_job_with(id, "aGVsbG8="))
+                .unwrap();
+        }
+        let worker = tokio::spawn(super::run_worker_until(
+            state.clone(),
+            state.monitor.stop.child_token(),
+        ));
+        assert_eq!(events.recv().await.unwrap().status, JobStatus::Queued);
+        assert_eq!(events.recv().await.unwrap().status, JobStatus::Printing);
+        state.monitor.stop.cancel();
+        drop(guard);
+        worker.await.unwrap();
+        assert_eq!(events.try_recv().unwrap().status, JobStatus::Submitted);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            state.queue.lock().await.pop_next().unwrap().job.job_id,
+            "next"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_late_calibration_before_submission() {
+        let backend = MockPrintBackend::default();
+        let calls = backend.calls.clone();
+        let state = AgentState::with_printing(
+            config_with_defaults(Some(default_paper())),
+            Box::new(backend),
+        );
+        state.monitor.stop.cancel();
+        let result = crate::test_print::print_calibration_page(&state).await;
+        assert!(matches!(
+            result,
+            Err(crate::test_print::TestPrintError::Print(_))
+        ));
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     #[cfg(windows)]

@@ -327,15 +327,14 @@ pub async fn get_task_history(
 pub async fn get_task_history_events(
     attempt_id: Option<String>,
     job_id: String,
-    service: State<'_, Arc<CommandService>>,
-) -> Result<Vec<TaskHistoryEvent>, CommandError> {
-    match service
-        .execute(Command::GetTaskHistoryEvents { job_id, attempt_id })
-        .await?
-    {
-        CommandResult::TaskHistoryEvents(events) => Ok(events),
-        _ => unreachable!("GetTaskHistoryEvents returned an unexpected result"),
-    }
+    state: State<'_, AgentState>,
+) -> Result<Vec<TaskHistoryEvent>, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        get_task_history_events_for_state(&job_id, attempt_id.as_deref(), &state)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// 清空本地任务日志和任务历史。
@@ -361,17 +360,17 @@ fn get_task_history_for_state(
         .map_err(|error| error.to_string())
 }
 
-/// 通过 AgentState 读取指定任务事件，便于测试绕过 Tauri State。
-#[cfg(test)]
+/// 桌面端按所选历史行读取，不能用同号的新任务替代旧记录。
 pub(crate) fn get_task_history_events_for_state(
     job_id: &str,
+    attempt_id: Option<&str>,
     state: &AgentState,
 ) -> Result<Vec<TaskHistoryEvent>, String> {
     let Some(store) = &state.task_history else {
         return Ok(Vec::new());
     };
     store
-        .events_for_job(job_id)
+        .events_for_attempt(job_id, attempt_id)
         .map_err(|error| error.to_string())
 }
 
@@ -589,7 +588,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(get_task_history_events_for_state("job-1", &state)
+        assert!(get_task_history_events_for_state("job-1", None, &state)
             .unwrap()
             .is_empty());
         clear_task_history_for_state(&state).await.unwrap();
@@ -624,7 +623,7 @@ mod tests {
         assert_eq!(jobs[0].job.job_id, "job-1");
         assert_eq!(jobs[0].job.source, TaskHistorySource::Test);
 
-        let events = get_task_history_events_for_state("job-1", &state).unwrap();
+        let events = get_task_history_events_for_state("job-1", None, &state).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].status, TaskHistoryStatus::Queued);
 
@@ -634,7 +633,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(get_task_history_events_for_state("job-1", &state)
+        assert!(get_task_history_events_for_state("job-1", None, &state)
             .unwrap()
             .is_empty());
     }

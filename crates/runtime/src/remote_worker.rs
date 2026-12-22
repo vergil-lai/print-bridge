@@ -67,7 +67,12 @@ pub async fn run_worker_until(state: AgentState, shutdown: CancellationToken) {
         }
 
         let poll_result = poll_once(&state, &client).await;
-        let report_result = report_pending_once(&state, &client).await;
+        let Some(report_result) = shutdown
+            .run_until_cancelled(report_pending_once(&state, &client))
+            .await
+        else {
+            break;
+        };
         if is_configuration_error(&poll_result) || is_configuration_error(&report_result) {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -100,7 +105,12 @@ pub async fn poll_once(
         .ok_or(RemoteWorkerError::MissingStore)?;
     let now = now_string();
     let target = store.task_target(&config)?;
-    let tasks = client.fetch_tasks(&config).await?;
+    // 只取消网络等待，避免在写入去重记录与入队之间中断。
+    let tasks = tokio::select! {
+        biased;
+        _ = state.monitor.stop.cancelled() => return Ok(PollOutcome::default()),
+        result = client.fetch_tasks(&config) => result?,
+    };
     let mut outcome = PollOutcome {
         received: tasks.len(),
         ..PollOutcome::default()
@@ -116,7 +126,7 @@ pub async fn poll_once(
                     &target,
                     &now,
                     request_id,
-                    config.device_id.as_deref(),
+                    config.effective_device_id(),
                     job,
                 )
                 .await?
@@ -148,7 +158,7 @@ pub async fn poll_once(
                         batch_id,
                         new_jobs,
                         &target,
-                        config.device_id.as_deref(),
+                        config.effective_device_id(),
                     )?;
                     state.queue_notify.notify_one();
                 }

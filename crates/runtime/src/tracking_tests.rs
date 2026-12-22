@@ -384,11 +384,22 @@ async fn legacy_history_migration_and_disabled_reporting() {
     s.config.write().await.printing.track_jobs = false;
     process_job(&s, remote(&s, "old").await).await;
     assert_eq!(h.recent_jobs(10).unwrap().len(), 2);
-    let legacy = h.events_for_job("job-old").unwrap();
+    let legacy = h.events_for_attempt("job-old", None).unwrap();
     assert_eq!(legacy.len(), 1);
     assert_eq!(legacy[0].message.as_deref(), Some("legacy only"));
     let current = h.events_for_attempt("job-old", Some("old")).unwrap();
     assert!(current.len() >= 3);
+    assert_eq!(h.events_for_job("job-old").unwrap(), current);
+    use print_bridge_cli::{Command, CommandExecutor, CommandResult};
+    let executor = crate::RuntimeCommandExecutor::new(s.clone(), "127.0.0.1:0".parse().unwrap());
+    let result = executor
+        .execute(Command::GetTaskHistoryEvents {
+            job_id: "job-old".into(),
+            attempt_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(result, CommandResult::TaskHistoryEvents(events) if events == current));
     assert!(current
         .iter()
         .all(|v| v.message.as_deref() != Some("legacy only")));

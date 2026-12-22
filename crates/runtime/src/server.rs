@@ -162,6 +162,7 @@ async fn handle_socket(state: AgentState, socket: WebSocket, origin: Option<Stri
 
     loop {
         tokio::select! {
+            _ = state.monitor.stop.cancelled() => break,
             result = receiver.next() => {
                 let Some(result) = result else {
                     break;

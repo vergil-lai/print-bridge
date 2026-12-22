@@ -98,7 +98,10 @@ impl CommandExecutor for RuntimeCommandExecutor {
                     .state
                     .task_history
                     .as_ref()
-                    .map(|store| store.events_for_attempt(&job_id, attempt_id.as_deref()))
+                    .map(|store| match attempt_id.as_deref() {
+                        Some(id) => store.events_for_attempt(&job_id, Some(id)),
+                        None => store.events_for_job(&job_id),
+                    })
                     .transpose()
                     .map_err(Self::runtime_error)?
                     .unwrap_or_default();
