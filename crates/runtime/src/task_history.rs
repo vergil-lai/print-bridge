@@ -9,6 +9,27 @@ pub use print_bridge_core::activity::{
     TaskHistoryEvent, TaskHistoryJob, TaskHistorySource, TaskHistoryStatus,
 };
 
+/// 桌面列表按排序边界翻页，或按唯一键更新正在查看的任务。
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskHistoryQuery {
+    Latest,
+    Before {
+        updated_at: String,
+        job_id: String,
+        row_key: String,
+    },
+    Rows(Vec<String>),
+}
+
+/// 保留数据库唯一键，区分尚未生成跟踪事件的重复提交。
+#[derive(Debug, serde::Serialize)]
+pub struct TaskHistoryRow {
+    pub row_key: String,
+    #[serde(flatten)]
+    pub job: TaskHistoryJob,
+}
+
 /// 本地任务历史 SQLite 存储。
 #[derive(Debug)]
 pub struct TaskHistoryStore {
@@ -147,6 +168,53 @@ impl TaskHistoryStore {
         rows.collect()
     }
 
+    /// 从复合索引定位到上一页末尾，翻页不扫描或反序列化前面的任务。
+    pub fn query_jobs(
+        &self,
+        query: &TaskHistoryQuery,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<TaskHistoryRow>> {
+        const SELECT: &str = "SELECT
+            job_id, request_id, batch_id, source, current_status, current_message,
+            printer_name, paper_name, copies, created_at, updated_at, finished_at, tracking_json,
+            row_key FROM task_history_jobs WHERE hidden=0";
+        const ORDER: &str = "ORDER BY updated_at DESC, job_id DESC, row_key DESC LIMIT ?1";
+        let conn = self.lock_conn()?;
+        let read = |row: &rusqlite::Row<'_>| {
+            Ok(TaskHistoryRow {
+                row_key: row.get(13)?,
+                job: Self::row_to_job(row)?,
+            })
+        };
+        let limit = limit.min(100);
+        match query {
+            TaskHistoryQuery::Latest => conn
+                .prepare(&format!("{SELECT} {ORDER}"))?
+                .query_map([limit], read)?
+                .collect(),
+            TaskHistoryQuery::Before {
+                updated_at,
+                job_id,
+                row_key,
+            } => conn
+                .prepare(&format!(
+                    "{SELECT} AND (updated_at,job_id,row_key) < (?2,?3,?4) {ORDER}"
+                ))?
+                .query_map(params![limit, updated_at, job_id, row_key], read)?
+                .collect(),
+            TaskHistoryQuery::Rows(keys) => {
+                let mut stmt = conn.prepare(&format!("{SELECT} AND row_key=?1"))?;
+                let mut rows = Vec::new();
+                for key in keys.iter().take(limit as usize) {
+                    if let Some(row) = stmt.query([key])?.next()? {
+                        rows.push(read(row)?);
+                    }
+                }
+                Ok(rows)
+            }
+        }
+    }
+
     /// 读取指定任务的所有状态事件。
     pub fn events_for_job(&self, job_id: &str) -> rusqlite::Result<Vec<TaskHistoryEvent>> {
         self.events_for_attempt(job_id, None)
@@ -258,6 +326,10 @@ impl TaskHistoryStore {
                 [],
             )?;
         }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_visible_history_page
+             ON task_history_jobs(updated_at DESC, job_id DESC, row_key DESC) WHERE hidden=0;",
+        )?;
         if !conn
             .prepare("SELECT 1 FROM pragma_table_info('submission_receipts') WHERE name='target'")?
             .exists([])?
@@ -500,6 +572,52 @@ mod tests {
             copies: Some(2),
             occurred_at,
         }
+    }
+
+    #[test]
+    fn history_pages_keep_ties_and_survive_changes_at_the_head() {
+        let store = TaskHistoryStore::open_in_memory().unwrap();
+        let task = event("same", TaskHistoryStatus::Queued, "2026-07-06T10:00:00Z");
+        for key in ["a", "b", "c", "d"] {
+            store.record_for(Some(key), &task).unwrap();
+        }
+        let page = store.query_jobs(&TaskHistoryQuery::Latest, 2).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].row_key, "d");
+        let last = &page[1];
+        let cursor = TaskHistoryQuery::Before {
+            updated_at: last.job.updated_at.clone(),
+            job_id: last.job.job_id.clone(),
+            row_key: last.row_key.clone(),
+        };
+        store
+            .record_event(&event(
+                "new",
+                TaskHistoryStatus::Queued,
+                "2026-07-06T10:00:01Z",
+            ))
+            .unwrap();
+        store
+            .record_for(
+                Some("c"),
+                &event("same", TaskHistoryStatus::Printing, "2026-07-06T10:00:02Z"),
+            )
+            .unwrap();
+        let older = store.query_jobs(&cursor, 2).unwrap();
+        assert_eq!(
+            older
+                .iter()
+                .map(|row| row.row_key.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+        let visible = TaskHistoryQuery::Rows(vec!["c".into(), "absent".into()]);
+        let updated = store.query_jobs(&visible, 2).unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].job.current_status, TaskHistoryStatus::Printing);
+        store.clear().unwrap();
+        assert!(store.query_jobs(&cursor, 2).unwrap().is_empty());
+        assert!(store.query_jobs(&visible, 2).unwrap().is_empty());
     }
 
     #[test]

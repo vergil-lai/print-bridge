@@ -3,7 +3,7 @@ use crate::{
     config::{AgentConfig, MAX_SERVICE_PORT, MIN_SERVICE_PORT},
     logs::TaskLogEntry,
     state::AgentState,
-    task_history::{TaskHistoryEvent, TaskHistoryJob},
+    task_history::{TaskHistoryEvent, TaskHistoryQuery, TaskHistoryRow},
     tray::apply_tray_language,
 };
 use print_bridge_cli::{
@@ -312,12 +312,14 @@ pub async fn get_logs(
 /// 返回本地任务历史摘要给 Tauri 前端。
 #[tauri::command]
 pub async fn get_task_history(
-    service: State<'_, Arc<CommandService>>,
-) -> Result<Vec<TaskHistoryJob>, CommandError> {
-    match service.execute(Command::GetTaskHistory).await? {
-        CommandResult::TaskHistory(jobs) => Ok(jobs),
-        _ => unreachable!("GetTaskHistory returned an unexpected result"),
-    }
+    state: State<'_, AgentState>,
+    query: TaskHistoryQuery,
+    limit: u32,
+) -> Result<Vec<TaskHistoryRow>, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || get_task_history_for_state(&state, &query, limit))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// 返回指定任务的历史状态事件给 Tauri 前端。
@@ -345,15 +347,18 @@ pub async fn clear_task_history(
     Ok(())
 }
 
-/// 通过 AgentState 读取任务历史摘要，便于测试绕过 Tauri State。
-#[cfg(test)]
-pub(crate) fn get_task_history_for_state(
+/// 按游标读取一页任务，或只刷新当前可见的记录。
+fn get_task_history_for_state(
     state: &AgentState,
-) -> Result<Vec<TaskHistoryJob>, String> {
+    query: &TaskHistoryQuery,
+    limit: u32,
+) -> Result<Vec<TaskHistoryRow>, String> {
     let Some(store) = &state.task_history else {
         return Ok(Vec::new());
     };
-    store.recent_jobs(500).map_err(|error| error.to_string())
+    store
+        .query_jobs(query, limit)
+        .map_err(|error| error.to_string())
 }
 
 /// 通过 AgentState 读取指定任务事件，便于测试绕过 Tauri State。
@@ -430,7 +435,8 @@ mod tests {
         protocol::JobStatus,
         state::AgentState,
         task_history::{
-            NewTaskHistoryEvent, TaskHistorySource, TaskHistoryStatus, TaskHistoryStore,
+            NewTaskHistoryEvent, TaskHistoryQuery, TaskHistorySource, TaskHistoryStatus,
+            TaskHistoryStore,
         },
     };
     use async_trait::async_trait;
@@ -578,7 +584,11 @@ mod tests {
     async fn task_history_commands_return_empty_without_store() {
         let state = AgentState::new(AgentConfig::default());
 
-        assert!(get_task_history_for_state(&state).unwrap().is_empty());
+        assert!(
+            get_task_history_for_state(&state, &TaskHistoryQuery::Latest, 31)
+                .unwrap()
+                .is_empty()
+        );
         assert!(get_task_history_events_for_state("job-1", &state)
             .unwrap()
             .is_empty());
@@ -604,17 +614,26 @@ mod tests {
             .unwrap();
         let state = AgentState::new(AgentConfig::default()).with_task_history_store(store);
 
-        let jobs = get_task_history_for_state(&state).unwrap();
+        assert!(
+            get_task_history_for_state(&state, &TaskHistoryQuery::Latest, 0)
+                .unwrap()
+                .is_empty()
+        );
+        let jobs = get_task_history_for_state(&state, &TaskHistoryQuery::Latest, 31).unwrap();
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].job_id, "job-1");
-        assert_eq!(jobs[0].source, TaskHistorySource::Test);
+        assert_eq!(jobs[0].job.job_id, "job-1");
+        assert_eq!(jobs[0].job.source, TaskHistorySource::Test);
 
         let events = get_task_history_events_for_state("job-1", &state).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].status, TaskHistoryStatus::Queued);
 
         clear_task_history_for_state(&state).await.unwrap();
-        assert!(get_task_history_for_state(&state).unwrap().is_empty());
+        assert!(
+            get_task_history_for_state(&state, &TaskHistoryQuery::Latest, 31)
+                .unwrap()
+                .is_empty()
+        );
         assert!(get_task_history_events_for_state("job-1", &state)
             .unwrap()
             .is_empty());
