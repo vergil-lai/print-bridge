@@ -1,4 +1,6 @@
-use crate::{config::UiLanguage, state::AgentState, test_print::print_calibration_page};
+use crate::{
+    config::UiLanguage, main_window, state::AgentState, test_print::print_calibration_page,
+};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
@@ -66,11 +68,15 @@ pub fn setup_tray(app: &mut App, language: UiLanguage) -> tauri::Result<()> {
 
     tray.show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "open_settings" | "view_logs" => show_main_window(app),
+            "open_settings" => main_window::open(app, Some("settings")),
+            "view_logs" => main_window::open(app, Some("logs")),
             "test_print" => test_print(app),
             "restart_app" => restart_app(app),
             "autostart" => toggle_autostart(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                main_window::exiting(app);
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -80,7 +86,7 @@ pub fn setup_tray(app: &mut App, language: UiLanguage) -> tauri::Result<()> {
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                main_window::open(tray.app_handle(), None);
             }
         })
         .build(app)?;
@@ -143,17 +149,6 @@ fn test_print(app: &tauri::AppHandle) {
     });
 }
 
-/// 如果主设置窗口存在，则显示并聚焦它。
-pub(crate) fn show_main_window(app: &tauri::AppHandle) {
-    #[cfg(target_os = "macos")]
-    let _ = app.set_dock_visibility(true);
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
-}
-
 /// 切换系统开机自启，并持久化对应应用配置。
 fn toggle_autostart(app: &tauri::AppHandle) {
     let autolaunch = app.autolaunch();
@@ -210,6 +205,7 @@ fn toggle_autostart(app: &tauri::AppHandle) {
 
 /// 从托盘菜单重启整个桌面应用。
 fn restart_app(app: &tauri::AppHandle) {
+    main_window::exiting(app);
     app.request_restart();
 }
 

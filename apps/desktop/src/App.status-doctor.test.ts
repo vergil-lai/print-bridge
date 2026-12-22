@@ -1,14 +1,18 @@
 // @vitest-environment jsdom
-import { defineComponent, nextTick } from 'vue';
-import { flushPromises, shallowMount } from '@vue/test-utils';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { defineComponent, nextTick, reactive } from 'vue';
+import { flushPromises, mount, shallowMount } from '@vue/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({
+  heartbeatStatus: vi.fn().mockResolvedValue({ paused: false }),
+  testHeartbeat: vi.fn(),
+  retryHeartbeat: vi.fn(),
   exportConfigFile: vi.fn(),
   fetchPapers: vi.fn(),
   fetchPrinters: vi.fn(),
   clearTaskHistory: vi.fn(),
   getConfig: vi.fn(),
+  generateDeviceId: vi.fn(),
   getCliIntegrationStatus: vi.fn(),
   getTaskHistory: vi.fn(),
   getTaskHistoryEvents: vi.fn(),
@@ -34,11 +38,22 @@ vi.mock('@/updater', () => ({
   relaunchApp: vi.fn(),
   toUpdateInfo: vi.fn(),
 }));
-vi.mock('@/onboarding', () => ({ useOnboarding: () => ({ replayOnboarding: vi.fn() }) }));
+vi.mock('@/onboarding', () => ({
+  useOnboarding: () => ({ replayOnboarding: vi.fn(), stopOnboarding: vi.fn() }),
+}));
 
+import {
+  checkForAppUpdate,
+  downloadAndInstallAppUpdate,
+  relaunchApp,
+  toUpdateInfo,
+} from '@/updater';
+import { open } from '@tauri-apps/plugin-dialog';
 import App from './App.vue';
+import HeartbeatSettings from '@/components/HeartbeatSettings.vue';
 import PrinterCompatibility from '@/components/PrinterCompatibility.vue';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { i18n, setI18nLocale } from '@/i18n';
 import type { AgentConfig } from '@/types';
 
@@ -54,6 +69,14 @@ const config: AgentConfig = {
   },
   app: { autostart: false, language: 'zh-CN' },
   remote: {
+    heartbeat: {
+      enabled: false,
+      endpoint_url: null,
+      bearer_token: null,
+      interval_seconds: 30,
+      include_printers: true,
+      include_virtual_printers: false,
+    },
     enabled: false,
     endpoint_url: null,
     bearer_token: null,
@@ -110,6 +133,651 @@ describe('App integration', () => {
     });
   });
 
+  describe('window and appearance', () => {
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    let send: (action: { close: number } | { navigate: string }) => void;
+    let app: ReturnType<typeof mountApp>;
+    const choice = (text: string) => app.findAll('button').find((b) => b.text() === text)!;
+    const action = (text: string) => app.findAllComponents(Button).find((b) => b.text() === text)!;
+    const edit = (id: string, value: number) =>
+      app
+        .findAllComponents(Input)
+        .find((i) => i.attributes('id') === id)!
+        .vm.$emit('update:modelValue', value);
+    const resolved = (close: boolean, request = 1) =>
+      expect(invoke).toHaveBeenLastCalledWith(
+        'resolve_main_close',
+        { generation: 7, request, close },
+        undefined,
+      );
+    const start = async () => {
+      app = mountApp(true);
+      await flushPromises();
+      expect(invoke).toHaveBeenCalledWith(
+        'main_ready',
+        expect.objectContaining({ generation: 7 }),
+        undefined,
+      );
+      send = invoke.mock.calls[invoke.mock.calls.length - 1][1].channel.onmessage;
+    };
+
+    beforeEach(() => {
+      localStorage.clear();
+      vi.stubGlobal('__PB_GENERATION__', 7);
+      vi.stubGlobal('__TAURI_INTERNALS__', { invoke, transformCallback: () => 1 });
+    });
+    afterEach(() => {
+      app?.unmount();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      localStorage.clear();
+    });
+
+    it('shows the listening port above About independently of configured and draft ports', async () => {
+      vi.stubGlobal('__PB_PORT__', 18234);
+      await start();
+      const status = app.get('[data-testid="status-doctor-trigger"]');
+      expect(status.text()).toContain('本地端口 18234');
+      edit('service-port', 19000);
+      await nextTick();
+      expect(status.text()).toContain('本地端口 18234');
+      expect(app.get('.pb-shell').attributes('orientation')).toBe('vertical');
+      expect(app.get('.pb-nav').element.lastElementChild?.textContent).toContain('关于');
+    });
+
+    it('refreshes visible keys in place and ignores a late response after scrolling', async () => {
+      const row = {
+        row_key: 'a',
+        job_id: 'order',
+        source: 'remote',
+        current_status: 'printing',
+        updated_at: '2026-01-01',
+      };
+      api.getTaskHistory.mockResolvedValue([row]);
+      const intervals = vi.spyOn(window, 'setInterval');
+      await start();
+      send({ navigate: 'logs' });
+      await flushPromises();
+      const poll = intervals.mock.calls.find(([, ms]) => ms === 5000)![0] as () => void;
+      const list = app.get<HTMLElement>('.pb-tasks').element;
+      const visible = app.get<HTMLElement>('[data-task-key="a"]').element;
+      list.scrollTop = 120;
+      vi.spyOn(list, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 600, 400));
+      vi.spyOn(visible, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 60, 600, 45));
+      api.getTaskHistory.mockResolvedValueOnce([{ ...row, current_status: 'submitted' }]);
+      poll();
+      await flushPromises();
+      expect(api.getTaskHistory).toHaveBeenLastCalledWith({ rows: ['a'] }, 31);
+      expect(visible.querySelector('[data-status="submitted"]')).not.toBeNull();
+      expect(list.scrollTop).toBe(120);
+      api.getTaskHistory.mockResolvedValueOnce([{ ...row, current_status: 'failed' }]);
+      poll();
+      list.scrollTop = 260;
+      await flushPromises();
+      expect(visible.querySelector('[data-status="submitted"]')).not.toBeNull();
+      expect(list.scrollTop).toBe(260);
+      list.scrollTop = 0;
+      api.getTaskHistory.mockResolvedValueOnce([{ ...row, row_key: 'b' }, row]);
+      await app.get('.pb-tasks').trigger('scroll');
+      await flushPromises();
+      expect(api.getTaskHistory).toHaveBeenLastCalledWith('latest', 31);
+      expect(app.get('[data-task-key]').attributes('data-task-key')).toBe('b');
+    });
+
+    it.each([
+      ['dark', 'classic', '深色'],
+      ['light', 'glass', '浅色'],
+      ['system', 'classic', '跟随系统'],
+      ['invalid', 'invalid', '跟随系统'],
+      [null, null, '跟随系统'],
+    ])('restores color %s independently of retired style %s', async (theme, style, expected) => {
+      if (theme) localStorage.setItem('printbridge.theme', theme);
+      if (style) localStorage.setItem('printbridge.style', style);
+      await start();
+      expect(document.documentElement.hasAttribute('data-style')).toBe(false);
+      expect(app.find('[aria-label="界面风格"]').exists()).toBe(false);
+      expect(
+        app
+          .get('[aria-label="颜色模式"]')
+          .findAll('button')
+          .map((button) => button.text()),
+      ).toEqual(['跟随系统', '浅色', '深色']);
+      expect(document.documentElement.style.colorScheme).toBe(theme === 'dark' ? 'dark' : 'light');
+      expect(choice(expected).attributes('aria-pressed')).toBe('true');
+      expect(localStorage.getItem('printbridge.style')).toBe(style);
+    });
+
+    it('keeps drafts through all color modes and restores just the color preference', async () => {
+      await start();
+      edit('paper-width', 83);
+      const input = app.get('#paper-width').element;
+      for (const [color, mode] of [
+        ['浅色', 'light'],
+        ['跟随系统', 'system'],
+        ['深色', 'dark'],
+      ]) {
+        await choice(color).trigger('click');
+        expect(localStorage.getItem('printbridge.theme')).toBe(mode);
+        expect(localStorage.getItem('printbridge.style')).toBeNull();
+        expect(document.documentElement.classList.contains('dark')).toBe(mode === 'dark');
+        expect(choice(color).attributes('aria-pressed')).toBe('true');
+        expect(app.get('#paper-width').element).toBe(input);
+        expect(app.get('#paper-width').attributes('modelvalue')).toBe('83');
+      }
+      expect(api.getConfig).toHaveBeenCalledOnce();
+      expect(api.saveConfig).not.toHaveBeenCalled();
+      expect(invoke).toHaveBeenCalledOnce();
+      app.unmount();
+      await start();
+      expect(document.documentElement.classList.contains('dark')).toBe(true);
+      expect(choice('深色').attributes('aria-pressed')).toBe('true');
+    });
+
+    it('follows the current system color only in system mode and unregisters on close', async () => {
+      const query = { matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() };
+      vi.mocked(window.matchMedia).mockReturnValue(query as unknown as MediaQueryList);
+      await start();
+      const listener = query.addEventListener.mock.calls[0][1];
+      expect(document.documentElement.classList.contains('dark')).toBe(true);
+      query.matches = false;
+      listener();
+      expect(document.documentElement.classList.contains('dark')).toBe(false);
+      await choice('浅色').trigger('click');
+      expect(query.removeEventListener).toHaveBeenCalledWith('change', listener);
+      query.matches = true;
+      listener();
+      expect(document.documentElement.classList.contains('dark')).toBe(false);
+      await choice('跟随系统').trigger('click');
+      expect(document.documentElement.classList.contains('dark')).toBe(true);
+      app.unmount();
+      expect(query.removeEventListener).toHaveBeenCalledTimes(2);
+    });
+
+    it('remains usable when storage is blocked', async () => {
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new Error('blocked');
+      });
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new Error('blocked');
+      });
+      await start();
+      await choice('深色').trigger('click');
+      send({ close: 1 });
+      resolved(true);
+    });
+
+    it('ignores automatic printer selection and reverted edits', async () => {
+      api.fetchPrinters.mockResolvedValue([{ name: 'Demo', is_default: true }]);
+      await start();
+      edit('paper-width', 82);
+      edit('paper-width', 60);
+      send({ close: 1 });
+      resolved(true);
+    });
+
+    it('cancels only once, keeps drafts across navigation, then discards', async () => {
+      await start();
+      edit('service-port', 19200);
+      send({ navigate: 'logs' });
+      send({ navigate: 'settings' });
+      send({ close: 1 });
+      send({ close: 2 });
+      await nextTick();
+      await action('取消').trigger('click');
+      await flushPromises();
+      resolved(false);
+      expect(app.get('#service-port').attributes('modelvalue')).toBe('19200');
+      send({ close: 3 });
+      await nextTick();
+      await action('放弃更改').trigger('click');
+      resolved(true, 3);
+      expect(api.saveConfig).not.toHaveBeenCalled();
+    });
+
+    it('does not clear unrelated drafts on whitelist save, retries a failed save before closing', async () => {
+      await start();
+      edit('paper-width', 77);
+      api.saveConfig.mockImplementationOnce(async (v) => v);
+      app
+        .findAllComponents(Input)
+        .find((i) => i.attributes('placeholder') === 'https://example.com')!
+        .vm.$emit('update:modelValue', 'https://demo.test');
+      await app.get('[data-tour="website-whitelist"] form').trigger('submit');
+      await flushPromises();
+      api.getConfig.mockResolvedValue(structuredClone(api.saveConfig.mock.calls[0][0]));
+      send({ close: 1 });
+      await nextTick();
+      api.saveConfig.mockRejectedValueOnce(new Error('Save failed'));
+      await action('保存并关闭').trigger('click');
+      await flushPromises();
+      expect(app.get('[role=alert]').text()).toContain('Save failed');
+      expect(invoke).toHaveBeenCalledOnce();
+      api.saveConfig.mockImplementationOnce(async (v) => v);
+      await action('保存并关闭').trigger('click');
+      await flushPromises();
+      resolved(true);
+      expect(api.saveConfig.mock.calls[2][0].printing.default_paper.width_mm).toBe(77);
+      expect(api.saveConfig.mock.calls[2][0].security.allowed_origins).toContain(
+        'https://demo.test',
+      );
+    });
+
+    it('blocks close during import and uses the persisted result as the new baseline', async () => {
+      await start();
+      edit('paper-width', 77);
+      vi.mocked(open).mockResolvedValueOnce('test.json');
+      api.previewConfigImport.mockResolvedValueOnce({
+        file_hash: 'hash',
+        items: [{ key: 'port' }],
+      });
+      let finish!: (value: AgentConfig) => void;
+      api.importConfigFile.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      await action('导入配置').trigger('click');
+      await action('选择').trigger('click');
+      await flushPromises();
+      await action('预览').trigger('click');
+      await flushPromises();
+      await action('确认导入').trigger('click');
+      send({ close: 1 });
+      resolved(false);
+      const imported = structuredClone(config);
+      imported.printing.default_paper = { width_mm: 91, height_mm: 50 };
+      finish(imported);
+      await flushPromises();
+      expect(app.get('#paper-width').attributes('modelvalue')).toBe('91');
+      send({ close: 2 });
+      resolved(true, 2);
+    });
+
+    it('blocks close during installation and restarts only once', async () => {
+      await start();
+      const update = { version: 'test', close: vi.fn().mockResolvedValue(undefined) };
+      vi.mocked(checkForAppUpdate, { partial: true }).mockResolvedValueOnce(update);
+      vi.mocked(toUpdateInfo).mockReturnValueOnce({ version: 'test', currentVersion: 'old' });
+      let finish!: () => void;
+      vi.mocked(downloadAndInstallAppUpdate).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve({ downloadedBytes: 10, contentLength: 10 });
+          }),
+      );
+      await action('检查更新').trigger('click');
+      await flushPromises();
+      await action('更新到 vtest').trigger('click');
+      send({ close: 1 });
+      resolved(false);
+      finish();
+      await flushPromises();
+      await action('重启应用').trigger('click');
+      await action('重启应用').trigger('click');
+      expect(relaunchApp).toHaveBeenCalledOnce();
+      app.unmount();
+      expect(update.close).toHaveBeenCalledOnce();
+    });
+
+    it('hands a changed port to relaunch without destroying the window again', async () => {
+      await start();
+      edit('service-port', 19200);
+      api.saveConfig.mockImplementationOnce(async (v) => v);
+      api.isDebugBuild.mockResolvedValueOnce(false);
+      send({ close: 1 });
+      await nextTick();
+      await action('保存并关闭').trigger('click');
+      await flushPromises();
+      expect(relaunchApp).toHaveBeenCalledOnce();
+      expect(invoke).toHaveBeenCalledOnce();
+    });
+  });
+
+  it('blocks an empty independent URL and saves a heartbeat edit without testing tasks', async () => {
+    const c = structuredClone(config);
+    c.remote.enabled = true;
+    c.remote.endpoint_url = 'https://a.test/tasks';
+    api.getConfig.mockImplementation(async () => structuredClone(c));
+    api.saveConfig.mockImplementationOnce(async (value) => value);
+    const app = mountApp(true);
+    await flushPromises();
+    const settings = app.getComponent(HeartbeatSettings);
+    const save = app.findAllComponents(Button).find((b) => b.text() === '保存')!;
+    settings.vm.$emit('update:modelValue', {
+      ...c.remote.heartbeat,
+      enabled: true,
+      endpoint_url: '',
+    });
+    await save.trigger('click');
+    await flushPromises();
+    expect(api.saveConfig).not.toHaveBeenCalled();
+    settings.vm.$emit('update:modelValue', {
+      ...c.remote.heartbeat,
+      enabled: true,
+      endpoint_url: 'https://b.test/h',
+    });
+    await save.trigger('click');
+    await flushPromises();
+    expect(api.saveConfig).toHaveBeenCalledOnce();
+    expect(api.testRemoteConnection).not.toHaveBeenCalled();
+    app.unmount();
+  });
+
+  it('applies one whitelist change to the latest permissions after CLI revocation', async () => {
+    const latest = structuredClone(config);
+    latest.security.allowed_origins.push('https://removed.example');
+    latest.security.allowed_ips.push('192.168.0.10');
+    api.getConfig.mockImplementation(async () => structuredClone(latest));
+    api.saveConfig.mockImplementationOnce(async (value) => value);
+    const app = mountApp(true);
+    await flushPromises();
+    latest.security.allowed_origins = ['https://cli.example'];
+    latest.security.allowed_ips = ['127.0.0.1'];
+    const input = app
+      .findAllComponents(Input)
+      .find((i) => i.attributes('placeholder') === 'https://example.com')!;
+    input.vm.$emit('update:modelValue', 'https://added.example');
+    await app.get('[data-tour="website-whitelist"] form').trigger('submit');
+    await flushPromises();
+    const [draft, expected] = api.saveConfig.mock.calls[0];
+    expect(expected).toEqual(latest);
+    expect(draft.security).toEqual({
+      allowed_origins: ['https://cli.example', 'https://added.example'],
+      allowed_ips: ['127.0.0.1'],
+    });
+    expect(app.text()).not.toContain('removed.example');
+    app.unmount();
+  });
+
+  it('allows disabling a broken heartbeat but refuses to re-enable it', async () => {
+    const latest = structuredClone(config);
+    Object.assign(latest.remote.heartbeat, {
+      enabled: true,
+      endpoint_url: 'bad',
+      interval_seconds: 9,
+    });
+    api.getConfig.mockImplementation(async () => structuredClone(latest));
+    api.saveConfig.mockImplementationOnce(async (value) => {
+      latest.remote = structuredClone(value.remote);
+      return value;
+    });
+    const app = mountApp(true);
+    await flushPromises();
+    const settings = app.getComponent(HeartbeatSettings);
+    const save = app.findAllComponents(Button).find((b) => b.text() === '保存')!;
+    for (const enabled of [false, true]) {
+      settings.vm.$emit('update:modelValue', { ...latest.remote.heartbeat, enabled });
+      await save.trigger('click');
+      await flushPromises();
+    }
+    expect(api.saveConfig).toHaveBeenCalledOnce();
+    expect(latest.remote.heartbeat.enabled).toBe(false);
+    app.unmount();
+  });
+
+  it('keeps credentials revoked by CLI when saving other preferences', async () => {
+    const latest = structuredClone(config);
+    Object.assign(latest.remote.heartbeat, {
+      enabled: true,
+      endpoint_url: 'https://old.test/h',
+      bearer_token: 'revoked',
+    });
+    api.getConfig.mockImplementation(async () => structuredClone(latest));
+    api.saveConfig.mockImplementationOnce(async (value) => value);
+    const app = mountApp(true);
+    await flushPromises();
+    Object.assign(latest.remote.heartbeat, { enabled: false, bearer_token: null });
+    const settings = app.getComponent(HeartbeatSettings);
+    settings.props('config').app.autostart = true;
+    await app
+      .findAllComponents(Button)
+      .find((b) => b.text() === '保存')!
+      .trigger('click');
+    await flushPromises();
+    const [draft, expected] = api.saveConfig.mock.calls[0];
+    expect(draft.remote).toEqual(latest.remote);
+    expect(draft.app.autostart).toBe(true);
+    expect(expected).toEqual(latest);
+    expect(settings.props('modelValue').bearer_token).toBeNull();
+    expect(api.testRemoteConnection).not.toHaveBeenCalled();
+    app.unmount();
+  });
+
+  it('refuses a remote edit when CLI has changed the credentials', async () => {
+    const latest = structuredClone(config);
+    api.getConfig.mockImplementation(async () => structuredClone(latest));
+    const app = mountApp(true);
+    await flushPromises();
+    latest.remote.bearer_token = 'replacement';
+    const settings = app.getComponent(HeartbeatSettings);
+    settings.vm.$emit('update:modelValue', { ...latest.remote.heartbeat, interval_seconds: 60 });
+    await app
+      .findAllComponents(Button)
+      .find((b) => b.text() === '保存')!
+      .trigger('click');
+    await flushPromises();
+    expect(api.saveConfig).not.toHaveBeenCalled();
+    expect(app.text()).toContain('配置已在其他地方修改');
+    app.unmount();
+  });
+
+  it('saves the tested snapshot and leaves later edits in the form', async () => {
+    const c = structuredClone(config);
+    c.remote.enabled = true;
+    c.remote.endpoint_url = 'https://a.test/tasks';
+    api.getConfig.mockResolvedValue(c);
+    api.saveConfig.mockImplementationOnce(async (value) => value);
+    let finish!: () => void;
+    api.testRemoteConnection.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const app = mountApp(true);
+    await flushPromises();
+    const settings = app.getComponent(HeartbeatSettings);
+    const id = '019f2770-1111-7000-8000-000000000001';
+    api.generateDeviceId.mockResolvedValueOnce(id);
+    await app
+      .findAllComponents(Button)
+      .find((b) => b.text() === '随机生成')!
+      .trigger('click');
+    await flushPromises();
+    expect(settings.props('config').remote.device_id).toBe(id);
+    const h = { ...c.remote.heartbeat, enabled: true, endpoint_url: 'https://b.test/h' };
+    settings.vm.$emit('update:modelValue', h);
+    await app
+      .findAllComponents(Button)
+      .find((b) => b.text() === '保存')!
+      .trigger('click');
+    await flushPromises();
+    expect(api.testRemoteConnection).toHaveBeenCalledOnce();
+    settings.vm.$emit('update:modelValue', { ...h, endpoint_url: '' });
+    finish();
+    await flushPromises();
+    expect(api.saveConfig.mock.calls[0][0].remote.heartbeat).toEqual(h);
+    expect(settings.props('modelValue').endpoint_url).toBe('');
+    app.unmount();
+  });
+
+  it('invalidates a test result on token change and ignores late responses', async () => {
+    const c = reactive(structuredClone(config));
+    c.remote.heartbeat.endpoint_url = 'https://a.test/h';
+    const wrapper = mount(HeartbeatSettings, {
+      global: { plugins: [i18n] },
+      props: { config: c, modelValue: c.remote.heartbeat },
+    });
+    const test = wrapper.findAll('button').find((b) => b.text() === '测试心跳')!;
+    await test.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('心跳测试通过');
+    await wrapper.get('#hb-token').setValue('changed');
+    expect(wrapper.text()).not.toContain('心跳测试通过');
+    let finish!: () => void;
+    api.testHeartbeat.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await test.trigger('click');
+    c.remote.heartbeat.endpoint_url = 'https://b.test/h';
+    finish();
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('心跳测试通过');
+    wrapper.unmount();
+  });
+
+  it('tests a separate draft, clears credentials on switch and redacts the inherited preview', async () => {
+    const c = structuredClone(config);
+    c.remote.endpoint_url = 'https://a.test/tasks?private=1';
+    c.remote.bearer_token = 'hidden';
+    c.remote.heartbeat.enabled = true;
+    const wrapper = mount(HeartbeatSettings, {
+      global: { plugins: [i18n] },
+      props: {
+        config: c,
+        modelValue: c.remote.heartbeat,
+        'onUpdate:modelValue': (value: AgentConfig['remote']['heartbeat']) => {
+          c.remote.heartbeat = value;
+          void wrapper.setProps({ modelValue: value });
+        },
+      },
+    });
+    expect(wrapper.text()).toContain('仍会发送心跳');
+    expect(wrapper.text()).not.toContain('private');
+    expect(wrapper.text()).not.toContain('hidden');
+    const share = wrapper.get('#hb-share');
+    expect(share.attributes('role')).toBe('switch');
+    expect(share.attributes('aria-checked')).toBe('true');
+    expect(wrapper.get('label[for="hb-share"]').text()).toBe('使用远程任务接口');
+    await share.trigger('click');
+    expect(share.attributes('aria-checked')).toBe('false');
+    expect(wrapper.find('#hb-url').exists()).toBe(true);
+    await wrapper.get('#hb-url').setValue('https://b.test/h');
+    await wrapper.get('#hb-token').setValue('separate');
+    const button = wrapper.findAll('button').find((b) => b.text() === '测试心跳')!;
+    await button.trigger('click');
+    await flushPromises();
+    expect(api.testHeartbeat).toHaveBeenCalledOnce();
+    expect(api.testHeartbeat.mock.calls[0][0].remote.heartbeat.bearer_token).toBe('separate');
+    expect(api.saveConfig).not.toHaveBeenCalled();
+    await share.trigger('click');
+    expect(c.remote.heartbeat.endpoint_url).toBeNull();
+    expect(wrapper.find('#hb-url').exists()).toBe(false);
+    await share.trigger('click');
+    expect(c.remote.heartbeat.bearer_token).toBeNull();
+    expect(button.attributes('disabled')).toBeDefined();
+    wrapper.unmount();
+  });
+
+  it('loads older jobs once per bottom scroll, retains the expanded list on refresh and stops at the end', async () => {
+    const jobs = Array.from({ length: 65 }, (_, i) => ({
+      job_id: String(i),
+      row_key: 'attempt-' + i,
+      source: 'test',
+      current_status: 'submitted',
+      updated_at: '2026-01-01',
+    }));
+    api.getTaskHistory.mockImplementation(async (query, limit: number) => {
+      const start =
+        query === 'latest' ? 0 : jobs.findIndex((row) => row.row_key === query.before.row_key) + 1;
+      return jobs.slice(start, start + limit);
+    });
+    const wrapper = mountApp(true);
+    await flushPromises();
+    const list = wrapper.get('.pb-tasks');
+    const rows = () => list.findAll('[aria-haspopup="dialog"]');
+    expect(rows()).toHaveLength(30);
+    Object.defineProperties(list.element, {
+      scrollHeight: { value: 1500 },
+      clientHeight: { value: 400 },
+    });
+    list.element.scrollTop = 100;
+    await list.trigger('scroll');
+    expect(api.getTaskHistory).toHaveBeenCalledOnce();
+    list.element.scrollTop = 1100;
+    await Promise.all([list.trigger('scroll'), list.trigger('scroll')]);
+    await flushPromises();
+    expect(rows()).toHaveLength(60);
+    expect(api.getTaskHistory).toHaveBeenCalledTimes(2);
+    expect(api.getTaskHistory).toHaveBeenLastCalledWith(
+      { before: { updated_at: '2026-01-01', job_id: '29', row_key: 'attempt-29' } },
+      31,
+    );
+    const refresh = wrapper.get('[data-tour="task-history"]').findAllComponents(Button)[0]!;
+    refresh.vm.$emit('click');
+    await flushPromises();
+    expect(rows()).toHaveLength(60);
+    await list.trigger('scroll');
+    await flushPromises();
+    expect(rows()).toHaveLength(65);
+    expect(api.getTaskHistory).toHaveBeenLastCalledWith(
+      { before: { updated_at: '2026-01-01', job_id: '59', row_key: 'attempt-59' } },
+      31,
+    );
+    await list.trigger('scroll');
+    expect(api.getTaskHistory).toHaveBeenCalledTimes(4);
+    wrapper.unmount();
+  });
+
+  it('keeps the job suffix visible and opens the full ID with the keyboard', async () => {
+    const id = 'WAREHOUSE-240726-009';
+    api.getTaskHistory.mockResolvedValueOnce([
+      {
+        row_key: 'legacy/' + id,
+        job_id: id,
+        source: 'remote',
+        current_status: 'failed',
+        updated_at: '2026-01-01',
+      },
+      {
+        row_key: 'a',
+        job_id: 'short',
+        source: 'test',
+        current_status: 'submitted',
+        updated_at: '2026-01-01',
+        tracking: { status: 'blocked', attempt_id: 'a' },
+      },
+    ]);
+    api.getTaskHistoryEvents.mockResolvedValueOnce([]);
+    const wrapper = mountApp(true);
+    await flushPromises();
+    const row = wrapper.get('.pb-tasks [aria-haspopup="dialog"]');
+    const parts = row.get('[title="' + id + '"]').findAll('span > span');
+    expect(parts.map((part) => part.text()).join('')).toBe(id);
+    expect(parts[parts.length - 1].text()).toBe('26-009');
+    expect(row.get('[data-status="failed"]').text()).toContain('失败');
+    expect(wrapper.get('[data-status="blocked"]').text()).toContain('等待处理');
+    await row.trigger('keydown.enter');
+    await flushPromises();
+    expect(api.getTaskHistoryEvents).toHaveBeenCalledWith(id, undefined);
+    wrapper.unmount();
+  });
+
+  it('groups export tokens and keeps the heartbeat token tied to its settings', async () => {
+    const wrapper = mountApp(true);
+    await flushPromises();
+    await wrapper
+      .findAllComponents(Button)
+      .find((button) => button.text() === '导出配置')!
+      .trigger('click');
+    const groups = wrapper.findAll('fieldset');
+    const tokens = wrapper.get('[aria-labelledby="export-credentials"]').findAll('input');
+    expect(tokens).toHaveLength(2);
+    expect(wrapper.text()).toContain('已选择 2 项凭证');
+    await groups[0].findAll('input')[3].setValue(false);
+    expect(wrapper.text()).toContain('已选择 1 项凭证');
+    await tokens[0].setValue(false);
+    expect(wrapper.text()).toContain('未选择认证凭证');
+    expect(tokens[1].attributes('disabled')).toBeDefined();
+    expect(tokens[0].attributes('disabled')).toBeUndefined();
+    expect(wrapper.get('#export-password').attributes('type')).toBe('password');
+    wrapper.unmount();
+  });
+
   it('keeps diagnostics tied to the selected attempt when a business ID is reused', async () => {
     const row = {
       job_id: 'order',
@@ -119,8 +787,8 @@ describe('App integration', () => {
     };
     const event = { event_id: 'detail', attempt_id: 'retry', status: 'failed' };
     api.getTaskHistory.mockResolvedValue([
-      { ...row, tracking: null },
-      { ...row, tracking: event },
+      { ...row, row_key: 'legacy/order', tracking: null },
+      { ...row, row_key: 'retry', tracking: event },
     ]);
     api.trackingEvents.mockResolvedValue([event]);
     api.getTaskHistoryEvents
@@ -154,7 +822,7 @@ describe('App integration', () => {
     const windows = structuredClone(config);
     windows.printing.default_printer = 'A';
     windows.printing.bitmap_printers = [];
-    api.getConfig.mockResolvedValueOnce(windows);
+    api.getConfig.mockResolvedValue(windows);
     api.fetchPrinters.mockResolvedValueOnce([{ name: 'A' }, { name: 'B' }]);
     api.saveConfig.mockImplementationOnce(async (value) => value);
     const wrapper = mountApp(true);
@@ -175,26 +843,31 @@ describe('App integration', () => {
   });
 
   it('opens the sheet and reflects its attention state', async () => {
-    const wrapper = mountApp();
+    const wrapper = mountApp(true);
     await flushPromises();
 
+    expect(wrapper.get('[data-testid="status-doctor-trigger"]').text()).toContain('服务运行中');
     await wrapper.get('[data-testid="status-doctor-trigger"]').trigger('click');
     expect(wrapper.getComponent(StatusDoctorSheetStub).props('open')).toBe(true);
 
     wrapper.getComponent(StatusDoctorSheetStub).vm.$emit('status-change', false);
     await nextTick();
-    expect(wrapper.get('[data-testid="status-doctor-trigger"]').text()).toContain('已就绪');
-    expect(wrapper.getComponent(BadgeStub).props('variant')).toBe('success');
+    expect(wrapper.get('[data-testid="status-doctor-trigger"]').text()).toContain('服务运行中');
+    expect(wrapper.get('[data-testid="status-doctor-trigger"]').attributes('data-state')).toBe(
+      'success',
+    );
 
     wrapper.getComponent(StatusDoctorSheetStub).vm.$emit('status-change', true);
     await nextTick();
     expect(wrapper.get('[data-testid="status-doctor-trigger"]').text()).toContain('需处理');
-    expect(wrapper.getComponent(BadgeStub).props('variant')).toBe('destructive');
+    expect(wrapper.get('[data-testid="status-doctor-trigger"]').attributes('data-state')).toBe(
+      'destructive',
+    );
   });
 
   it('keeps existing page errors higher priority than Doctor readiness', async () => {
     api.getConfig.mockRejectedValueOnce(new Error('config unavailable'));
-    const wrapper = mountApp();
+    const wrapper = mountApp(true);
     await flushPromises();
 
     const sheet = wrapper.getComponent(StatusDoctorSheetStub);

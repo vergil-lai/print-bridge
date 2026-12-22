@@ -32,6 +32,7 @@ const DESCRIPTORS: Record<string, DoctorDescriptor> = {
   'office.docx': { key: 'docx', group: 'printing' },
   'office.xlsx': { key: 'xlsx', group: 'printing' },
   'office.pptx': { key: 'pptx', group: 'printing' },
+  'heartbeat.configuration': { key: 'heartbeatConfiguration', group: 'remote' },
   'remote.configuration': { key: 'remoteConfiguration', group: 'remote' },
 };
 

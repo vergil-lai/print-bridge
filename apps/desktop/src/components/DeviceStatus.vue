@@ -33,6 +33,15 @@ const report = ref<DeviceReport>();
 const message = ref('');
 const busy = ref(false);
 let seq = 0;
+const savedEndpoint = ref('');
+const savedUsername = ref('');
+const dirty = computed(
+  () =>
+    endpoint.value !== savedEndpoint.value ||
+    username.value !== savedUsername.value ||
+    !!secret.value,
+);
+defineExpose({ dirty, busy, save: () => run('save') });
 const samples = computed(() => [report.value?.system, report.value?.device].filter((s) => !!s));
 function reason(value: string) {
   const [key, ...extra] = value.split(':');
@@ -60,7 +69,7 @@ async function run(action: DeviceAction['action']) {
           }
         : { action };
     const next = await printerStatus(queue.value, req);
-    if (seq !== id) return;
+    if (seq !== id) return false;
     if (action === 'test') {
       report.value = {
         ...next,
@@ -72,17 +81,24 @@ async function run(action: DeviceAction['action']) {
       if (action !== 'refresh') {
         endpoint.value = next.endpoint ?? '';
         username.value = next.username ?? '';
+        savedEndpoint.value = endpoint.value;
+        savedUsername.value = username.value;
         secret.value = '';
         if (action !== 'inspect') message.value = t('monitor.saved');
       }
     }
+    return true;
   } catch {
     if (id === seq) message.value = t('monitor.failedQuery');
+    return false;
   } finally {
     if (id === seq) busy.value = false;
   }
 }
-watch([queue, open], () => {
+watch([queue, open], ([name, expanded], [previous]) => {
+  if (name === previous && (!expanded || dirty.value || busy.value)) return;
+  savedEndpoint.value = '';
+  savedUsername.value = '';
   seq++;
   busy.value = false;
   report.value = undefined;

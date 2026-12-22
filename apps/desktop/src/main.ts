@@ -4,4 +4,6 @@ import { i18n } from './i18n';
 import 'driver.js/dist/driver.css';
 import './styles/globals.css';
 
-createApp(App).use(i18n).mount('#app');
+const app = createApp(App).use(i18n);
+app.mount('#app');
+window.addEventListener('pagehide', () => app.unmount(), { once: true });

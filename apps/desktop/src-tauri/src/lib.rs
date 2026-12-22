@@ -5,6 +5,7 @@ pub use print_bridge_runtime::{
 pub mod cli;
 pub mod cli_integration;
 pub mod commands;
+mod main_window;
 mod product_cli;
 pub use print_bridge_core::{config, ip_whitelist, protocol, remote_protocol};
 pub mod tray;
@@ -65,6 +66,7 @@ fn existing_agent_startup_error(status: agent_guard::AgentPortStatus) -> Option<
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .manage(main_window::Controller::default())
         .plugin(tauri_plugin_log::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
@@ -102,19 +104,12 @@ pub fn run() {
             )));
             app.manage(state);
             app.manage(handle);
+            main_window::started(app.handle());
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
-                    #[cfg(target_os = "macos")]
-                    let _ = window.app_handle().set_dock_visibility(false);
-                }
-            }
-        })
         .invoke_handler(tauri::generate_handler![
+            main_window::main_ready,
+            main_window::resolve_main_close,
             commands::get_config,
             commands::generate_device_id,
             commands::save_config,
@@ -145,6 +140,7 @@ pub fn run() {
         .expect("error while building tauri application");
 
     app.run(|_app, _event| {
+        main_window::handle_event(_app, &_event);
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen {
             has_visible_windows,
@@ -152,7 +148,7 @@ pub fn run() {
         } = _event
         {
             if should_show_main_window_on_reopen(has_visible_windows) {
-                tray::show_main_window(_app);
+                main_window::open(_app, None);
             }
         }
     });

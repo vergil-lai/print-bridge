@@ -15,7 +15,7 @@ import { exportDiagnosticReport, runDoctor } from '@/api';
 import { save } from '@tauri-apps/plugin-dialog';
 import { groupDoctorChecks } from '@/doctor-display';
 import { Button } from '@/components/ui/button';
-import type { DoctorReport, DoctorStatus } from '@/types';
+import type { DoctorReport } from '@/types';
 
 const open = defineModel<boolean>('open', { required: true });
 const emit = defineEmits<{ 'status-change': [needsAttention: boolean] }>();
@@ -23,12 +23,22 @@ const { locale, t } = useI18n();
 
 const loading = ref(false);
 const exporting = ref(false);
+defineExpose({ exporting });
 const exportMessage = ref('');
 const exportFailed = ref(false);
 const report = ref<DoctorReport | null>(null);
 const callFailed = ref(false);
 const completedAt = ref<Date | null>(null);
-const groups = computed(() => groupDoctorChecks(report.value?.checks ?? []));
+const checks = computed(() => {
+  const all = groupDoctorChecks(report.value?.checks ?? []).flatMap((group) => group.checks);
+  return {
+    issues: [
+      ...all.filter(({ check }) => check.status === 'FAIL'),
+      ...all.filter(({ check }) => check.status === 'WARN'),
+    ],
+    passed: all.filter(({ check }) => check.status === 'PASS'),
+  };
+});
 const completedTime = computed(() =>
   completedAt.value
     ? new Intl.DateTimeFormat(locale.value, {
@@ -42,6 +52,7 @@ const completedTime = computed(() =>
 async function detect(): Promise<void> {
   if (loading.value) return;
   loading.value = true;
+  completedAt.value = null;
   callFailed.value = false;
   report.value = null;
   try {
@@ -84,22 +95,12 @@ watch(
   },
   { immediate: true },
 );
-
-function statusClasses(status: DoctorStatus): string {
-  if (status === 'PASS') {
-    return 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200';
-  }
-  if (status === 'WARN') {
-    return 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200';
-  }
-  return 'border-destructive/30 bg-destructive/10 text-destructive';
-}
 </script>
 
 <template>
   <DialogRoot v-model:open="open">
     <DialogPortal>
-      <DialogOverlay class="fixed inset-0 z-50 bg-background/70 backdrop-blur-sm" />
+      <DialogOverlay class="fixed inset-0 z-50 bg-black/40" />
       <DialogContent
         class="fixed inset-y-0 right-0 z-50 flex w-full max-w-md flex-col border-l bg-background shadow-xl"
       >
@@ -132,57 +133,64 @@ function statusClasses(status: DoctorStatus): string {
             {{ t('doctor.runFailed') }}
           </div>
           <template v-else-if="report">
-            <div class="grid grid-cols-3 gap-2">
-              <div class="rounded-md bg-emerald-50 p-3 dark:bg-emerald-950/40">
-                <strong class="block text-emerald-700 dark:text-emerald-200">
-                  {{ report.summary.pass }}
-                </strong>
-                <span class="text-xs text-muted-foreground">{{ t('doctor.passCount') }}</span>
-              </div>
-              <div class="rounded-md bg-amber-50 p-3 dark:bg-amber-950/40">
-                <strong class="block text-amber-700 dark:text-amber-200">
-                  {{ report.summary.warn }}
-                </strong>
-                <span class="text-xs text-muted-foreground">{{ t('doctor.warnCount') }}</span>
-              </div>
-              <div class="rounded-md bg-destructive/10 p-3">
-                <strong class="block text-destructive">{{ report.summary.fail }}</strong>
-                <span class="text-xs text-muted-foreground">{{ t('doctor.failCount') }}</span>
-              </div>
+            <div class="flex flex-wrap gap-x-5 gap-y-1 text-sm font-medium tabular-nums">
+              <span class="flex items-center gap-1.5 text-red-800 dark:text-red-300">
+                <CircleX class="size-4" />{{ t('doctor.failCount') }} {{ report.summary.fail }}
+              </span>
+              <span class="flex items-center gap-1.5 text-amber-800 dark:text-amber-300">
+                <TriangleAlert class="size-4" />{{ t('doctor.warnCount') }}
+                {{ report.summary.warn }}
+              </span>
+              <span class="flex items-center gap-1.5 text-emerald-800 dark:text-emerald-300">
+                <CircleCheck class="size-4" />{{ t('doctor.passCount') }} {{ report.summary.pass }}
+              </span>
             </div>
 
-            <section v-for="group in groups" :key="group.key" class="mt-6 grid gap-2">
-              <h3 class="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-                {{ t(group.labelKey) }}
-              </h3>
-              <div
-                v-for="item in group.checks"
-                :key="item.check.code"
-                class="flex gap-3 rounded-md border p-3 text-sm"
-                :class="statusClasses(item.check.status)"
+            <section
+              v-for="item in checks.issues"
+              :key="item.check.code"
+              class="mt-4 rounded-lg p-3 text-sm wrap-anywhere"
+              :class="item.check.status === 'FAIL' ? 'bg-red-500/10' : 'bg-amber-500/10'"
+            >
+              <h3
+                class="flex items-center gap-2 font-semibold"
+                :class="
+                  item.check.status === 'FAIL'
+                    ? 'text-red-800 dark:text-red-300'
+                    : 'text-amber-800 dark:text-amber-300'
+                "
               >
-                <CircleCheck v-if="item.check.status === 'PASS'" class="mt-0.5 size-4 shrink-0" />
-                <TriangleAlert
-                  v-else-if="item.check.status === 'WARN'"
-                  class="mt-0.5 size-4 shrink-0"
-                />
-                <CircleX v-else class="mt-0.5 size-4 shrink-0" />
-                <div class="min-w-0">
-                  <p class="font-medium">{{ t(item.titleKey) }}</p>
-                  <p class="mt-1 opacity-80">{{ t(item.resultKey) }}</p>
-                  <code v-if="item.technicalCode" class="mt-1 block break-all text-xs opacity-70">
-                    {{ item.technicalCode }}
-                  </code>
-                  <p v-if="item.suggestionKey" class="mt-2 text-xs">
-                    {{ t(item.suggestionKey) }}
-                  </p>
-                </div>
-              </div>
+                <CircleX v-if="item.check.status === 'FAIL'" class="size-4 shrink-0" />
+                <TriangleAlert v-else class="size-4 shrink-0" />
+                {{ t('doctor.groups.' + item.group) }} · {{ t(item.titleKey) }}
+              </h3>
+              <p class="mt-1">{{ t(item.resultKey) }}</p>
+              <code v-if="item.technicalCode" class="block text-xs">{{ item.technicalCode }}</code>
+              <p v-if="item.suggestionKey" class="mt-1 text-muted-foreground">
+                {{ t(item.suggestionKey) }}
+              </p>
             </section>
+
+            <details
+              v-if="checks.passed.length"
+              :open="!checks.issues.length"
+              class="mt-5 border-t pt-3 text-sm"
+            >
+              <summary class="cursor-pointer font-medium">
+                {{ t('doctor.passedChecks') }} ({{ checks.passed.length }})
+              </summary>
+              <div v-for="item in checks.passed" :key="item.check.code" class="mt-3 wrap-anywhere">
+                <p class="font-medium">
+                  {{ t('doctor.groups.' + item.group) }} · {{ t(item.titleKey) }}
+                </p>
+                <p class="text-muted-foreground">{{ t(item.resultKey) }}</p>
+                <code v-if="item.technicalCode" class="text-xs">{{ item.technicalCode }}</code>
+              </div>
+            </details>
           </template>
         </div>
 
-        <footer class="border-t p-4">
+        <footer class="border-t px-5 py-3">
           <p class="mb-3 text-xs text-muted-foreground">{{ t('doctor.exportHint') }}</p>
           <p
             v-if="exportMessage"
@@ -192,25 +200,26 @@ function statusClasses(status: DoctorStatus): string {
           >
             {{ t(exportMessage) }}
           </p>
-          <Button
-            data-testid="doctor-export"
-            variant="outline"
-            class="mb-2 w-full"
-            :disabled="loading || exporting"
-            @click="exportReport"
-          >
-            {{ t(exporting ? 'doctor.exporting' : 'doctor.exportReport') }}
-          </Button>
-          <Button
-            data-testid="doctor-retry"
-            variant="outline"
-            class="w-full"
-            :disabled="loading || exporting"
-            @click="detect"
-          >
-            <RefreshCw class="size-4" :class="{ 'animate-spin': loading }" />
-            {{ t('doctor.retry') }}
-          </Button>
+          <div class="flex flex-wrap gap-2">
+            <Button
+              data-testid="doctor-export"
+              variant="outline"
+              class="flex-1"
+              :disabled="loading || exporting"
+              @click="exportReport"
+            >
+              {{ t(exporting ? 'doctor.exporting' : 'doctor.exportReport') }}
+            </Button>
+            <Button
+              data-testid="doctor-retry"
+              variant="outline"
+              :disabled="loading || exporting"
+              @click="detect"
+            >
+              <RefreshCw class="size-4" :class="{ 'animate-spin': loading }" />
+              {{ t('doctor.retry') }}
+            </Button>
+          </div>
         </footer>
       </DialogContent>
     </DialogPortal>

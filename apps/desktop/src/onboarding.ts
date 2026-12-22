@@ -29,6 +29,7 @@ interface UseOnboardingOptions {
 
 interface OnboardingController {
   replayOnboarding: () => Promise<void>;
+  stopOnboarding: (skipAutoStart: boolean) => void;
 }
 
 const ONBOARDING_STEPS: OnboardingStep[] = [
@@ -95,13 +96,21 @@ const ONBOARDING_STEPS: OnboardingStep[] = [
 ];
 
 /** 判断当前 WebView 是否已经完成或跳过首次使用引导。 */
-export function isOnboardingCompleted(storage: Storage = window.localStorage): boolean {
-  return storage.getItem(ONBOARDING_COMPLETED_STORAGE_KEY) === 'true';
+export function isOnboardingCompleted(storage?: Storage): boolean {
+  try {
+    return (storage ?? window.localStorage).getItem(ONBOARDING_COMPLETED_STORAGE_KEY) === 'true';
+  } catch {
+    return true;
+  }
 }
 
 /** 记录当前 WebView 已经完成或跳过首次使用引导。 */
-export function markOnboardingCompleted(storage: Storage = window.localStorage): void {
-  storage.setItem(ONBOARDING_COMPLETED_STORAGE_KEY, 'true');
+export function markOnboardingCompleted(storage?: Storage): void {
+  try {
+    (storage ?? window.localStorage).setItem(ONBOARDING_COMPLETED_STORAGE_KEY, 'true');
+  } catch {
+    // 存储受限不阻止退出引导。
+  }
 }
 
 /** 等待跨 Tab 后的目标元素渲染，超时后允许跳过当前步骤。 */
@@ -137,6 +146,7 @@ function renderSkipButton(popover: PopoverDOM, label: string, onSkip: () => void
 /** 管理桌面窗口首次可见门控、Driver.js 生命周期和手动重播。 */
 export function useOnboarding(options: UseOnboardingOptions): OnboardingController {
   const windowHasBeenVisible = ref(false);
+  let disposed = false;
   let autoStartAttempted = false;
   let activeTour: Driver | null = null;
   let unlistenFocus: (() => void) | null = null;
@@ -205,6 +215,7 @@ export function useOnboarding(options: UseOnboardingOptions): OnboardingControll
       overlayOpacity: 0.62,
       popoverClass: 'printbridge-tour-popover',
       showButtons: ['previous', 'next'],
+      animate: !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
       showProgress: true,
       progressText: '{{current}} / {{total}}',
       prevBtnText: options.t('onboardingPrevious'),
@@ -233,14 +244,20 @@ export function useOnboarding(options: UseOnboardingOptions): OnboardingControll
       currentWindow.isVisible(),
       currentWindow.isFocused(),
     ]);
-    if (visible && focused) windowHasBeenVisible.value = true;
+    if (!disposed && visible && focused) {
+      windowHasBeenVisible.value = true;
+      unlistenFocus?.();
+      unlistenFocus = null;
+    }
   }
 
   async function setupWindowTracking(): Promise<void> {
     const currentWindow = getCurrentWindow();
-    unlistenFocus = await currentWindow.onFocusChanged(({ payload: focused }) => {
-      if (focused) void updateWindowVisibility();
+    const unlisten = await currentWindow.onFocusChanged(({ payload: focused }) => {
+      if (focused) void updateWindowVisibility().catch(() => {});
     });
+    if (disposed) return unlisten();
+    unlistenFocus = unlisten;
     await updateWindowVisibility();
   }
 
@@ -251,10 +268,14 @@ export function useOnboarding(options: UseOnboardingOptions): OnboardingControll
   });
 
   onMounted(() => {
-    void setupWindowTracking();
+    if (isOnboardingCompleted()) return;
+    void setupWindowTracking().catch(() => {
+      windowHasBeenVisible.value = !document.hidden;
+    });
   });
 
   onBeforeUnmount(() => {
+    disposed = true;
     unlistenFocus?.();
     const tour = activeTour;
     activeTour = null;
@@ -263,5 +284,9 @@ export function useOnboarding(options: UseOnboardingOptions): OnboardingControll
 
   return {
     replayOnboarding: startOnboarding,
+    stopOnboarding(skipAutoStart) {
+      if (skipAutoStart) autoStartAttempted = true;
+      activeTour?.destroy();
+    },
   };
 }

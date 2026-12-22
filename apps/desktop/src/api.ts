@@ -12,8 +12,21 @@ import type {
   PrinterInfo,
   TaskHistoryEvent,
   TaskHistoryJob,
+  TaskHistoryQuery,
   TaskLogEntry,
 } from '@/types';
+
+export function heartbeatStatus() {
+  return invoke<{ last_success_at: string | null; last_error: string | null; paused: boolean }>(
+    'heartbeat_status',
+  );
+}
+export function testHeartbeat(config: AgentConfig) {
+  return invoke<void>('test_heartbeat', { config });
+}
+export function retryHeartbeat() {
+  return invoke<void>('retry_heartbeat');
+}
 
 /** 通过 Tauri 读取已持久化的 Agent 配置。 */
 export function getConfig(): Promise<AgentConfig> {
@@ -30,9 +43,14 @@ export function exportDiagnosticReport(path: string): Promise<void> {
   return invoke<void>('export_diagnostic_report', { path });
 }
 
+/** 生成 UUIDv7，保留在编辑草稿中直到保存。 */
+export function generateDeviceId(): Promise<string> {
+  return invoke<string>('generate_device_id');
+}
+
 /** 通过 Tauri 保存 Agent 配置。 */
-export function saveConfig(config: AgentConfig): Promise<AgentConfig> {
-  return invoke<AgentConfig>('save_config', { config });
+export function saveConfig(config: AgentConfig, expected: AgentConfig): Promise<AgentConfig> {
+  return invoke<AgentConfig>('save_config', { config, expected });
 }
 
 /** 导出加密配置文件。 */
@@ -86,8 +104,8 @@ export function getLogs(): Promise<TaskLogEntry[]> {
 }
 
 /** 读取最近任务历史。 */
-export function getTaskHistory(): Promise<TaskHistoryJob[]> {
-  return invoke<TaskHistoryJob[]>('get_task_history');
+export function getTaskHistory(query: TaskHistoryQuery, limit: number): Promise<TaskHistoryJob[]> {
+  return invoke<TaskHistoryJob[]>('get_task_history', { query, limit });
 }
 
 /** 读取指定任务的历史事件。 */

@@ -89,6 +89,34 @@ describe('StatusDoctorSheet', () => {
     expect(lastStatusChange(wrapper)).toEqual([false]);
   });
 
+  it('puts failures before warnings and collapses passed checks only when there are issues', async () => {
+    mocks.runDoctor
+      .mockResolvedValueOnce({
+        checks: [
+          ...report('PASS', 'config.valid').checks,
+          ...report('WARN', 'browser.available').checks,
+          ...report('FAIL').checks,
+        ],
+        summary: { pass: 1, warn: 1, fail: 1 },
+      })
+      .mockResolvedValueOnce(report('PASS'));
+    mount(StatusDoctorSheet, {
+      attachTo: document.body,
+      global: { plugins: [i18n] },
+      props: { open: true },
+    });
+    await flushPromises();
+    const issues = document.querySelectorAll('section');
+    expect(issues).toHaveLength(2);
+    expect(issues[0].textContent).toContain('无法读取打印机列表');
+    expect(issues[1].textContent).toContain('未检测到可用浏览器');
+    expect(document.querySelector('details')?.open).toBe(false);
+    document.querySelector<HTMLElement>('[data-testid="doctor-retry"]')!.click();
+    await flushPromises();
+    expect(document.querySelector('details')?.open).toBe(true);
+    expect(document.querySelector('section')).toBeNull();
+  });
+
   it('reports FAIL and call errors as needing attention', async () => {
     mocks.runDoctor.mockResolvedValueOnce(report('FAIL'));
     const wrapper = mount(StatusDoctorSheet, {

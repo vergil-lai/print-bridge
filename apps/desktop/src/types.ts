@@ -68,6 +68,14 @@ export interface AgentConfig {
     language: 'zh-CN' | 'en';
   };
   remote: {
+    heartbeat: {
+      enabled: boolean;
+      endpoint_url: string | null;
+      bearer_token: string | null;
+      interval_seconds: number;
+      include_printers: boolean;
+      include_virtual_printers: boolean;
+    };
     enabled: boolean;
     endpoint_url: string | null;
     bearer_token: string | null;
@@ -121,7 +129,11 @@ export type TaskHistoryStatus =
 
 export type TaskHistorySource = 'web_socket' | 'remote' | 'test';
 
+export type TaskCursor = Pick<TaskHistoryJob, 'updated_at' | 'job_id' | 'row_key'>;
+export type TaskHistoryQuery = 'latest' | { before: TaskCursor } | { rows: string[] };
+
 export interface TaskHistoryJob {
+  row_key: string;
   tracking?: JobEvent | null;
   job_id: string;
   request_id: string | null;
@@ -149,6 +161,8 @@ export interface ExportConfigOptions {
   service_port: boolean;
   allowed_origins: boolean;
   allowed_ips: boolean;
+  heartbeat: boolean;
+  heartbeat_token: boolean;
   remote_enabled: boolean;
   remote_endpoint_url: boolean;
   remote_bearer_token: boolean;

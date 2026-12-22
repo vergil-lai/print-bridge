@@ -2,8 +2,22 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import {
+  Settings2,
+  Cloud,
+  Globe,
+  Network,
+  ListChecks,
+  Info,
+  FileText,
+  EthernetPort,
+  Power,
+  History,
+  ChevronRight,
   Download,
   CircleHelp,
+  CircleCheck,
+  CircleX,
+  TriangleAlert,
   ExternalLink,
   FileDown,
   FileUp,
@@ -18,6 +32,10 @@ import {
   Trash2,
   X,
 } from '@lucide/vue';
+import { Channel, invoke } from '@tauri-apps/api/core';
+import { DialogClose, DialogTitle, DialogDescription } from 'reka-ui';
+import DesktopDialog from '@/components/DesktopDialog.vue';
+import { useAppearance, type ThemeMode } from '@/appearance';
 import { getVersion } from '@tauri-apps/api/app';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
@@ -28,6 +46,7 @@ import {
   fetchPrinters,
   clearTaskHistory,
   getConfig,
+  generateDeviceId,
   getCliIntegrationStatus,
   getTaskHistory,
   getTaskHistoryEvents,
@@ -52,6 +71,8 @@ import type {
   JobEvent,
   TaskHistoryEvent,
   TaskHistoryJob,
+  TaskHistoryQuery,
+  TaskCursor,
   TaskHistorySource,
   TaskHistoryStatus,
 } from '@/types';
@@ -67,11 +88,11 @@ import {
 import type { Update } from '@tauri-apps/plugin-updater';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
+import HeartbeatSettings from '@/components/HeartbeatSettings.vue';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { ScrollArea } from '@/components/ui/scroll-area';
 import {
   Select,
   SelectContent,
@@ -112,6 +133,14 @@ const DEFAULT_REMOTE_CONFIG: AgentConfig['remote'] = {
   poll_interval_seconds: 10,
   max_report_retries: 10,
   history_retention_days: 3,
+  heartbeat: {
+    enabled: false,
+    endpoint_url: null,
+    bearer_token: null,
+    interval_seconds: 30,
+    include_printers: true,
+    include_virtual_printers: false,
+  },
 };
 
 const GITHUB_REPOSITORY_URL = 'https://github.com/vergil-lai/print-bridge';
@@ -121,8 +150,6 @@ const MAX_SERVICE_PORT = 65535;
 const MIN_REMOTE_POLL_INTERVAL_SECONDS = 3;
 const MIN_REMOTE_MAX_REPORT_RETRIES = 1;
 const REQUIRED_LOOPBACK_IP = '127.0.0.1';
-const THEME_STORAGE_KEY = 'printbridge.theme';
-type ThemeMode = 'system' | 'light' | 'dark';
 
 const DEFAULT_APP_CONFIG: AgentConfig['app'] = {
   autostart: false,
@@ -130,19 +157,56 @@ const DEFAULT_APP_CONFIG: AgentConfig['app'] = {
 };
 
 const config = ref<AgentConfig | null>(null);
+let baseline: AgentConfig;
+
+/** 配置从 IPC 以 JSON 传递，快照不保留 Vue 代理或嵌套引用。 */
+function snapshot(value: AgentConfig): AgentConfig {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function loadSnapshot(value: AgentConfig) {
+  suggestedPrinter = null;
+  baseline = normalizeConfig(snapshot(value));
+  config.value = snapshot(baseline);
+}
+
+/** 同一分区有并发编辑时拒绝覆盖，地址和凭证始终来自同一份配置。 */
+function mergeDraft(draft: AgentConfig, original: AgentConfig, current: AgentConfig) {
+  const merged = normalizeConfig(snapshot(current));
+  for (const key of Object.keys(original) as (keyof AgentConfig)[]) {
+    const before = JSON.stringify(original[key]);
+    const edited = JSON.stringify(draft[key]);
+    if (before === edited) continue;
+    const latest = JSON.stringify(merged[key]);
+    if (latest !== before && latest !== edited) throw new Error(t('configConflict'));
+    Object.assign(merged, { [key]: draft[key] });
+  }
+  return merged;
+}
+const pages = [
+  { value: 'settings', label: 'settings', icon: Settings2 },
+  { value: 'remote', label: 'remote', icon: Cloud },
+  { value: 'website-whitelist', label: 'websiteWhitelist', icon: Globe },
+  { value: 'ip-whitelist', label: 'ipWhitelist', icon: Network },
+  { value: 'logs', label: 'tasks', icon: ListChecks },
+  { value: 'updates', label: 'about', icon: Info },
+];
 const activeTab = ref('settings');
 const doctorOpen = ref(false);
-const doctorNeedsAttention = ref(false);
+const doctorNeedsAttention = ref<boolean>();
 const printers = ref<PrinterInfo[]>([]);
 const papers = ref<PaperInfo[]>([]);
+const TASK_PAGE_SIZE = 30;
 const taskHistory = ref<TaskHistoryJob[]>([]);
+const taskList = ref<HTMLElement>();
+const taskCursor = shallowRef<TaskCursor | null>(null);
 const selectedTaskJobId = ref<string | null>(null);
 const observations = ref<JobEvent[]>([]);
-function taskKey(item: TaskHistoryJob) {
-  return item.tracking?.attempt_id ?? `legacy/${item.job_id}`;
-}
 const selectedTaskEvents = ref<TaskHistoryEvent[]>([]);
-const themeMode = ref<ThemeMode>(readThemeMode());
+const { themeMode } = useAppearance();
+const deviceStatus = ref<InstanceType<typeof DeviceStatus>>();
+const doctor = ref<InstanceType<typeof StatusDoctorSheet>>();
+let suggestedPrinter: string | null = null;
 const originDraft = ref('');
 const originErrorMessage = ref('');
 const ipDraft = ref('');
@@ -154,9 +218,11 @@ const loadingPrinters = ref(false);
 const loadingPapers = ref(false);
 const loadingTaskHistory = ref(false);
 const loadingTaskEvents = ref(false);
+const taskError = ref('');
 const clearingTaskHistory = ref(false);
 const confirmingClearTaskHistory = ref(false);
 const saving = ref(false);
+const restarting = ref(false);
 const savingWhitelist = ref(false);
 const exportingConfig = ref(false);
 const importingConfig = ref(false);
@@ -170,11 +236,19 @@ const importPath = ref('');
 const importPreview = ref<ImportPreview | null>(null);
 const importErrorMessage = ref('');
 const exportOptions = ref<ExportConfigOptions>(defaultExportOptions());
+const selectedTokenCount = computed(() => {
+  const options = exportOptions.value;
+  return Number(options.remote_bearer_token) + Number(options.heartbeat && options.heartbeat_token);
+});
 const testingPrint = ref(false);
 const testingRemote = ref(false);
 const cliIntegrationStatus = ref<CliIntegrationStatus | null>(null);
 const changingCliIntegration = ref(false);
-const activePort = ref<number | null>(null);
+const { __PB_GENERATION__: generation, __PB_PORT__: listeningPort } = window as Window & {
+  __PB_GENERATION__?: number;
+  __PB_PORT__?: number;
+};
+const activePort = ref<number | null>(listeningPort ?? null);
 const appVersion = ref('-');
 const updateStatus = ref<UpdateStatus>('idle');
 const updateMessage = ref('');
@@ -184,13 +258,15 @@ const updateProgress = ref<UpdateProgress>({
   downloadedBytes: 0,
   contentLength: null,
 });
-let colorSchemeQuery: MediaQueryList | null = null;
 let taskHistoryRequestId = 0;
 let taskEventsRequestId = 0;
 
 const { t } = useI18n();
+const pageTitle = computed(() =>
+  t(pages.find((page) => page.value === activeTab.value)?.label ?? 'settings'),
+);
 const onboardingReady = computed(() => config.value !== null && !loadingConfig.value);
-const { replayOnboarding } = useOnboarding({
+const { replayOnboarding, stopOnboarding } = useOnboarding({
   activeTab,
   ready: onboardingReady,
   t: (key) => t(key),
@@ -205,17 +281,13 @@ const hasPendingPortChange = computed(
     config.value !== null &&
     config.value.service.port !== activePort.value,
 );
-/** 顶部状态栏显示的可读状态。 */
-const statusLabel = computed(() => {
-  if (loadingConfig.value) return t('loading');
-  if (errorMessage.value || doctorNeedsAttention.value) return t('needsAttention');
-  return t('ready');
-});
-/** 根据当前错误状态计算状态徽标样式。 */
 const statusVariant = computed(() => {
   if (loadingConfig.value) return 'secondary';
-  if (errorMessage.value || doctorNeedsAttention.value) return 'destructive';
-  return 'success';
+  return !config.value || doctorNeedsAttention.value ? 'destructive' : 'success';
+});
+const statusLabel = computed(() => {
+  if (statusVariant.value === 'secondary') return t('loading');
+  return statusVariant.value === 'success' ? t('ready') : t('needsAttention');
 });
 /** 仅在需要显式提交的设置页显示保存按钮。 */
 const showsSaveButton = computed(
@@ -285,7 +357,7 @@ const selectedPaper = computed({
 });
 /** 当前选中的任务摘要。 */
 const selectedTask = computed(
-  () => taskHistory.value.find((item) => taskKey(item) === selectedTaskJobId.value) ?? null,
+  () => taskHistory.value.find((item) => item.row_key === selectedTaskJobId.value) ?? null,
 );
 
 /** 当前设置的 UI 语言。 */
@@ -293,10 +365,15 @@ const currentLanguage = computed(() => config.value?.app.language ?? DEFAULT_APP
 
 watch(activeTab, (tab, _, onCleanup) => {
   if (tab !== 'logs') return;
-  void refreshTaskHistory();
+  if (!loadingConfig.value) void refreshTaskHistory();
   const timer = window.setInterval(() => {
-    if (!loadingTaskHistory.value && !confirmingClearTaskHistory.value && !document.hidden)
-      void refreshTaskHistory();
+    if (
+      !loadingTaskHistory.value &&
+      !confirmingClearTaskHistory.value &&
+      !clearingTaskHistory.value &&
+      !document.hidden
+    )
+      void refreshTaskHistory('auto');
   }, 5000);
   onCleanup(() => window.clearInterval(timer));
 });
@@ -326,6 +403,7 @@ function normalizeConfig(value: AgentConfig): AgentConfig {
     remote: {
       ...DEFAULT_REMOTE_CONFIG,
       ...value.remote,
+      heartbeat: { ...DEFAULT_REMOTE_CONFIG.heartbeat, ...value.remote?.heartbeat },
     },
   };
 }
@@ -335,6 +413,8 @@ function defaultExportOptions(): ExportConfigOptions {
     service_port: true,
     allowed_origins: true,
     allowed_ips: true,
+    heartbeat: true,
+    heartbeat_token: true,
     remote_enabled: true,
     remote_endpoint_url: true,
     remote_bearer_token: true,
@@ -343,46 +423,13 @@ function defaultExportOptions(): ExportConfigOptions {
   };
 }
 
-/** 判断已存储的字符串是否是支持的主题模式。 */
-function isThemeMode(value: string | null): value is ThemeMode {
-  return value === 'system' || value === 'light' || value === 'dark';
-}
-
-/** 从本地存储读取已保存的主题模式。 */
-function readThemeMode(): ThemeMode {
-  if (typeof window === 'undefined') return 'system';
-
-  const storedMode = window.localStorage.getItem(THEME_STORAGE_KEY);
-  return isThemeMode(storedMode) ? storedMode : 'system';
-}
-
-/** 把选择的主题或系统推导出的主题应用到页面。 */
-function applyTheme(mode: ThemeMode): void {
-  if (typeof window === 'undefined') return;
-
-  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const shouldUseDark = mode === 'dark' || (mode === 'system' && prefersDark);
-
-  document.documentElement.classList.toggle('dark', shouldUseDark);
-  document.documentElement.style.colorScheme = shouldUseDark ? 'dark' : 'light';
-}
-
-/** 保存选择的主题模式，并立即应用。 */
-function setThemeMode(value: string): void {
-  const nextMode = isThemeMode(value) ? value : 'system';
-
-  themeMode.value = nextMode;
-  window.localStorage.setItem(THEME_STORAGE_KEY, nextMode);
-  applyTheme(nextMode);
-}
-
 /** 更新 UI 语言，随保存配置持久化。 */
 function setLanguage(value: string): void {
   if (!config.value) return;
   config.value.app.language = isUiLanguage(value) ? value : DEFAULT_APP_CONFIG.language;
 }
 
-/** 生成单个主题选项按钮的样式类。 */
+/** 生成单个颜色模式按钮的样式类。 */
 function segmentedOptionClass(isActive: boolean): string {
   return [
     'inline-flex h-8 items-center justify-center gap-2 rounded-md px-3 text-sm font-medium transition-colors',
@@ -399,21 +446,6 @@ function themeOptionClass(mode: ThemeMode): string {
 
 function languageOptionClass(language: UiLanguage): string {
   return segmentedOptionClass(currentLanguage.value === language);
-}
-
-/** 系统配色变化时重新应用系统主题。 */
-function handleSystemThemeChange(): void {
-  if (themeMode.value === 'system') {
-    applyTheme('system');
-  }
-}
-
-/** 注册系统主题模式需要的系统配色监听器。 */
-function setupThemeSync(): void {
-  if (typeof window === 'undefined') return;
-
-  colorSchemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
-  colorSchemeQuery.addEventListener('change', handleSystemThemeChange);
 }
 
 /** 返回可编辑的纸张配置，必要时创建默认纸张。 */
@@ -459,6 +491,8 @@ function setRemoteString(
 ): void {
   if (!config.value) return;
   const nextValue = String(value).trim();
+  if (key === 'endpoint_url' && config.value.remote.endpoint_url !== nextValue)
+    config.value.remote.bearer_token = null;
   config.value.remote[key] = nextValue || null;
 }
 
@@ -495,7 +529,7 @@ function openExportDialog(): void {
 }
 
 async function handleExportConfig(): Promise<void> {
-  if (exportOptions.value.remote_bearer_token && exportPassword.value.length === 0) {
+  if (selectedTokenCount.value > 0 && exportPassword.value.length === 0) {
     showEmptyPasswordTokenConfirm.value = true;
     return;
   }
@@ -509,6 +543,7 @@ async function confirmEmptyPasswordExport(): Promise<void> {
 }
 
 async function runExportConfig(): Promise<void> {
+  if (busy.value) return;
   exportingConfig.value = true;
   errorMessage.value = '';
   successMessage.value = '';
@@ -572,14 +607,14 @@ async function handlePreviewConfigImport(): Promise<void> {
 }
 
 async function handleImportConfig(): Promise<void> {
-  if (!importPath.value || !importPreview.value) return;
+  if (busy.value || !importPath.value || !importPreview.value) return;
   importingConfig.value = true;
   importErrorMessage.value = '';
   errorMessage.value = '';
   successMessage.value = '';
 
   try {
-    config.value = normalizeConfig(
+    loadSnapshot(
       await importConfigFile(importPath.value, importPassword.value, importPreview.value.file_hash),
     );
     showImportDialog.value = false;
@@ -591,10 +626,17 @@ async function handleImportConfig(): Promise<void> {
   }
 }
 
-/** 为当前设备生成随机 UUID v4。 */
-function generateRemoteDeviceId(): void {
-  if (!config.value) return;
-  config.value.remote.device_id = crypto.randomUUID();
+/** 仅在用户没有继续编辑时填入新 ID。 */
+async function generateRemoteDeviceId(): Promise<void> {
+  const remote = config.value?.remote;
+  if (!remote) return;
+  const previous = remote.device_id;
+  try {
+    const id = await generateDeviceId();
+    if (remote.device_id === previous) remote.device_id = id;
+  } catch {
+    errorMessage.value = t('generateIdFailed');
+  }
 }
 
 /** 加载配置、打印机、纸张和任务历史，初始化页面状态。 */
@@ -603,8 +645,8 @@ async function loadConfig(): Promise<void> {
   errorMessage.value = '';
 
   try {
-    config.value = normalizeConfig(await getConfig());
-    activePort.value = config.value.service.port;
+    loadSnapshot(await getConfig());
+    activePort.value ??= baseline.service.port;
     await Promise.all([refreshPrinters(), refreshTaskHistory()]);
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : t('loadConfigFailed');
@@ -631,10 +673,11 @@ async function refreshPrinters(): Promise<void> {
   try {
     printers.value = await fetchPrinters();
     if (!config.value.printing.default_printer) {
-      config.value.printing.default_printer =
+      suggestedPrinter =
         printers.value.find((printer) => printer.is_default)?.name ??
         printers.value[0]?.name ??
         null;
+      config.value.printing.default_printer = suggestedPrinter;
     }
     await refreshPapers();
   } catch (error) {
@@ -673,31 +716,80 @@ async function handlePrinterChange(value: string): Promise<void> {
 }
 
 /** 通过 Tauri 保存当前设置；端口变化时重启应用让新监听端口生效。 */
-async function persistConfig(): Promise<void> {
-  if (!config.value) return;
+async function persistConfig(): Promise<'saved' | 'restarting' | 'failed'> {
+  if (!config.value || busy.value) return 'failed';
   saving.value = true;
   errorMessage.value = '';
   successMessage.value = '';
 
   try {
-    const savedPort = config.value.service.port;
+    const original = baseline;
+    const submitted = snapshot(config.value);
+    const current = await getConfig();
+    const draft = mergeDraft(submitted, original, current);
+    const savedPort = draft.service.port;
     const portChanged = activePort.value !== null && savedPort !== activePort.value;
-    if (config.value.remote.enabled) {
-      await testRemoteConnection(config.value);
+    const remote = draft.remote;
+    const h = remote.heartbeat;
+    const previous = current.remote.heartbeat;
+    const heartbeatEdited =
+      JSON.stringify(h) !== JSON.stringify({ ...previous, enabled: h.enabled });
+    const enabling = h.enabled && !previous.enabled;
+    if (
+      (h.endpoint_url !== null && !h.endpoint_url.trim()) ||
+      (h.enabled &&
+        h.endpoint_url === null &&
+        !remote.endpoint_url?.trim() &&
+        (heartbeatEdited || enabling || current.remote.endpoint_url !== remote.endpoint_url))
+    )
+      throw new Error(t('hb.missing'));
+    if (
+      (heartbeatEdited || enabling) &&
+      (!Number.isInteger(h.interval_seconds) ||
+        h.interval_seconds < 10 ||
+        h.interval_seconds > 3600)
+    )
+      throw new Error(t('hb.range'));
+    if (remote.enabled) {
+      const saved = current.remote;
+      if (
+        !saved.enabled ||
+        saved.endpoint_url !== remote.endpoint_url ||
+        saved.bearer_token !== remote.bearer_token ||
+        saved.device_name !== remote.device_name ||
+        saved.device_id !== remote.device_id
+      )
+        await testRemoteConnection(draft);
     }
-    config.value = normalizeConfig(await saveConfig(config.value));
+    const saved = await saveConfig(draft, current);
+    if (JSON.stringify(config.value) === JSON.stringify(submitted)) {
+      loadSnapshot(saved);
+    } else {
+      baseline = normalizeConfig(saved);
+      for (const key of Object.keys(submitted) as (keyof AgentConfig)[]) {
+        if (JSON.stringify(config.value[key]) === JSON.stringify(submitted[key])) {
+          Object.assign(config.value, { [key]: snapshot(baseline)[key] });
+        } else if (JSON.stringify(draft[key]) !== JSON.stringify(submitted[key])) {
+          Object.assign(baseline, { [key]: original[key] });
+        }
+      }
+    }
     if (portChanged) {
       if (await isDebugBuild()) {
         successMessage.value = t('settingsSavedDev');
-        return;
+        return 'saved';
       }
       successMessage.value = t('settingsSavedRestarting');
+      restarting.value = true;
       await relaunchApp();
-      return;
+      return 'restarting';
     }
     successMessage.value = t('settingsSaved');
+    return 'saved';
   } catch (error) {
+    restarting.value = false;
     errorMessage.value = error instanceof Error ? error.message : t('saveOrRestartFailed');
+    return 'failed';
   } finally {
     saving.value = false;
   }
@@ -737,21 +829,102 @@ async function handleTestPrint(): Promise<void> {
   }
 }
 
-/** 从本地 Agent 刷新任务历史。 */
-async function refreshTaskHistory(): Promise<void> {
+function onTaskScroll(event: Event) {
+  const list = event.currentTarget as HTMLElement;
+  if (loadingTaskHistory.value || clearingTaskHistory.value || confirmingClearTaskHistory.value)
+    return;
+  if (list.scrollTop === 0) void refreshTaskHistory('auto');
+  else if (list.scrollTop + list.clientHeight >= list.scrollHeight - 1) loadMoreTasks();
+}
+
+function loadMoreTasks() {
+  if (
+    taskCursor.value &&
+    !loadingTaskHistory.value &&
+    !clearingTaskHistory.value &&
+    !confirmingClearTaskHistory.value
+  )
+    void refreshTaskHistory('more');
+}
+
+/** 阅读历史时只刷新可见行，避免插入新任务或重排列表。 */
+function visibleTasks(list: HTMLElement) {
+  const visible = new Map<string, TaskHistoryJob>();
+  if (selectedTask.value) visible.set(selectedTask.value.row_key, selectedTask.value);
+  const bounds = list.getBoundingClientRect();
+  const top = list.querySelector('thead')?.getBoundingClientRect().bottom ?? bounds.top;
+  const rows = list.querySelectorAll<HTMLElement>('[data-task-key]');
+  // 行高随消息长度变化，二分定位首个可见行，避免逐行测量已滚过的任务。
+  let start = 0;
+  let end = rows.length;
+  while (start < end) {
+    const mid = (start + end) >>> 1;
+    if (rows[mid].getBoundingClientRect().bottom <= top) start = mid + 1;
+    else end = mid;
+  }
+  for (let i = start; i < rows.length && rows[i].getBoundingClientRect().top < bounds.bottom; i++) {
+    const job = taskHistory.value[i];
+    visible.set(job.row_key, job);
+  }
+  return visible;
+}
+
+/** 游标保存加载时的排序值，不能随状态更新而移动。 */
+function mergeTaskPage(rows: TaskHistoryJob[], append: boolean) {
+  const page = rows.slice(0, TASK_PAGE_SIZE);
+  const current = taskHistory.value;
+  let more = rows.length > TASK_PAGE_SIZE;
+  if (append) {
+    const seen = new Set(current.map((row) => row.row_key));
+    current.push(...page.filter((row) => !seen.has(row.row_key)));
+  } else {
+    // 保留已展开的页数，避免停在顶部时每次刷新都累积更多 DOM 行。
+    if (
+      more &&
+      current.length > TASK_PAGE_SIZE &&
+      page.some((row) => row.row_key === current[0].row_key)
+    ) {
+      const fresh = new Set(page.map((row) => row.row_key));
+      const tail = current.filter((row) => !fresh.has(row.row_key));
+      page.push(...tail.slice(0, current.length - TASK_PAGE_SIZE));
+      more = taskCursor.value !== null || tail.length > current.length - TASK_PAGE_SIZE;
+    }
+    taskHistory.value = page;
+  }
+  const last = page[page.length - 1];
+  taskCursor.value = more
+    ? { updated_at: last.updated_at, job_id: last.job_id, row_key: last.row_key }
+    : null;
+}
+
+async function refreshTaskHistory(mode: 'refresh' | 'auto' | 'more' = 'refresh'): Promise<void> {
+  const list = taskList.value;
+  const scrollTop = list?.scrollTop ?? 0;
+  const visible = mode === 'auto' && list && scrollTop > 0 ? visibleTasks(list) : null;
+  let query: TaskHistoryQuery = 'latest';
+  if (mode === 'more' && taskCursor.value) query = { before: taskCursor.value };
+  if (visible) query = { rows: [...visible.keys()] };
   confirmingClearTaskHistory.value = false;
   const requestId = ++taskHistoryRequestId;
-  loadingTaskHistory.value = true;
+  loadingTaskHistory.value = mode !== 'auto';
 
   try {
-    const nextTaskHistory = await getTaskHistory();
+    const rows = await getTaskHistory(query, TASK_PAGE_SIZE + 1);
     if (requestId !== taskHistoryRequestId) return;
+    if (mode === 'auto' && (list !== taskList.value || list?.scrollTop !== scrollTop)) return;
 
-    taskHistory.value = nextTaskHistory;
-    errorMessage.value = '';
+    if (visible) {
+      for (const update of rows) {
+        const row = visible.get(update.row_key);
+        if (row) Object.assign(row, update);
+      }
+    } else {
+      mergeTaskPage(rows, mode === 'more');
+    }
+    if (mode === 'more') return;
     if (selectedTaskJobId.value) {
       const stillExists = taskHistory.value.some(
-        (item) => taskKey(item) === selectedTaskJobId.value,
+        (item) => item.row_key === selectedTaskJobId.value,
       );
       if (stillExists) {
         await selectTask(selectedTaskJobId.value);
@@ -774,10 +947,13 @@ async function refreshTaskHistory(): Promise<void> {
 /** 读取单个任务的状态事件。 */
 async function selectTask(key: string): Promise<void> {
   const requestId = ++taskEventsRequestId;
-  selectedTaskJobId.value = key;
-  selectedTaskEvents.value = [];
-  observations.value = [];
-  loadingTaskEvents.value = true;
+  if (selectedTaskJobId.value !== key) {
+    selectedTaskJobId.value = key;
+    selectedTaskEvents.value = [];
+    observations.value = [];
+    taskError.value = '';
+    loadingTaskEvents.value = true;
+  }
 
   try {
     const task = selectedTask.value;
@@ -791,10 +967,10 @@ async function selectTask(key: string): Promise<void> {
 
     observations.value = detail;
     selectedTaskEvents.value = nextEvents;
-    errorMessage.value = '';
+    taskError.value = '';
   } catch (error) {
     if (requestId !== taskEventsRequestId || selectedTaskJobId.value !== key) return;
-    errorMessage.value = error instanceof Error ? error.message : t('taskStatusLoadFailed');
+    taskError.value = error instanceof Error ? error.message : t('taskStatusLoadFailed');
   } finally {
     if (requestId === taskEventsRequestId && selectedTaskJobId.value === key) {
       loadingTaskEvents.value = false;
@@ -820,6 +996,7 @@ async function handleClearTaskHistory(): Promise<void> {
     taskHistoryRequestId++;
     taskEventsRequestId++;
     taskHistory.value = [];
+    taskCursor.value = null;
     selectedTaskJobId.value = null;
     selectedTaskEvents.value = [];
     observations.value = [];
@@ -843,12 +1020,19 @@ async function persistWhitelistChanges(
   successMessage.value = '';
 
   try {
-    const persistedConfig = await getConfig();
-    persistedConfig.security = {
-      allowed_origins: [...config.value.security.allowed_origins],
-      allowed_ips: [...config.value.security.allowed_ips],
-    };
-    const savedConfig = normalizeConfig(await saveConfig(persistedConfig));
+    const edited = snapshot(config.value).security;
+    const current = await getConfig();
+    const persistedConfig = snapshot(current);
+    // Only replay this edit. The CLI may have revoked other entries since the page opened.
+    for (const key of ['allowed_origins', 'allowed_ips'] as const) {
+      const entries = new Set(current.security[key]);
+      for (const item of previousSecurity[key])
+        if (!edited[key].includes(item)) entries.delete(item);
+      for (const item of edited[key]) if (!previousSecurity[key].includes(item)) entries.add(item);
+      persistedConfig.security[key] = [...entries];
+    }
+    const savedConfig = normalizeConfig(await saveConfig(persistedConfig, current));
+    baseline.security = snapshot(savedConfig).security;
     config.value.security = savedConfig.security;
     return true;
   } catch (error) {
@@ -862,7 +1046,7 @@ async function persistWhitelistChanges(
 
 /** 把校验通过的浏览器 Origin 加入允许列表并立即保存。 */
 async function addOrigin(): Promise<void> {
-  if (!config.value) return;
+  if (busy.value || !config.value) return;
   const origin = originDraft.value.trim();
   originErrorMessage.value = '';
 
@@ -896,7 +1080,7 @@ function isValidOrigin(value: string): boolean {
 
 /** 从允许列表移除一个浏览器 Origin 并立即保存。 */
 async function removeOrigin(origin: string): Promise<void> {
-  if (!config.value) return;
+  if (busy.value || !config.value) return;
   const previousSecurity = {
     allowed_origins: [...config.value.security.allowed_origins],
     allowed_ips: [...config.value.security.allowed_ips],
@@ -968,7 +1152,7 @@ function isValidIpAddress(value: string): boolean {
 
 /** 把校验通过的 IP 或 CIDR 加入允许列表并立即保存。 */
 async function addAllowedIp(): Promise<void> {
-  if (!config.value) return;
+  if (busy.value || !config.value) return;
   const entry = ipDraft.value.trim();
   ipErrorMessage.value = '';
 
@@ -991,7 +1175,7 @@ async function addAllowedIp(): Promise<void> {
 
 /** 从 IP 白名单移除一个用户添加项并立即保存。 */
 async function removeAllowedIp(entry: string): Promise<void> {
-  if (!config.value) return;
+  if (busy.value || !config.value) return;
   if (isFixedAllowedIp(entry)) {
     ipErrorMessage.value = t('loopbackFixed');
     return;
@@ -1013,6 +1197,19 @@ function formatDateTime(value: string): string {
   if (Number.isNaN(date.getTime())) return value;
 
   return date.toLocaleString();
+}
+
+// 保留编号末尾的流水号，前缀按单元格可用宽度省略。
+function jobParts(id: string) {
+  const chars = Array.from(id);
+  return chars.length > 10 ? [chars.slice(0, -6).join(''), chars.slice(-6).join('')] : [id];
+}
+
+function taskStatusIcon(status: string) {
+  if (status === 'failed') return CircleX;
+  if (status === 'completed') return CircleCheck;
+  if (status === 'blocked' || status === 'unknown') return TriangleAlert;
+  return null;
 }
 
 /** 返回任务状态标签。 */
@@ -1087,9 +1284,10 @@ function formatPaperLabel(paper: PaperInfo): string {
 
 /** 检查是否有可用的桌面应用更新。 */
 async function checkForUpdate(): Promise<void> {
+  if (checkingUpdate.value || busy.value) return;
   updateStatus.value = 'checking';
   updateMessage.value = '';
-  availableUpdate.value = null;
+  releaseUpdate();
   updateInfo.value = null;
   updateProgress.value = {
     downloadedBytes: 0,
@@ -1116,7 +1314,7 @@ async function checkForUpdate(): Promise<void> {
 
 /** 下载并安装当前可用的更新。 */
 async function installAvailableUpdate(): Promise<void> {
-  if (!availableUpdate.value) return;
+  if (busy.value || !availableUpdate.value) return;
 
   updateStatus.value = 'downloading';
   updateMessage.value = t('downloadingInstallingUpdate');
@@ -1139,9 +1337,12 @@ async function installAvailableUpdate(): Promise<void> {
 
 /** 更新安装完成后重启应用。 */
 async function restartAfterUpdate(): Promise<void> {
+  if (busy.value) return;
+  restarting.value = true;
   try {
     await relaunchApp();
   } catch (error) {
+    restarting.value = false;
     updateStatus.value = 'error';
     updateMessage.value = error instanceof Error ? error.message : t('restartAppFailed');
   }
@@ -1190,61 +1391,158 @@ async function changeCliIntegration(action: 'install' | 'uninstall'): Promise<vo
   }
 }
 
-applyTheme(themeMode.value);
+const busy = computed(
+  () =>
+    restarting.value ||
+    saving.value ||
+    savingWhitelist.value ||
+    importingConfig.value ||
+    exportingConfig.value ||
+    installingUpdate.value ||
+    changingCliIntegration.value ||
+    clearingTaskHistory.value ||
+    doctor.value?.exporting ||
+    deviceStatus.value?.busy,
+);
+const closeRequest = ref<number | null>(null);
+const closeDialog = ref(false);
+const closeBlocked = ref(false);
+watch(busy, () => {
+  if (!busy.value) closeBlocked.value = false;
+});
+const closeError = ref('');
+const closing = ref(false);
+type WindowAction = { navigate: 'settings' | 'logs' } | { close: number };
+
+function hasConfigDraft() {
+  if (!config.value) return false;
+  const draft = snapshot(config.value);
+  if (!baseline.printing.default_printer && draft.printing.default_printer === suggestedPrinter)
+    draft.printing.default_printer = null;
+  return (['printing', 'app', 'service', 'remote'] as const).some(
+    (key) => JSON.stringify(draft[key]) !== JSON.stringify(baseline[key]),
+  );
+}
+
+function releaseUpdate() {
+  const update = availableUpdate.value;
+  availableUpdate.value = null;
+  void update?.close().catch(() => {});
+}
+
+async function answerClose(close: boolean) {
+  if (closeRequest.value === null || closing.value) return;
+  closing.value = true;
+  try {
+    if (close) releaseUpdate();
+    await invoke('resolve_main_close', { generation, request: closeRequest.value, close });
+  } catch {
+    errorMessage.value = t('closeFailed');
+  } finally {
+    closeDialog.value = false;
+    closeRequest.value = null;
+    closing.value = false;
+  }
+}
+
+async function saveAndClose() {
+  if (busy.value || closing.value) return;
+  closeError.value = '';
+  if (deviceStatus.value?.dirty && !(await deviceStatus.value.save())) {
+    closeError.value = t('monitor.failedQuery');
+    return;
+  }
+  if (hasConfigDraft()) {
+    const result = await persistConfig();
+    if (result === 'restarting') return;
+    if (result === 'failed') {
+      closeError.value = errorMessage.value;
+      return;
+    }
+  }
+  if (!hasConfigDraft() && !deviceStatus.value?.dirty) await answerClose(true);
+}
+
+function handleWindowAction(action: WindowAction) {
+  if ('navigate' in action) {
+    stopOnboarding(action.navigate === 'logs');
+    activeTab.value = action.navigate;
+    return;
+  }
+  if (closeRequest.value !== null) return;
+  closeRequest.value = action.close;
+  if (busy.value) {
+    closeBlocked.value = true;
+    void answerClose(false);
+  } else if (hasConfigDraft() || deviceStatus.value?.dirty) {
+    closeError.value = '';
+    closeDialog.value = true;
+  } else {
+    void answerClose(true);
+  }
+}
 
 onMounted(() => {
-  // 首次加载页面时，先同步主题监听，再加载异步应用数据。
-  setupThemeSync();
+  if (generation !== undefined) {
+    const channel = new Channel<WindowAction>(handleWindowAction);
+    void invoke('main_ready', { generation, channel }).catch(() => {
+      errorMessage.value = t('loadConfigFailed');
+    });
+  }
   void loadConfig();
   void loadAppVersion();
   void loadCliIntegrationStatus();
 });
-
-onBeforeUnmount(() => {
-  // 设置页面销毁时移除全局媒体查询监听器。
-  colorSchemeQuery?.removeEventListener('change', handleSystemThemeChange);
-});
+onBeforeUnmount(releaseUpdate);
 </script>
 
 <template>
-  <main class="min-h-screen bg-muted/30 px-4 py-4 text-foreground md:px-6">
-    <div class="mx-auto flex w-full max-w-5xl flex-col gap-4">
-      <header
-        class="flex flex-col gap-3 border-b bg-background/80 pb-4 md:flex-row md:items-center md:justify-between"
+  <Tabs as="main" class="pb-shell" orientation="vertical" v-model="activeTab">
+    <aside class="pb-sidebar">
+      <div class="pb-brand"><img :src="appIcon" alt="" />PrintBridge</div>
+      <TabsList class="pb-nav" aria-label="PrintBridge">
+        <TabsTrigger
+          v-for="page in pages"
+          :key="page.value"
+          :value="page.value"
+          :disabled="!config"
+        >
+          <component :is="page.icon" aria-hidden="true" />
+          {{ t(page.label) }}
+        </TabsTrigger>
+      </TabsList>
+      <button
+        type="button"
+        data-tour="app-status"
+        data-testid="status-doctor-trigger"
+        class="pb-status"
+        :data-state="statusVariant"
+        :title="t('doctor.open')"
+        :aria-label="t('doctor.open')"
+        :aria-description="[statusLabel, t('localPort'), servicePort || '—'].join(' ')"
+        @click="doctorOpen = true"
       >
-        <div data-tour="app-status">
-          <h1 class="text-xl font-semibold tracking-normal">PrintBridge</h1>
-          <p class="text-sm text-muted-foreground">{{ t('localPort') }} {{ servicePort || '-' }}</p>
-        </div>
+        <span>{{ statusLabel }}</span>
+        <span>{{ t('localPort') }} {{ servicePort || '—' }}</span>
+        <ChevronRight aria-hidden="true" />
+      </button>
+    </aside>
+    <div
+      class="pb-workspace"
+      :class="{ 'pb-bounded-page': activeTab === 'logs' || activeTab === 'updates' }"
+    >
+      <header class="flex flex-wrap items-center justify-between gap-2">
+        <h1 class="text-xl font-semibold">{{ pageTitle }}</h1>
         <div data-tour="config-transfer" class="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="status-doctor-trigger"
-            class="rounded-full focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none"
-            :aria-label="t('doctor.open')"
-            @click="doctorOpen = true"
-          >
-            <Badge :variant="statusVariant">
-              {{ statusLabel }}
-            </Badge>
-          </button>
-          <Button v-if="showsSaveButton" :disabled="!config || saving" @click="persistConfig">
+          <Button v-if="showsSaveButton" :disabled="!config || busy" @click="persistConfig">
             <Save class="size-4" />
             {{ saving ? t('saving') : t('save') }}
           </Button>
-          <Button
-            variant="outline"
-            :disabled="!config || exportingConfig"
-            @click="openExportDialog"
-          >
+          <Button variant="outline" :disabled="!config || busy" @click="openExportDialog">
             <FileDown class="size-4" />
             {{ t('exportConfig') }}
           </Button>
-          <Button
-            variant="outline"
-            :disabled="!config || importingConfig"
-            @click="openImportDialog"
-          >
+          <Button variant="outline" :disabled="!config || busy" @click="openImportDialog">
             <FileUp class="size-4" />
             {{ t('importConfig') }}
           </Button>
@@ -1257,7 +1555,7 @@ onBeforeUnmount(() => {
           variant="error"
           class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3"
         >
-          <AlertDescription class="min-w-0 break-words">
+          <AlertDescription class="min-w-0 wrap-anywhere">
             {{ errorMessage }}
           </AlertDescription>
           <Button
@@ -1275,7 +1573,7 @@ onBeforeUnmount(() => {
           variant="success"
           class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3"
         >
-          <AlertDescription class="min-w-0 break-words">
+          <AlertDescription class="min-w-0 wrap-anywhere">
             {{ successMessage }}
           </AlertDescription>
           <Button
@@ -1296,23 +1594,20 @@ onBeforeUnmount(() => {
         </CardContent>
       </Card>
 
-      <Tabs v-else-if="config" v-model="activeTab">
-        <TabsList class="grid w-full grid-cols-6 md:w-[720px]">
-          <TabsTrigger value="settings"> {{ t('settings') }} </TabsTrigger>
-          <TabsTrigger value="remote"> {{ t('remote') }} </TabsTrigger>
-          <TabsTrigger value="website-whitelist"> {{ t('websiteWhitelist') }} </TabsTrigger>
-          <TabsTrigger value="ip-whitelist"> {{ t('ipWhitelist') }} </TabsTrigger>
-          <TabsTrigger value="logs"> {{ t('tasks') }} </TabsTrigger>
-          <TabsTrigger value="updates"> {{ t('about') }} </TabsTrigger>
-        </TabsList>
-
-        <TabsContent value="settings" class="mt-2">
+      <template v-else-if="config">
+        <TabsContent v-show="activeTab === 'settings'" force-mount value="settings">
           <Card>
-            <CardContent class="grid gap-3 px-4 pt-2 pb-4">
+            <CardContent class="grid" :class="config.printing.bitmap_printers ? 'gap-2' : 'gap-4'">
               <div data-tour="print-settings" class="grid gap-3">
-                <div class="grid gap-2 md:grid-cols-[minmax(0,1fr)_auto_auto] md:items-end">
-                  <div class="grid gap-2">
-                    <Label for="default-printer">{{ t('defaultPrinter') }}</Label>
+                <div
+                  class="grid grid-cols-2 gap-2 md:grid-cols-[minmax(0,1fr)_auto_auto] md:items-end"
+                >
+                  <div class="col-span-2 grid gap-2 md:col-span-1">
+                    <Label for="default-printer"
+                      ><Printer aria-hidden="true" class="pb-field-icon" />{{
+                        t('defaultPrinter')
+                      }}</Label
+                    >
                     <Select
                       :model-value="selectedPrinter"
                       @update:model-value="handlePrinterChange(String($event))"
@@ -1344,6 +1639,8 @@ onBeforeUnmount(() => {
                   <Button
                     class="whitespace-nowrap"
                     variant="outline"
+                    :title="t('testPrintHint')"
+                    :aria-description="t('testPrintHint')"
                     :disabled="!canTestPrint || testingPrint"
                     @click="handleTestPrint"
                   >
@@ -1353,10 +1650,14 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div
-                  class="grid items-start gap-4 md:grid-cols-[minmax(0,1.35fr)_minmax(140px,0.45fr)_minmax(140px,0.45fr)]"
+                  class="grid grid-cols-2 items-start gap-4 md:grid-cols-[minmax(0,1.35fr)_minmax(140px,0.45fr)_minmax(140px,0.45fr)]"
                 >
-                  <div class="grid gap-2">
-                    <Label for="default-paper">{{ t('defaultPaper') }}</Label>
+                  <div class="col-span-2 grid gap-2 md:col-span-1">
+                    <Label for="default-paper"
+                      ><FileText aria-hidden="true" class="pb-field-icon" />{{
+                        t('defaultPaper')
+                      }}</Label
+                    >
                     <Select
                       :model-value="selectedPaper"
                       @update:model-value="selectedPaper = String($event)"
@@ -1413,10 +1714,17 @@ onBeforeUnmount(() => {
               <Separator />
 
               <div class="flex items-center justify-between gap-3">
-                <Label for="track-jobs">{{ t('monitor.track') }}</Label
+                <Label for="track-jobs"
+                  ><History aria-hidden="true" class="pb-field-icon" />{{
+                    t('monitor.track')
+                  }}</Label
                 ><Switch id="track-jobs" v-model="config.printing.track_jobs" />
               </div>
-              <DeviceStatus :printers="printers" :default-printer="selectedPrinter" />
+              <DeviceStatus
+                ref="deviceStatus"
+                :printers="printers"
+                :default-printer="selectedPrinter"
+              />
               <Separator />
               <template v-if="config.printing.bitmap_printers">
                 <PrinterCompatibility
@@ -1429,7 +1737,11 @@ onBeforeUnmount(() => {
 
               <div data-tour="service-settings" class="grid gap-4 md:grid-cols-2">
                 <div class="grid gap-2">
-                  <Label for="service-port">{{ t('localPort') }}</Label>
+                  <Label for="service-port"
+                    ><EthernetPort aria-hidden="true" class="pb-field-icon" />{{
+                      t('localPort')
+                    }}</Label
+                  >
                   <Input
                     id="service-port"
                     type="number"
@@ -1443,8 +1755,10 @@ onBeforeUnmount(() => {
                   </p>
                 </div>
                 <div class="grid gap-2">
-                  <Label for="autostart">{{ t('autostart') }}</Label>
-                  <div class="flex min-h-10 items-center justify-between gap-3">
+                  <Label for="autostart"
+                    ><Power aria-hidden="true" class="pb-field-icon" />{{ t('autostart') }}</Label
+                  >
+                  <div class="flex min-h-9 items-center justify-between gap-3">
                     <p class="text-xs text-muted-foreground">{{ t('autostartHint') }}</p>
                     <Switch id="autostart" v-model="config.app.autostart" />
                   </div>
@@ -1454,19 +1768,34 @@ onBeforeUnmount(() => {
               <Separator />
 
               <div data-tour="preferences-cli" class="grid gap-3">
-                <div class="grid gap-3 rounded-md border px-3 py-2 md:grid-cols-2">
+                <div class="pb-preferences grid gap-3 rounded-md border px-3 py-2">
                   <div class="grid gap-2">
-                    <Label>{{ t('appearance') }}</Label>
+                    <div class="flex flex-wrap items-baseline gap-x-2">
+                      <Label>{{ t('appearance') }}</Label>
+                      <span id="appearance-hint" class="text-xs text-muted-foreground">{{
+                        t('appliesNow')
+                      }}</span>
+                    </div>
                     <div
                       class="grid w-full grid-cols-3 gap-1 rounded-lg border bg-muted/40 p-1"
                       role="group"
                       :aria-label="t('appearance')"
+                      aria-describedby="appearance-hint"
                     >
+                      <button
+                        type="button"
+                        :class="themeOptionClass('system')"
+                        :aria-pressed="themeMode === 'system'"
+                        @click="themeMode = 'system'"
+                      >
+                        <Monitor class="size-4" />
+                        <span>{{ t('system') }}</span>
+                      </button>
                       <button
                         type="button"
                         :class="themeOptionClass('light')"
                         :aria-pressed="themeMode === 'light'"
-                        @click="setThemeMode('light')"
+                        @click="themeMode = 'light'"
                       >
                         <Sun class="size-4" />
                         <span>{{ t('light') }}</span>
@@ -1475,28 +1804,25 @@ onBeforeUnmount(() => {
                         type="button"
                         :class="themeOptionClass('dark')"
                         :aria-pressed="themeMode === 'dark'"
-                        @click="setThemeMode('dark')"
+                        @click="themeMode = 'dark'"
                       >
                         <Moon class="size-4" />
                         <span>{{ t('dark') }}</span>
                       </button>
-                      <button
-                        type="button"
-                        :class="themeOptionClass('system')"
-                        :aria-pressed="themeMode === 'system'"
-                        @click="setThemeMode('system')"
-                      >
-                        <Monitor class="size-4" />
-                        <span>{{ t('system') }}</span>
-                      </button>
                     </div>
                   </div>
                   <div class="grid gap-2">
-                    <Label>{{ t('language') }}</Label>
+                    <div class="flex flex-wrap items-baseline gap-x-2">
+                      <Label>{{ t('language') }}</Label>
+                      <span id="language-hint" class="text-xs text-muted-foreground">{{
+                        t('saveToKeep')
+                      }}</span>
+                    </div>
                     <div
                       class="grid w-full grid-cols-2 gap-1 rounded-lg border bg-muted/40 p-1"
                       role="group"
                       :aria-label="t('language')"
+                      aria-describedby="language-hint"
                     >
                       <button
                         type="button"
@@ -1530,53 +1856,63 @@ onBeforeUnmount(() => {
           </Card>
         </TabsContent>
 
-        <TabsContent value="remote" class="mt-2">
+        <TabsContent value="remote">
           <Card>
-            <CardContent data-tour="remote-settings" class="grid gap-5 pt-6">
-              <div class="flex items-center justify-between gap-3">
-                <Label for="remote-enabled">{{ t('enableRemoteTasks') }}</Label>
-                <Switch id="remote-enabled" v-model="config.remote.enabled" />
-              </div>
-              <div class="flex items-center justify-between gap-3">
-                <Label for="detail-report">{{ t('monitor.report') }}</Label
-                ><Switch id="detail-report" v-model="config.printing.report_job_status" />
-              </div>
-              <div class="grid gap-2 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
-                <div class="grid min-w-0 gap-2">
+            <CardContent
+              data-tour="remote-settings"
+              class="grid items-start gap-5 pt-2 md:grid-cols-2"
+            >
+              <section class="grid min-w-0 gap-3" aria-labelledby="remote-title">
+                <div class="flex flex-wrap items-center gap-3">
+                  <h2 id="remote-title">
+                    <Label class="text-base font-semibold" for="remote-enabled">{{
+                      t('enableRemoteTasks')
+                    }}</Label>
+                  </h2>
+                  <Switch id="remote-enabled" v-model="config.remote.enabled" />
+                  <span v-if="!config.remote.enabled" class="text-xs text-muted-foreground">{{
+                    t('remoteOff')
+                  }}</span>
+                </div>
+                <div class="flex items-center justify-between gap-3">
+                  <Label for="detail-report" class="leading-5">{{ t('monitor.report') }}</Label
+                  ><Switch id="detail-report" v-model="config.printing.report_job_status" />
+                </div>
+                <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2">
                   <Label for="remote-url">{{ t('taskUrl') }}</Label>
                   <Input
                     id="remote-url"
+                    class="col-span-2"
                     type="url"
                     placeholder="https://api.example.com/print-task"
                     :model-value="config.remote.endpoint_url ?? ''"
                     @update:model-value="setRemoteString('endpoint_url', $event)"
                   />
+                  <Button
+                    class="col-start-2 row-start-1 h-8 whitespace-nowrap"
+                    variant="outline"
+                    :disabled="!config.remote.enabled || testingRemote"
+                    @click="handleTestRemoteConnection"
+                  >
+                    <RefreshCw class="size-4" :class="{ 'animate-spin': testingRemote }" />
+                    {{ testingRemote ? t('testing') : t('testConnection') }}
+                  </Button>
                 </div>
-                <Button
-                  class="whitespace-nowrap"
-                  variant="outline"
-                  :disabled="!config.remote.enabled || testingRemote"
-                  @click="handleTestRemoteConnection"
-                >
-                  <RefreshCw class="size-4" :class="{ 'animate-spin': testingRemote }" />
-                  {{ testingRemote ? t('testing') : t('testConnection') }}
-                </Button>
-              </div>
 
-              <div class="grid gap-2">
-                <Label for="remote-token">Authorization Bearer Token</Label>
-                <Input
-                  id="remote-token"
-                  type="password"
-                  autocomplete="off"
-                  :model-value="config.remote.bearer_token ?? ''"
-                  @update:model-value="setRemoteString('bearer_token', $event)"
-                />
-              </div>
-
-              <div class="grid gap-4 md:grid-cols-2">
                 <div class="grid gap-2">
-                  <Label for="remote-device-id">Device ID</Label>
+                  <Label for="remote-token">Authorization Bearer Token</Label>
+                  <Input
+                    id="remote-token"
+                    type="password"
+                    autocomplete="off"
+                    :model-value="config.remote.bearer_token ?? ''"
+                    @update:model-value="setRemoteString('bearer_token', $event)"
+                  />
+                </div>
+
+                <h3 class="mt-1 border-t pt-3 text-sm font-semibold">{{ t('devicePolling') }}</h3>
+                <div class="grid gap-2">
+                  <Label for="remote-device-id">{{ t('deviceId') }}</Label>
                   <div class="flex gap-2">
                     <Input
                       id="remote-device-id"
@@ -1596,48 +1932,50 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <div class="grid gap-2">
-                  <Label for="remote-device-name">Device Name</Label>
+                  <Label for="remote-device-name">{{ t('deviceName') }}</Label>
                   <Input
                     id="remote-device-name"
                     :model-value="config.remote.device_name ?? ''"
                     @update:model-value="setRemoteString('device_name', $event)"
                   />
                 </div>
-              </div>
 
-              <div class="grid gap-4 md:grid-cols-2">
-                <div class="grid gap-2">
-                  <Label for="remote-poll-interval">{{ t('pollIntervalSeconds') }}</Label>
-                  <Input
-                    id="remote-poll-interval"
-                    type="number"
-                    :min="MIN_REMOTE_POLL_INTERVAL_SECONDS"
-                    :model-value="config.remote.poll_interval_seconds"
-                    @update:model-value="setRemoteNumber('poll_interval_seconds', $event)"
-                  />
+                <div class="grid gap-4 md:grid-cols-2">
+                  <div class="grid gap-2">
+                    <Label for="remote-poll-interval">{{ t('pollIntervalSeconds') }}</Label>
+                    <Input
+                      id="remote-poll-interval"
+                      type="number"
+                      :min="MIN_REMOTE_POLL_INTERVAL_SECONDS"
+                      :model-value="config.remote.poll_interval_seconds"
+                      @update:model-value="setRemoteNumber('poll_interval_seconds', $event)"
+                    />
+                  </div>
+                  <div class="grid gap-2">
+                    <Label for="remote-max-retries">{{ t('reportRetries') }}</Label>
+                    <Input
+                      id="remote-max-retries"
+                      type="number"
+                      :min="MIN_REMOTE_MAX_REPORT_RETRIES"
+                      :model-value="config.remote.max_report_retries"
+                      @update:model-value="setRemoteNumber('max_report_retries', $event)"
+                    />
+                  </div>
                 </div>
-                <div class="grid gap-2">
-                  <Label for="remote-max-retries">{{ t('reportRetries') }}</Label>
-                  <Input
-                    id="remote-max-retries"
-                    type="number"
-                    :min="MIN_REMOTE_MAX_REPORT_RETRIES"
-                    :model-value="config.remote.max_report_retries"
-                    @update:model-value="setRemoteNumber('max_report_retries', $event)"
-                  />
-                </div>
-              </div>
+              </section>
+              <HeartbeatSettings v-model="config.remote.heartbeat" :config="config" />
             </CardContent>
           </Card>
         </TabsContent>
 
-        <TabsContent value="website-whitelist" class="mt-2">
+        <TabsContent value="website-whitelist">
           <Card>
             <CardContent data-tour="website-whitelist" class="grid gap-4 pt-6">
               <form class="flex items-start gap-2" @submit.prevent="addOrigin">
                 <div class="grid flex-1 gap-1">
                   <Input
                     v-model="originDraft"
+                    :aria-label="t('websiteWhitelist')"
                     placeholder="https://example.com"
                     autocomplete="off"
                     :aria-invalid="originErrorMessage ? 'true' : 'false'"
@@ -1646,20 +1984,21 @@ onBeforeUnmount(() => {
                     {{ originErrorMessage }}
                   </p>
                 </div>
-                <Button type="submit" :disabled="savingWhitelist"> {{ t('add') }} </Button>
+                <Button type="submit" :disabled="busy"> {{ t('add') }} </Button>
               </form>
-              <div class="grid gap-2">
+              <p class="text-xs text-muted-foreground">{{ t('whitelistHint') }}</p>
+              <div class="pb-allowlist grid gap-2">
                 <div
                   v-for="origin in config.security.allowed_origins"
                   :key="origin"
-                  class="flex items-center justify-between rounded-md border px-3 py-2 text-sm"
+                  class="flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-sm"
                 >
-                  <span class="truncate">{{ origin }}</span>
+                  <span class="min-w-0 wrap-anywhere">{{ origin }}</span>
                   <Button
                     variant="ghost"
                     size="icon-sm"
                     :aria-label="t('deleteOrigin')"
-                    :disabled="savingWhitelist"
+                    :disabled="busy"
                     @click="removeOrigin(origin)"
                   >
                     <Trash2 class="size-4" />
@@ -1676,13 +2015,14 @@ onBeforeUnmount(() => {
           </Card>
         </TabsContent>
 
-        <TabsContent value="ip-whitelist" class="mt-2">
+        <TabsContent value="ip-whitelist">
           <Card>
             <CardContent data-tour="ip-whitelist" class="grid gap-4 pt-6">
               <form class="flex items-start gap-2" @submit.prevent="addAllowedIp">
                 <div class="grid flex-1 gap-1">
                   <Input
                     v-model="ipDraft"
+                    :aria-label="t('ipWhitelist')"
                     :placeholder="t('ipPlaceholder')"
                     autocomplete="off"
                     :aria-invalid="ipErrorMessage ? 'true' : 'false'"
@@ -1691,21 +2031,22 @@ onBeforeUnmount(() => {
                     {{ ipErrorMessage }}
                   </p>
                 </div>
-                <Button type="submit" :disabled="savingWhitelist"> {{ t('add') }} </Button>
+                <Button type="submit" :disabled="busy"> {{ t('add') }} </Button>
               </form>
-              <div class="grid gap-2">
+              <p class="text-xs text-muted-foreground">{{ t('whitelistHint') }}</p>
+              <div class="pb-allowlist grid gap-2">
                 <div
                   v-for="entry in config.security.allowed_ips"
                   :key="entry"
                   class="flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-sm"
                 >
-                  <span class="truncate">{{ entry }}</span>
+                  <span class="min-w-0 wrap-anywhere">{{ entry }}</span>
                   <Button
                     v-if="!isFixedAllowedIp(entry)"
                     variant="ghost"
                     size="icon-sm"
                     :aria-label="t('deleteIpWhitelist')"
-                    :disabled="savingWhitelist"
+                    :disabled="busy"
                     @click="removeAllowedIp(entry)"
                   >
                     <Trash2 class="size-4" />
@@ -1717,11 +2058,11 @@ onBeforeUnmount(() => {
           </Card>
         </TabsContent>
 
-        <TabsContent value="updates" class="mt-2">
-          <div data-tour="about">
-            <Card>
-              <CardContent class="grid gap-5 p-5">
-                <div class="grid gap-4 md:grid-cols-[minmax(0,1fr)_auto] md:items-start">
+        <TabsContent value="updates" class="flex min-h-0 flex-col">
+          <div data-tour="about" class="flex min-h-0 flex-col">
+            <Card class="min-h-0">
+              <CardContent class="flex min-h-0 flex-col gap-5 p-5">
+                <div class="grid gap-4">
                   <div class="flex min-w-0 items-start gap-3">
                     <img :src="appIcon" alt="" class="mt-1 size-10 rounded-md" />
                     <div class="min-w-0">
@@ -1733,22 +2074,22 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
 
-                  <div class="flex flex-wrap gap-2 md:shrink-0 md:flex-nowrap md:justify-end">
-                    <Button variant="outline" @click="replayOnboarding">
+                  <div class="flex flex-wrap gap-2">
+                    <Button class="pb-about-link" variant="outline" @click="replayOnboarding">
                       <CircleHelp class="size-4" />
                       {{ t('replayOnboarding') }}
                     </Button>
-                    <Button variant="outline" @click="openGitHubRepository">
+                    <Button class="pb-about-link" variant="outline" @click="openGitHubRepository">
                       <ExternalLink class="size-4" />
                       GitHub
                     </Button>
-                    <Button variant="outline" @click="openReleaseNotes">
+                    <Button class="pb-about-link" variant="outline" @click="openReleaseNotes">
                       <ExternalLink class="size-4" />
                       {{ t('releaseNotes') }}
                     </Button>
                     <Button
                       variant="outline"
-                      :disabled="checkingUpdate || installingUpdate"
+                      :disabled="checkingUpdate || busy"
                       @click="checkForUpdate"
                     >
                       <RefreshCw class="size-4" :class="{ 'animate-spin': checkingUpdate }" />
@@ -1756,7 +2097,7 @@ onBeforeUnmount(() => {
                     </Button>
                     <Button
                       v-if="availableUpdate && updateStatus !== 'installed'"
-                      :disabled="installingUpdate"
+                      :disabled="busy"
                       @click="installAvailableUpdate"
                     >
                       <Download class="size-4" />
@@ -1765,6 +2106,7 @@ onBeforeUnmount(() => {
                     <Button
                       v-if="updateStatus === 'installed'"
                       variant="outline"
+                      :disabled="busy"
                       @click="restartAfterUpdate"
                     >
                       <RotateCw class="size-4" />
@@ -1793,7 +2135,7 @@ onBeforeUnmount(() => {
                 <div v-if="installingUpdate" class="grid gap-2">
                   <div class="h-2 overflow-hidden rounded-full bg-muted">
                     <div
-                      class="h-full rounded-full bg-primary transition-all"
+                      class="h-full rounded-full bg-primary"
                       :style="{ width: `${updateProgressPercent}%` }"
                     />
                   </div>
@@ -1802,10 +2144,13 @@ onBeforeUnmount(() => {
                   </p>
                 </div>
 
-                <div v-if="updateInfo?.body" class="grid gap-2">
-                  <Label>{{ t('updateNotes') }}</Label>
+                <div v-if="updateInfo?.body" class="flex min-h-0 flex-col gap-2">
+                  <Label id="update-notes-title">{{ t('updateNotes') }}</Label>
                   <div
-                    class="max-h-36 overflow-auto whitespace-pre-wrap rounded-md border bg-muted/20 px-3 py-2 text-sm"
+                    role="region"
+                    aria-labelledby="update-notes-title"
+                    tabindex="0"
+                    class="overflow-y-auto overscroll-contain wrap-anywhere whitespace-pre-wrap rounded-md border bg-muted/20 px-3 py-2 text-sm"
                   >
                     {{ updateInfo.body }}
                   </div>
@@ -1815,8 +2160,8 @@ onBeforeUnmount(() => {
           </div>
         </TabsContent>
 
-        <TabsContent value="logs" class="mt-2">
-          <Card data-tour="task-history">
+        <TabsContent value="logs" class="flex min-h-0 flex-col">
+          <Card data-tour="task-history" class="min-h-0 flex-1">
             <CardHeader class="flex flex-row items-center justify-between pb-3">
               <CardTitle class="text-base"> {{ t('printTasks') }} </CardTitle>
               <div class="flex items-center gap-2">
@@ -1824,7 +2169,7 @@ onBeforeUnmount(() => {
                   variant="outline"
                   size="sm"
                   :disabled="loadingTaskHistory || clearingTaskHistory"
-                  @click="refreshTaskHistory"
+                  @click="refreshTaskHistory()"
                 >
                   <RefreshCw class="size-4" :class="{ 'animate-spin': loadingTaskHistory }" />
                   {{ t('refresh') }}
@@ -1840,16 +2185,20 @@ onBeforeUnmount(() => {
                 </Button>
               </div>
             </CardHeader>
-            <CardContent class="grid gap-4 xl:grid-cols-[minmax(0,1.45fr)_minmax(320px,0.8fr)]">
-              <ScrollArea class="h-[420px] rounded-md border">
-                <Table>
+            <CardContent class="flex min-h-0 flex-1 flex-col">
+              <div
+                ref="taskList"
+                class="pb-tasks min-h-0 overflow-auto rounded-md border bg-background"
+                @scroll.passive="onTaskScroll"
+              >
+                <Table class="table-fixed">
                   <TableHeader>
                     <TableRow>
-                      <TableHead class="w-[170px]"> {{ t('time') }} </TableHead>
-                      <TableHead class="w-[145px]"> {{ t('status') }} </TableHead>
-                      <TableHead class="w-[80px]"> {{ t('source') }} </TableHead>
-                      <TableHead class="w-[150px]"> Job </TableHead>
-                      <TableHead class="w-[150px]"> {{ t('printer') }} </TableHead>
+                      <TableHead class="w-[15%]"> {{ t('time') }} </TableHead>
+                      <TableHead class="w-[20%]"> {{ t('status') }} </TableHead>
+                      <TableHead class="w-[9%]"> {{ t('source') }} </TableHead>
+                      <TableHead class="w-[14%]">{{ t('jobId') }}</TableHead>
+                      <TableHead class="w-[17%]"> {{ t('printer') }} </TableHead>
                       <TableHead> {{ t('message') }} </TableHead>
                     </TableRow>
                   </TableHeader>
@@ -1860,16 +2209,28 @@ onBeforeUnmount(() => {
                     <TableRow
                       v-for="entry in taskHistory"
                       v-else
-                      :key="taskKey(entry)"
+                      :key="entry.row_key"
+                      :data-task-key="entry.row_key"
                       class="cursor-pointer"
-                      :class="{ 'bg-muted/60': selectedTaskJobId === taskKey(entry) }"
-                      @click="selectTask(taskKey(entry))"
+                      tabindex="0"
+                      aria-haspopup="dialog"
+                      @keydown.enter.prevent="selectTask(entry.row_key)"
+                      @keydown.space.prevent="selectTask(entry.row_key)"
+                      :class="{ 'bg-muted/60': selectedTaskJobId === entry.row_key }"
+                      @click="selectTask(entry.row_key)"
                     >
                       <TableCell class="whitespace-nowrap text-muted-foreground">
                         {{ formatDateTime(entry.updated_at) }}
                       </TableCell>
                       <TableCell>
-                        <Badge variant="outline">
+                        <Badge
+                          variant="outline"
+                          :data-status="entry.tracking?.status ?? entry.current_status"
+                        >
+                          <component
+                            :is="taskStatusIcon(entry.tracking?.status ?? entry.current_status)"
+                            aria-hidden="true"
+                          />
                           {{
                             entry.tracking
                               ? t('monitor.' + entry.tracking.status)
@@ -1880,138 +2241,213 @@ onBeforeUnmount(() => {
                       <TableCell class="whitespace-nowrap text-muted-foreground">
                         {{ taskSourceLabel(entry.source) }}
                       </TableCell>
-                      <TableCell class="max-w-[150px] truncate font-mono text-xs">
-                        {{ entry.job_id }}
+                      <TableCell class="font-mono text-xs" :title="entry.job_id">
+                        <span class="flex whitespace-nowrap" dir="ltr">
+                          <span
+                            v-for="(part, i) in jobParts(entry.job_id)"
+                            :key="i"
+                            :class="i === 0 ? 'truncate' : 'shrink-0'"
+                            >{{ part }}</span
+                          >
+                        </span>
                       </TableCell>
                       <TableCell class="max-w-[150px] truncate text-muted-foreground">
                         {{ entry.printer_name ?? '-' }}
                       </TableCell>
-                      <TableCell class="min-w-[180px] whitespace-normal wrap-anywhere">
-                        <TrackingSummary v-if="entry.tracking" :event="entry.tracking" /><template
-                          v-else
-                          >{{ entry.current_message ?? '-' }}</template
-                        >
+                      <TableCell class="whitespace-normal wrap-anywhere">
+                        <div class="flex items-center justify-between gap-1">
+                          <div class="min-w-0">
+                            <TrackingSummary v-if="entry.tracking" :event="entry.tracking" />
+                            <template v-else>{{ entry.current_message ?? '-' }}</template>
+                          </div>
+                          <ChevronRight
+                            aria-hidden="true"
+                            class="size-4 shrink-0 text-muted-foreground"
+                          />
+                        </div>
                       </TableCell>
                     </TableRow>
                   </TableBody>
                 </Table>
-              </ScrollArea>
+                <Button
+                  v-if="taskCursor"
+                  variant="ghost"
+                  class="w-full"
+                  :disabled="
+                    loadingTaskHistory || clearingTaskHistory || confirmingClearTaskHistory
+                  "
+                  @click="loadMoreTasks"
+                >
+                  {{ loadingTaskHistory ? t('loadingTasks') : t('loadMoreTasks') }}
+                </Button>
+              </div>
 
-              <div class="min-w-0 rounded-md border">
-                <div class="min-w-0 border-b px-3 py-2">
-                  <div class="truncate text-sm font-medium">
-                    {{ selectedTask?.job_id ?? t('taskDetails') }}
+              <DesktopDialog v-if="selectedTask" @cancel="selectedTaskJobId = null">
+                <div
+                  class="max-w-xl rounded-xl border bg-popover p-5 text-popover-foreground shadow-lg"
+                >
+                  <div class="flex items-center justify-between">
+                    <DialogTitle class="font-semibold">{{ t('taskDetails') }}</DialogTitle>
+                    <DialogClose as-child>
+                      <Button variant="ghost" size="icon-sm" :aria-label="t('closeDetails')"
+                        ><X
+                      /></Button>
+                    </DialogClose>
                   </div>
-                  <div class="mt-1 break-words text-xs text-muted-foreground">
-                    {{
-                      selectedTask
-                        ? `${selectedTask.paper_name ?? '-'} · ${selectedTask.copies ?? '-'} ${t('copiesUnit')}`
-                        : t('selectTaskHint')
-                    }}
-                  </div>
-                </div>
-                <ScrollArea class="h-[360px]">
-                  <div v-if="!selectedTaskJobId" class="px-3 py-8 text-sm text-muted-foreground">
-                    {{ t('noSelectedTask') }}
-                  </div>
-                  <div
-                    v-else-if="loadingTaskEvents"
-                    class="px-3 py-8 text-sm text-muted-foreground"
-                  >
-                    {{ t('loadingStatus') }}
-                  </div>
-                  <div v-else-if="observations.length" class="grid gap-3 p-3">
-                    <p
-                      v-for="failure in selectedTaskEvents.filter(
-                        (e) => e.status === 'failed' && e.message,
-                      )"
-                      :key="failure.id"
-                      class="break-words text-destructive"
+                  <DialogDescription class="mt-2 grid gap-1 border-b pb-3 text-sm wrap-anywhere">
+                    <span class="font-mono">{{ selectedTask.job_id }}</span>
+                    <span
+                      >{{ selectedTask.printer_name ?? '-' }} ·
+                      {{ selectedTask.paper_name ?? '-' }} · {{ selectedTask.copies ?? '-' }}
+                      {{ t('copiesUnit') }}</span
                     >
-                      {{ failure.message }}
+                    <span
+                      >{{ formatDateTime(selectedTask.updated_at) }} ·
+                      {{ taskSourceLabel(selectedTask.source) }} ·
+                      {{ taskStatusLabel(selectedTask.current_status) }}</span
+                    >
+                    <span
+                      :class="{
+                        'font-medium text-destructive': selectedTask.current_status === 'failed',
+                      }"
+                      >{{ selectedTask.current_message }}</span
+                    >
+                  </DialogDescription>
+                  <div class="wrap-anywhere">
+                    <p v-if="taskError" role="alert" class="py-3 text-sm text-destructive">
+                      {{ taskError }}
                     </p>
-                    <TrackingSummary
-                      v-for="event in observations"
-                      :key="event.event_id"
-                      :event="event"
-                    />
-                  </div>
-                  <div
-                    v-else-if="selectedTaskEvents.length === 0"
-                    class="px-3 py-8 text-sm text-muted-foreground"
-                  >
-                    {{ t('noStatusRecords') }}
-                  </div>
-                  <div v-else class="grid gap-3 p-3">
                     <div
-                      v-for="event in selectedTaskEvents"
-                      :key="event.id"
-                      class="grid min-w-0 gap-1 border-l-2 border-muted-foreground/30 pl-3"
+                      v-else-if="loadingTaskEvents"
+                      class="px-3 py-8 text-sm text-muted-foreground"
                     >
-                      <div class="flex flex-wrap items-center gap-2">
-                        <Badge variant="outline">
-                          {{ taskStatusLabel(event.status) }}
-                        </Badge>
-                        <span class="text-xs text-muted-foreground">
-                          {{ formatDateTime(event.occurred_at) }}
-                        </span>
-                      </div>
-                      <div class="break-words text-sm">
-                        {{ event.message ?? '-' }}
+                      {{ t('loadingStatus') }}
+                    </div>
+                    <div v-else-if="observations.length" class="grid gap-3 p-3">
+                      <p
+                        v-for="failure in selectedTaskEvents.filter(
+                          (e) => e.status === 'failed' && e.message,
+                        )"
+                        :key="failure.id"
+                        class="wrap-anywhere text-destructive"
+                      >
+                        {{ failure.message }}
+                      </p>
+                      <TrackingSummary
+                        v-for="event in observations"
+                        :key="event.event_id"
+                        :event="event"
+                      />
+                    </div>
+                    <div
+                      v-else-if="selectedTaskEvents.length === 0"
+                      class="px-3 py-8 text-sm text-muted-foreground"
+                    >
+                      {{ t('noStatusRecords') }}
+                    </div>
+                    <div v-else class="grid gap-3 p-3">
+                      <div
+                        v-for="event in selectedTaskEvents"
+                        :key="event.id"
+                        class="grid min-w-0 grid-cols-1 gap-1 border-l-2 border-muted-foreground/30 pl-3"
+                      >
+                        <div class="flex flex-wrap items-center gap-2">
+                          <Badge variant="outline">
+                            {{ taskStatusLabel(event.status) }}
+                          </Badge>
+                          <span class="text-xs text-muted-foreground">
+                            {{ formatDateTime(event.occurred_at) }}
+                          </span>
+                        </div>
+                        <div class="wrap-anywhere text-sm">
+                          {{ event.message ?? '-' }}
+                        </div>
                       </div>
                     </div>
                   </div>
-                </ScrollArea>
-              </div>
+                </div>
+              </DesktopDialog>
             </CardContent>
           </Card>
         </TabsContent>
-      </Tabs>
+      </template>
 
-      <div
+      <DesktopDialog
         v-if="showExportDialog"
-        class="fixed inset-0 z-50 grid place-items-center bg-background/80 p-4 backdrop-blur-sm"
+        :busy="exportingConfig"
+        @cancel="showExportDialog = false"
       >
-        <Card class="w-full max-w-lg">
-          <CardHeader class="pb-3">
-            <CardTitle class="text-base">{{ t('exportConfig') }}</CardTitle>
+        <Card class="max-w-lg gap-4">
+          <CardHeader>
+            <DialogTitle class="text-base font-semibold">{{ t('exportConfig') }}</DialogTitle>
           </CardHeader>
           <CardContent class="grid gap-4">
-            <div class="grid gap-3">
-              <label class="flex items-center gap-2 text-sm">
-                <input v-model="exportOptions.service_port" type="checkbox" />
-                {{ t('localPort') }}
-              </label>
-              <label class="flex items-center gap-2 text-sm">
-                <input v-model="exportOptions.allowed_origins" type="checkbox" />
-                {{ t('websiteWhitelist') }}
-              </label>
-              <label class="flex items-center gap-2 text-sm">
-                <input v-model="exportOptions.allowed_ips" type="checkbox" />
-                {{ t('ipWhitelist') }}
-              </label>
-              <label class="flex items-center gap-2 text-sm">
-                <input v-model="exportOptions.remote_enabled" type="checkbox" />
-                {{ t('remoteTaskSwitch') }}
-              </label>
-              <label class="flex items-center gap-2 text-sm">
-                <input v-model="exportOptions.remote_endpoint_url" type="checkbox" />
-                {{ t('remoteTaskUrl') }}
-              </label>
+            <div class="grid gap-4 sm:grid-cols-2">
+              <fieldset class="grid content-start gap-3">
+                <legend class="mb-3 text-sm font-semibold">{{ t('exportLocal') }}</legend>
+                <label class="flex items-center gap-2 text-sm">
+                  <input v-model="exportOptions.service_port" type="checkbox" />
+                  {{ t('localPort') }}
+                </label>
+                <label class="flex items-center gap-2 text-sm">
+                  <input v-model="exportOptions.allowed_origins" type="checkbox" />
+                  {{ t('websiteWhitelist') }}
+                </label>
+                <label class="flex items-center gap-2 text-sm">
+                  <input v-model="exportOptions.allowed_ips" type="checkbox" />
+                  {{ t('ipWhitelist') }}
+                </label>
+                <label class="flex items-center gap-2 text-sm">
+                  <input v-model="exportOptions.heartbeat" type="checkbox" />{{ t('hb.title') }}
+                </label>
+              </fieldset>
+              <fieldset class="grid content-start gap-3">
+                <legend class="mb-3 text-sm font-semibold">{{ t('remoteTasks') }}</legend>
+                <label class="flex items-center gap-2 text-sm">
+                  <input v-model="exportOptions.remote_enabled" type="checkbox" />
+                  {{ t('remoteTaskSwitch') }}
+                </label>
+                <label class="flex items-center gap-2 text-sm">
+                  <input v-model="exportOptions.remote_endpoint_url" type="checkbox" />
+                  {{ t('remoteTaskUrl') }}
+                </label>
+                <label class="flex items-center gap-2 text-sm">
+                  <input v-model="exportOptions.remote_poll_interval_seconds" type="checkbox" />
+                  {{ t('pollInterval') }}
+                </label>
+                <label class="flex items-center gap-2 text-sm">
+                  <input v-model="exportOptions.remote_max_report_retries" type="checkbox" />
+                  {{ t('reportRetries') }}
+                </label>
+              </fieldset>
+            </div>
+            <fieldset
+              class="grid gap-2 rounded-lg bg-muted/60 p-3"
+              aria-labelledby="export-credentials"
+            >
+              <h3 id="export-credentials" class="text-sm font-semibold">{{ t('credentials') }}</h3>
+              <p class="text-sm text-muted-foreground" role="status">
+                {{
+                  selectedTokenCount
+                    ? t('exportSensitive', { count: selectedTokenCount })
+                    : t('exportNoTokens')
+                }}
+              </p>
               <label class="flex items-center gap-2 text-sm">
                 <input v-model="exportOptions.remote_bearer_token" type="checkbox" />
                 {{ t('remoteTaskAuthorizationToken') }}
               </label>
-              <label class="flex items-center gap-2 text-sm">
-                <input v-model="exportOptions.remote_poll_interval_seconds" type="checkbox" />
-                {{ t('pollInterval') }}
+              <label
+                class="flex items-center gap-2 text-sm"
+                :class="{ 'text-muted-foreground': !exportOptions.heartbeat }"
+              >
+                <input
+                  v-model="exportOptions.heartbeat_token"
+                  :disabled="!exportOptions.heartbeat"
+                  type="checkbox"
+                />{{ t('hb.token') }}
               </label>
-              <label class="flex items-center gap-2 text-sm">
-                <input v-model="exportOptions.remote_max_report_retries" type="checkbox" />
-                {{ t('reportRetries') }}
-              </label>
-            </div>
-
+            </fieldset>
             <div class="grid gap-2">
               <Label for="export-password">{{ t('password') }}</Label>
               <Input id="export-password" v-model="exportPassword" type="password" />
@@ -2045,107 +2481,143 @@ onBeforeUnmount(() => {
             </div>
           </CardContent>
         </Card>
-      </div>
+      </DesktopDialog>
 
-      <div
+      <DesktopDialog
         v-if="showImportDialog"
-        class="fixed inset-0 z-50 grid place-items-center bg-background/80 p-4 backdrop-blur-sm"
+        :busy="previewingConfigImport || importingConfig"
+        @cancel="showImportDialog = false"
       >
-        <div class="flex max-h-full w-full items-center justify-center">
-          <Card class="flex max-h-[calc(100vh-2rem)] w-full max-w-xl flex-col">
-            <CardHeader class="shrink-0 pb-3">
-              <CardTitle class="text-base">{{ t('importConfig') }}</CardTitle>
-            </CardHeader>
-            <CardContent class="flex min-h-0 flex-1 flex-col gap-4">
-              <div class="grid gap-2">
-                <Label for="import-path">{{ t('configFile') }}</Label>
-                <div class="flex gap-2">
-                  <Input
-                    id="import-path"
-                    class="min-w-0 flex-1"
-                    :model-value="importPath"
-                    readonly
-                  />
-                  <Button
-                    variant="outline"
-                    :disabled="previewingConfigImport"
-                    @click="chooseImportFile"
-                  >
-                    {{ t('choose') }}
-                  </Button>
-                </div>
+        <Card class="max-w-xl">
+          <CardHeader class="shrink-0 pb-3">
+            <DialogTitle class="text-base font-semibold">{{ t('importConfig') }}</DialogTitle>
+          </CardHeader>
+          <CardContent class="flex min-h-0 flex-1 flex-col gap-4">
+            <div class="grid gap-2">
+              <Label for="import-path">{{ t('configFile') }}</Label>
+              <div class="flex gap-2">
+                <Input id="import-path" class="min-w-0 flex-1" :model-value="importPath" readonly />
+                <Button
+                  variant="outline"
+                  :disabled="previewingConfigImport"
+                  @click="chooseImportFile"
+                >
+                  {{ t('choose') }}
+                </Button>
               </div>
+            </div>
 
-              <div class="grid gap-2">
-                <Label for="import-password">{{ t('password') }}</Label>
-                <Input
-                  id="import-password"
-                  v-model="importPassword"
-                  type="password"
-                  @update:model-value="resetImportPreview"
-                />
+            <div class="grid gap-2">
+              <Label for="import-password">{{ t('password') }}</Label>
+              <Input
+                id="import-password"
+                v-model="importPassword"
+                type="password"
+                @update:model-value="resetImportPreview"
+              />
+            </div>
+
+            <Alert v-if="importErrorMessage" variant="error">
+              <AlertDescription class="min-w-0 wrap-anywhere">
+                {{ importErrorMessage }}
+              </AlertDescription>
+            </Alert>
+
+            <div
+              v-if="importPreview"
+              class="flex min-h-0 flex-col gap-2 rounded-md border bg-muted/20 p-3"
+            >
+              <div class="shrink-0 text-sm font-medium">{{ t('importChanges') }}</div>
+              <div v-if="importPreview.items.length === 0" class="text-sm text-muted-foreground">
+                {{ t('noImportChanges') }}
               </div>
-
-              <Alert v-if="importErrorMessage" variant="error">
-                <AlertDescription class="min-w-0 break-words">
-                  {{ importErrorMessage }}
-                </AlertDescription>
-              </Alert>
-
-              <div
-                v-if="importPreview"
-                class="flex min-h-0 flex-col gap-2 rounded-md border bg-muted/20 p-3"
-              >
-                <div class="shrink-0 text-sm font-medium">{{ t('importChanges') }}</div>
-                <div v-if="importPreview.items.length === 0" class="text-sm text-muted-foreground">
-                  {{ t('noImportChanges') }}
-                </div>
-                <div v-else class="grid max-h-[35vh] min-h-0 gap-2 overflow-y-auto pr-1">
-                  <div
-                    v-for="item in importPreview.items"
-                    :key="item.key"
-                    class="grid gap-1 text-sm"
-                  >
-                    <div class="font-medium">{{ item.label }}</div>
-                    <div class="break-words text-muted-foreground">
-                      {{ item.current }} -> {{ item.next }}
-                    </div>
+              <div v-else class="grid max-h-[35vh] min-h-0 gap-2 overflow-y-auto pr-1">
+                <div v-for="item in importPreview.items" :key="item.key" class="grid gap-1 text-sm">
+                  <div class="font-medium">{{ item.label }}</div>
+                  <div class="wrap-anywhere text-muted-foreground">
+                    {{ item.current }} -> {{ item.next }}
                   </div>
                 </div>
               </div>
+            </div>
 
-              <div class="flex shrink-0 flex-wrap justify-end gap-2">
-                <Button
-                  variant="outline"
-                  :disabled="previewingConfigImport || importingConfig"
-                  @click="showImportDialog = false"
-                >
-                  {{ t('cancel') }}
-                </Button>
-                <Button
-                  variant="outline"
-                  :disabled="!importPath || previewingConfigImport || importingConfig"
-                  @click="handlePreviewConfigImport"
-                >
-                  {{ previewingConfigImport ? t('previewing') : t('preview') }}
-                </Button>
-                <Button
-                  :disabled="
-                    !importPreview ||
-                    importPreview.items.length === 0 ||
-                    previewingConfigImport ||
-                    importingConfig
-                  "
-                  @click="handleImportConfig"
-                >
-                  {{ importingConfig ? t('importing') : t('confirmImport') }}
-                </Button>
-              </div>
-            </CardContent>
-          </Card>
+            <div class="flex shrink-0 flex-wrap justify-end gap-2">
+              <Button
+                variant="outline"
+                :disabled="previewingConfigImport || importingConfig"
+                @click="showImportDialog = false"
+              >
+                {{ t('cancel') }}
+              </Button>
+              <Button
+                variant="outline"
+                :disabled="!importPath || previewingConfigImport || importingConfig"
+                @click="handlePreviewConfigImport"
+              >
+                {{ previewingConfigImport ? t('previewing') : t('preview') }}
+              </Button>
+              <Button
+                :disabled="
+                  !importPreview ||
+                  importPreview.items.length === 0 ||
+                  previewingConfigImport ||
+                  importingConfig
+                "
+                @click="handleImportConfig"
+              >
+                {{ importingConfig ? t('importing') : t('confirmImport') }}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      </DesktopDialog>
+    </div>
+    <StatusDoctorSheet
+      ref="doctor"
+      v-model:open="doctorOpen"
+      @status-change="doctorNeedsAttention = $event"
+    />
+    <Teleport to="body">
+      <p
+        v-if="closeBlocked"
+        role="alert"
+        class="fixed top-4 left-1/2 z-[1000000012] -translate-x-1/2 rounded-lg border bg-popover px-4 py-2 text-sm text-popover-foreground shadow-lg"
+      >
+        {{ t('closeBusy') }}
+      </p>
+    </Teleport>
+    <DesktopDialog
+      v-if="closeDialog"
+      confirmation
+      :busy="busy || closing"
+      @cancel="answerClose(false)"
+    >
+      <div
+        class="grid max-w-[30rem] gap-4 rounded-xl border bg-popover p-5 text-popover-foreground shadow-lg"
+      >
+        <DialogTitle class="font-semibold">{{ t('unsavedChanges') }}</DialogTitle>
+        <DialogDescription class="text-sm text-muted-foreground">{{
+          t('closePrompt')
+        }}</DialogDescription>
+        <p v-if="closeError" role="alert" class="text-sm wrap-anywhere text-destructive">
+          {{ closeError }}
+        </p>
+        <div class="flex flex-wrap justify-end gap-2">
+          <Button variant="outline" :disabled="busy || closing" @click="answerClose(false)">{{
+            t('cancel')
+          }}</Button>
+          <Button
+            variant="ghost"
+            class="text-destructive"
+            :disabled="busy || closing"
+            @click="answerClose(true)"
+            >{{ t('discard') }}</Button
+          >
+          <Button :disabled="busy || closing" @click="saveAndClose">{{
+            saving ? t('saving') : t('saveClose')
+          }}</Button>
         </div>
       </div>
-    </div>
-    <StatusDoctorSheet v-model:open="doctorOpen" @status-change="doctorNeedsAttention = $event" />
-  </main>
+    </DesktopDialog>
+  </Tabs>
 </template>
