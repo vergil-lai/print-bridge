@@ -68,7 +68,7 @@ pub(super) fn submit(
     options: &PrintOptions,
     ctx: &print_bridge_core::tracking::SubmitContext<'_>,
 ) -> PrintResult<PrintSubmission> {
-    let operation = uuid::Uuid::new_v4().to_string();
+    let operation = uuid::Uuid::now_v7().to_string();
     let mut trace =
         |stage: &str, details: Value| record(&operation, &options.printer_name, stage, details);
     trace(

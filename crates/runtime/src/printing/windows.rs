@@ -254,7 +254,7 @@ fn open_printer(printer_name: &str) -> PrintResult<Printer> {
 
 /// 枚举已验证的表单并生成桌面选择器使用的唯一 ID。
 fn read_driver_papers(printer_name: &str) -> PrintResult<Vec<PaperInfo>> {
-    let operation = uuid::Uuid::new_v4().to_string();
+    let operation = uuid::Uuid::now_v7().to_string();
     record(&operation, printer_name, "enumeration_started", json!({}));
     let result = open_printer(printer_name).and_then(|printer| {
         read_validated_papers(

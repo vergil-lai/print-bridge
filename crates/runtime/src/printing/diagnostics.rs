@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn keeps_failure_evidence_and_continues_after_one_printer_fails() {
-        let operation = uuid::Uuid::new_v4().to_string();
+        let operation = uuid::Uuid::now_v7().to_string();
         record(
             &operation,
             "broken",

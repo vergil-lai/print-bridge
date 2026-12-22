@@ -333,6 +333,12 @@ async fn remote_delivery_rejection_is_isolated_and_does_not_cross_endpoints() {
     report(&s, &client).await.unwrap();
     let first = rx.try_recv().unwrap();
     assert_eq!(first["event"], "job_status");
+    assert_eq!(
+        Uuid::parse_str(first["event_id"].as_str().unwrap())
+            .unwrap()
+            .get_version_num(),
+        7
+    );
     assert_eq!(first["seq"], 1);
     let retained = h.pending_details(&target, now() + 4000).unwrap();
     assert_eq!(retained[0].0, first["event_id"]);

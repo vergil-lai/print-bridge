@@ -129,7 +129,7 @@ fn temp_download_path() -> PathBuf {
 
     std::env::temp_dir().join(format!(
         "print-bridge-download-{timestamp}-{}.tmp",
-        Uuid::new_v4()
+        Uuid::now_v7()
     ))
 }
 

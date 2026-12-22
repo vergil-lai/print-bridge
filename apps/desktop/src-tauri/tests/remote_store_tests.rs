@@ -37,7 +37,12 @@ fn status_event_gets_uuid_and_is_unique_by_job_and_status() {
     let inserted = store.insert_status_event(&event).unwrap().unwrap();
     let duplicate = store.insert_status_event(&event).unwrap();
 
-    assert!(uuid::Uuid::parse_str(&inserted.event_id).is_ok());
+    assert_eq!(
+        uuid::Uuid::parse_str(&inserted.event_id)
+            .unwrap()
+            .get_version_num(),
+        7
+    );
     assert_eq!(inserted.delivery_state, RemoteDeliveryState::Pending);
     assert!(duplicate.is_none());
 }

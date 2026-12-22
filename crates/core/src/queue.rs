@@ -44,7 +44,7 @@ impl QueueState {
     /// 检查任务 ID 是否重复后接收单个任务。
     pub fn accept_job(&mut self, request_id: String, job: PrintJobInput) -> Result<(), QueueError> {
         self.accept_queued_job(QueuedJob {
-            attempt_id: uuid::Uuid::new_v4().to_string(),
+            attempt_id: uuid::Uuid::now_v7().to_string(),
             request_id,
             batch_id: None,
             job,
@@ -64,7 +64,7 @@ impl QueueState {
         device_id: Option<&str>,
     ) -> Result<(), QueueError> {
         self.accept_queued_job(QueuedJob {
-            attempt_id: uuid::Uuid::new_v4().to_string(),
+            attempt_id: uuid::Uuid::now_v7().to_string(),
             request_id,
             batch_id: None,
             job,
@@ -107,7 +107,7 @@ impl QueueState {
     ) -> Result<(), QueueError> {
         let job_html_local_origin = html_local_origin_for_job(&job, &html_local_origin);
         self.accept_queued_job(QueuedJob {
-            attempt_id: uuid::Uuid::new_v4().to_string(),
+            attempt_id: uuid::Uuid::now_v7().to_string(),
             request_id,
             batch_id: None,
             job,
@@ -178,7 +178,7 @@ impl QueueState {
                 .insert((target.to_owned(), job.job_id.clone()));
             let job_html_local_origin = html_local_origin_for_job(&job, &html_local_origin);
             self.pending.push_back(QueuedJob {
-                attempt_id: uuid::Uuid::new_v4().to_string(),
+                attempt_id: uuid::Uuid::now_v7().to_string(),
                 request_id: request_id.clone(),
                 batch_id: Some(batch_id.clone()),
                 job,

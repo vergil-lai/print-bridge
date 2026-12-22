@@ -122,7 +122,7 @@ pub(crate) async fn probe(link: &Link) -> Result<PrinterSnapshot> {
     {
         url.set_port(Some(631)).map_err(|_| "invalid_endpoint")?
     }
-    let id = (uuid::Uuid::new_v4().as_u128() as u32 & 0x7fffffff).max(1);
+    let id = (uuid::Uuid::now_v7().as_u128() as u32 & 0x7fffffff).max(1);
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

@@ -73,6 +73,6 @@ async fn print_calibration_page_inner(
 fn calibration_temp_path() -> PathBuf {
     std::env::temp_dir().join(format!(
         "print-bridge-calibration-{}.pdf",
-        uuid::Uuid::new_v4()
+        uuid::Uuid::now_v7()
     ))
 }

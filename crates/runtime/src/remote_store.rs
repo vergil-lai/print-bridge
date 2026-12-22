@@ -130,7 +130,7 @@ impl RemoteStore {
         event: &NewRemoteStatusEvent<'_>,
         target: &str,
     ) -> rusqlite::Result<Option<RemoteStatusEvent>> {
-        let event_id = Uuid::new_v4().to_string();
+        let event_id = Uuid::now_v7().to_string();
         let conn = self.conn.lock().expect("remote store mutex poisoned");
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO remote_status_events (

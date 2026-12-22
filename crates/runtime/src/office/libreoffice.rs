@@ -297,7 +297,7 @@ mod tests {
     fn test_root(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "print-bridge-libreoffice-{name}-{}",
-            uuid::Uuid::new_v4()
+            uuid::Uuid::now_v7()
         ))
     }
 

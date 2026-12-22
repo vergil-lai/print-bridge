@@ -162,7 +162,7 @@ impl FilteringProxy {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let inline = inline_html.map(|body| {
-            let authority = format!("{}.printbridge.invalid", Uuid::new_v4().simple());
+            let authority = format!("{}.printbridge.invalid", Uuid::now_v7().simple());
             InlineRoute { authority, body }
         });
         let inline_url = inline

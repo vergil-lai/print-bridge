@@ -233,7 +233,7 @@ fn lp_receipt(
 }
 
 fn temp_raw_path() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("print-bridge-raw-{}.bin", uuid::Uuid::new_v4()))
+    std::env::temp_dir().join(format!("print-bridge-raw-{}.bin", uuid::Uuid::now_v7()))
 }
 
 fn write_raw_temp_file(path: &Path, data: &[u8]) -> PrintResult<()> {

@@ -142,6 +142,12 @@ fn batch_jobs_pop_in_fifo_order_with_request_and_batch_ids() {
         .unwrap();
 
     let first = queue.pop_next().unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(&first.attempt_id)
+            .unwrap()
+            .get_version_num(),
+        7
+    );
     assert_eq!(first.request_id, "request-1");
     assert_eq!(first.batch_id.as_deref(), Some("batch-1"));
     assert_eq!(first.job.job_id, "job-1");

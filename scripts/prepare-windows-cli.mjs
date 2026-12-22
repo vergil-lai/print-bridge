@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { copyFileSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,7 +54,7 @@ export function prepareWindowsCli(target, repositoryRoot = root, runCargo = spaw
   if (result.status !== 0) return result.status ?? 1;
 
   const source = resolve(repositoryRoot, 'target', target, 'release', 'print-bridge-desktop-cli.exe');
-  const temporary = `${destination}.${randomUUID()}.tmp`;
+  const temporary = `${destination}.${randomBytes(16).toString('hex')}.tmp`;
   try {
     copyFileSync(source, temporary);
     renameSync(temporary, destination);

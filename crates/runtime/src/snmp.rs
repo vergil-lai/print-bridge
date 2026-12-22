@@ -77,7 +77,7 @@ pub(crate) fn probe(
         addr,
         community.as_bytes(),
         Some(Duration::from_millis(750)),
-        uuid::Uuid::new_v4().as_u128() as i32,
+        uuid::Uuid::now_v7().as_u128() as i32,
     )
     .map_err(|_| "transport")?;
     let mut s = snapshot("", Source::Snmp);

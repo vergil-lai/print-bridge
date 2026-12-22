@@ -261,7 +261,12 @@ async fn shared_configuration_commands_update_the_expected_fields() {
     assert_eq!(config.service.port, 17521);
     assert_eq!(config.security.allowed_ips, ["127.0.0.1", "192.168.8.0/24"]);
     assert_eq!(config.remote.max_report_retries, 7);
-    assert!(uuid::Uuid::parse_str(config.remote.device_id.as_deref().unwrap()).is_ok());
+    assert_eq!(
+        uuid::Uuid::parse_str(config.remote.device_id.as_deref().unwrap())
+            .unwrap()
+            .get_version_num(),
+        7
+    );
 }
 
 #[tokio::test]

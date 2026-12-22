@@ -865,7 +865,7 @@ async fn remote(args: RemoteArgs, service: &CommandService) -> Result<String, Co
             config.remote.max_report_retries = retries;
         }
         Some(RemoteCommand::GenerateDeviceId) => {
-            config.remote.device_id = Some(uuid::Uuid::new_v4().to_string());
+            config.remote.device_id = Some(uuid::Uuid::now_v7().to_string());
         }
     }
     save_config(service, config).await?;

@@ -186,7 +186,7 @@ impl<'a> ConnectionTestBody<'a> {
     fn new(config: &'a RemoteConfig) -> Self {
         Self {
             event: "connection_test",
-            event_id: Uuid::new_v4().to_string(),
+            event_id: Uuid::now_v7().to_string(),
             status: "test",
             device_id: configured_value(config.device_id.as_deref()),
             device_name: configured_value(config.device_name.as_deref()),

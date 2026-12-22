@@ -62,7 +62,7 @@ X-PrintBridge-Device-Name: <device_name>    （如已配置）
 }
 ```
 
-`event_id` 是本地生成的 UUID v4 并持久化到 SQLite——服务器可将其用作幂等键。
+`event_id` 是本地生成的 UUID v7 并持久化到 SQLite——服务器可将其用作幂等键。
 
 ## 状态映射
 
@@ -107,7 +107,7 @@ PrintBridge 仅报告三种远程状态：
 
 | 列 | 用途 |
 |------|------|
-| `event_id`（主键） | UUID v4，幂等键 |
+| `event_id`（主键） | UUID v7，幂等键 |
 | `job_id`、`status`、`message` | 要报告的状态 |
 | `delivery_state` | `pending` / `delivered` / `abandoned` |
 | `retry_count` | 失败时递增 |

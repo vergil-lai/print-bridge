@@ -261,7 +261,7 @@ async fn print_html_job(
         _ => return Err(ProcessJobError::UnsupportedFormat),
     };
     let output_path =
-        std::env::temp_dir().join(format!("print-bridge-html-{}.pdf", Uuid::new_v4()));
+        std::env::temp_dir().join(format!("print-bridge-html-{}.pdf", Uuid::now_v7()));
     let request = HtmlRenderRequest {
         source,
         allowed_loopback_origin: queued_job
@@ -1172,7 +1172,7 @@ mod worker_tests {
         )
         .with_remote_store(store);
         let queued = QueuedJob {
-            attempt_id: uuid::Uuid::new_v4().to_string(),
+            attempt_id: uuid::Uuid::now_v7().to_string(),
             request_id: "REQ-001".to_string(),
             batch_id: None,
             job: job_with(
@@ -1598,7 +1598,7 @@ mod worker_tests {
 
     fn queued_job(job: PrintJobInput) -> QueuedJob {
         QueuedJob {
-            attempt_id: uuid::Uuid::new_v4().to_string(),
+            attempt_id: uuid::Uuid::now_v7().to_string(),
             request_id: "request-1".to_string(),
             batch_id: None,
             job,

@@ -104,7 +104,7 @@ where
 {
     let request = CommandRequest {
         protocol_version: IPC_PROTOCOL_VERSION,
-        request_id: Uuid::new_v4(),
+        request_id: Uuid::now_v7(),
         command,
     };
     let payload = serde_json::to_vec(&request)

@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn cli_data_dir_uses_data_dir_override() {
         let _lock = test_lock();
-        let data_dir = std::env::temp_dir().join(format!("print-bridge-data-{}", Uuid::new_v4()));
+        let data_dir = std::env::temp_dir().join(format!("print-bridge-data-{}", Uuid::now_v7()));
         let _data_guard = set_env(DATA_DIR_OVERRIDE_ENV, &data_dir);
         let _config_guard = clear_env(CONFIG_PATH_OVERRIDE_ENV);
 
@@ -379,9 +379,9 @@ mod tests {
     #[test]
     fn cli_config_path_prefers_config_path_override() {
         let _lock = test_lock();
-        let data_dir = std::env::temp_dir().join(format!("print-bridge-data-{}", Uuid::new_v4()));
+        let data_dir = std::env::temp_dir().join(format!("print-bridge-data-{}", Uuid::now_v7()));
         let config_path =
-            std::env::temp_dir().join(format!("print-bridge-{}.json", Uuid::new_v4()));
+            std::env::temp_dir().join(format!("print-bridge-{}.json", Uuid::now_v7()));
         let _data_guard = set_env(DATA_DIR_OVERRIDE_ENV, &data_dir);
         let _config_guard = set_env(CONFIG_PATH_OVERRIDE_ENV, &config_path);
 

@@ -128,7 +128,7 @@ impl Attempt {
     fn emit(&mut self, s: &AgentState) {
         let e = &mut self.event;
         e.seq += 1;
-        e.event_id = Uuid::new_v4().to_string();
+        e.event_id = Uuid::now_v7().to_string();
         e.occurred_at = crate::printing::submitted_at_rfc3339();
         if !e.stale {
             e.observed_at = e.occurred_at.clone();
