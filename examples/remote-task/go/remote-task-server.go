@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
 )
 
 const (
-	port     = "18080"
 	token    = "dev-token"
 	pdfURL   = "https://raw.githubusercontent.com/vergil-lai/print-bridge-jssdk/main/examples/assets/printbridge-a4-sample.pdf"
 	imageURL = "https://raw.githubusercontent.com/vergil-lai/print-bridge-jssdk/main/examples/assets/printbridge-a4-sample.jpg"
@@ -32,6 +32,11 @@ func main() {
 
 	http.HandleFunc("/print-task", server.handlePrintTask)
 
+	http.HandleFunc("/heartbeat", server.handlePrintTask)
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "18080"
+	}
 	address := "127.0.0.1:" + port
 	log.Printf("Remote task example listening on http://%s/print-task", address)
 	log.Fatal(http.ListenAndServe(address, nil))
@@ -40,12 +45,20 @@ func main() {
 type remoteTaskServer struct{}
 
 func (server *remoteTaskServer) handlePrintTask(writer http.ResponseWriter, request *http.Request) {
-	if request.Header.Get("Authorization") != "Bearer "+token {
+	expected := token
+	if request.URL.Path == "/heartbeat" {
+		expected = "monitor-token"
+	}
+	if request.Header.Get("Authorization") != "Bearer "+expected {
 		writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
 
-	if request.Header.Get("X-PrintBridge-Test") == "true" {
+	if request.URL.Path == "/heartbeat" && request.Method != http.MethodPost {
+		writer.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if request.Method != http.MethodPost && request.Header.Get("X-PrintBridge-Test") == "true" {
 		handleConnectionTest(writer, request)
 		return
 	}
@@ -89,6 +102,30 @@ func (server *remoteTaskServer) handleStatusReport(writer http.ResponseWriter, r
 		return
 	}
 
+	test := request.Header.Get("X-PrintBridge-Test") == "true"
+	if request.URL.Path == "/heartbeat" || report["event"] == "heartbeat" {
+		id := os.Getenv("DEVICE_ID")
+		if id == "" {
+			id = "warehouse-01"
+		}
+		seq, ok := report["seq"].(float64)
+		event, _ := report["event_id"].(string)
+		session, _ := report["session_id"].(string)
+		if report["event"] != "heartbeat" || report["schema_version"] != float64(1) || report["device_id"] != id || request.Header.Get("X-PrintBridge-Device-Id") != id || event == "" || session == "" || !ok || seq != float64(int64(seq)) || seq < 0 || (!test && seq == 0) {
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// Only production events belong in storage. See the PHP transaction example.
+		if !test {
+			log.Printf("heartbeat received for %s", id)
+		}
+		writer.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if test {
+		writer.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if report["event"] == "job_status" {
 		log.Printf("attempt=%v event=%v seq=%v status=%v", report["attempt_id"], report["event_id"], report["seq"], report["status"])
 	} else {

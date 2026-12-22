@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 
-const port = 18080;
+const port = Number(process.env.PORT || 18080);
 const token = 'dev-token';
 const fileUrl =
   'https://raw.githubusercontent.com/vergil-lai/print-bridge-jssdk/main/examples/assets/printbridge-a4-sample.pdf';
@@ -10,17 +10,23 @@ const seen = new Set();
 const lastSeq = new Map();
 
 const server = createServer(async (request, response) => {
-  if (request.url !== '/print-task') {
+  const separate = request.url === '/heartbeat';
+  if (!separate && request.url !== '/print-task') {
     sendJson(response, 404, { error: 'not_found' });
     return;
   }
 
-  if (!isAuthorized(request)) {
+  if (!isAuthorized(request, separate ? 'monitor-token' : token)) {
     sendJson(response, 401, { error: 'unauthorized' });
     return;
   }
 
-  if (request.headers['x-printbridge-test'] === 'true') {
+  if (separate && request.method !== 'POST') {
+    sendJson(response, 405, { error: 'method_not_allowed' });
+    return;
+  }
+  const test = request.headers['x-printbridge-test'] === 'true';
+  if (test && request.method !== 'POST') {
     handleConnectionTest(request, response);
     return;
   }
@@ -38,7 +44,23 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.method === 'POST') {
-    const report = await readJson(request);
+    const report = await readJson(request).catch(() => null);
+    if (separate || report?.event === 'heartbeat') {
+      if (report?.event !== 'heartbeat' || report.schema_version !== 1 ||
+          report.device_id !== (process.env.DEVICE_ID || 'warehouse-01') ||
+          report.device_id !== request.headers['x-printbridge-device-id'] ||
+          !report.event_id || !report.session_id || !Number.isSafeInteger(report.seq) ||
+          report.seq < (test ? 0 : 1)) {
+        sendJson(response, 400, { error: 'invalid_heartbeat' });
+        return;
+      }
+      // Route validated non-test events to storage as in the PHP example.
+      if (!test) console.log('Heartbeat received', report.device_id);
+      response.writeHead(204).end();
+      return;
+    }
+    if (test) return handleConnectionTest(request, response);
+    if (!report) return sendJson(response, 400, { error: 'invalid_json' });
     if (report.event === 'job_status') {
       const { event_id, attempt_id, seq, status, reasons } = report;
       if (!event_id || !attempt_id || !Number.isSafeInteger(seq) || seq < 1) {
@@ -81,8 +103,8 @@ function handleConnectionTest(request, response) {
   sendJson(response, 405, { error: 'method_not_allowed' });
 }
 
-function isAuthorized(request) {
-  return request.headers.authorization === `Bearer ${token}`;
+function isAuthorized(request, expected) {
+  return request.headers.authorization === `Bearer ${expected}`;
 }
 
 function sendJson(response, statusCode, body) {

@@ -279,6 +279,7 @@ The export dialog can include these fields, all selected by default:
 - Local port
 - Origin allowlist
 - IP allowlist
+- Heartbeat settings and a separate token selection
 - Remote task switch
 - Remote task URL
 - Remote task Authorization Token
@@ -291,7 +292,7 @@ Export requires a password. The password may be empty; an empty password still u
 
 Import requires selecting a file and entering the password used during export. The UI shows a preview before applying the import. Only fields contained in the file are overwritten; fields not present in the file keep their current values.
 
-Authorization Token has an additional protection rule: if the token field is missing, `null`, or an empty string, the current token is preserved. Only a non-empty string overwrites the current token.
+Use `--only heartbeat` for settings and add `--only heartbeat-token` to include its credential. Import preserves local identity. Changing a URL clears the previous credential unless a replacement is provided. For an unchanged task URL, missing, null or blank task tokens keep the current token. For an unchanged separate heartbeat URL, omission preserves the token and explicit null or blank clears it.
 
 The encrypted file is a JSON envelope. The internal config payload is encrypted with Argon2id v1.3 and AES-256-GCM:
 
@@ -570,6 +571,145 @@ unknown
 cancelled
 ```
 
+## Device Heartbeat
+
+Enable **Remote → Device heartbeat** in Desktop. Upgrades leave it off. Verify that the recipient may receive workstation identity and internal device and queue names before enabling or testing. The Agent only POSTs to your configured HTTP(S) destination. Use HTTPS in production. No inbound listener, hosted service or command channel is added.
+
+This fragment enables monitoring alone. To poll as well, set the task URL, optional task token and `remote.enabled: true`. The switches are independent. Disabling heartbeat preserves task GET, status, job_status and WebSocket ping/pong. A saved task endpoint can be inherited while polling is off.
+
+```json
+{
+  "remote": {
+    "enabled": false,
+    "endpoint_url": null,
+    "bearer_token": null,
+    "device_id": "warehouse-01",
+    "device_name": "packing-station-01",
+    "heartbeat": {
+      "enabled": true,
+      "endpoint_url": "https://monitor.example.net/heartbeat",
+      "bearer_token": "token-c",
+      "interval_seconds": 30,
+      "include_printers": true,
+      "include_virtual_printers": false
+    }
+  }
+}
+```
+
+| Heartbeat URL | Credential selection |
+| --- | --- |
+| Missing, null, empty or whitespace | Use the entire task URL including its query and the task token. Ignore leftover heartbeat credentials |
+| Separate path such as `https://erp.example.com/print/heartbeat` | Only the heartbeat token, even when the explicit URL equals the task URL |
+| Another service such as `https://monitor.example.net/heartbeat` | Only the heartbeat token. Omit Authorization entirely if blank |
+
+**Use remote task endpoint** is checked by default. Uncheck it to enter a full URL. Changing destinations clears old credentials. Switching back revokes the separate token. Blank credentials on either channel omit authentication. If the task URL is missing, enter a separate heartbeat URL. Polling can stay disabled. Saving the first enabled configuration assigns a UUID to a blank ID. Custom IDs survive restarts and imports preserve local identity. A missing ID in a hand-edited file pauses heartbeat. Check with `doctor`.
+
+### Headless commands
+
+The first four commands configure and check monitoring. The remaining commands are independent alternatives. Retry only resumes a paused worker. Inheritance requires a saved task URL when monitoring is enabled.
+
+```sh
+print-bridge remote set-device-id warehouse-01
+print-bridge heartbeat test --url https://monitor.example.net/heartbeat --token-file ./monitor.token
+print-bridge heartbeat set --enabled true --interval 30 --printers true --virtual-printers false --url https://monitor.example.net/heartbeat --token-file ./monitor.token
+print-bridge heartbeat status
+
+print-bridge heartbeat retry
+print-bridge heartbeat set --clear-token
+print-bridge heartbeat set --inherit
+print-bridge heartbeat set --enabled false
+```
+
+`set` saves the supplied fields together. Supplying `--url` without `--token-file` clears the separate token. Restrict access to credential and configuration files. `test` also accepts temporary overrides. It sends one POST with `X-PrintBridge-Test: true`, a separate session, sequence 0 and a temporary UUID if needed. It never saves, starts scheduling or updates production success time. Set an authorized device ID first if required. `test-remote` retains its task GET and POST.
+
+### Wire format and inventory
+
+Requests carry `Content-Type: application/json`, `X-PrintBridge-Device-Id`, optional `X-PrintBridge-Device-Name` (UTF-8 bytes) and optional `Authorization: Bearer …`. JSON preserves the optional Unicode name. Route shared POSTs by `event` and ignore unknown fields. The local test receiver captured this body. Simulated queue Label reports paper out, Slow timed out and neither has direct device evidence.
+
+```json
+{
+  "device_id": "01a29820-0243-7783-9679-a7375a9269fe",
+  "device_name": "仓库打印工作站",
+  "event": "heartbeat",
+  "event_id": "01a29820-0255-79a3-8ea2-1c9c205a6aed",
+  "interval_seconds": 10,
+  "occurred_at": "2026-12-21T10:22:45.820602Z",
+  "printers": [
+    {
+      "device": {
+        "observed_at": null,
+        "reachability": "unknown",
+        "reasons": [],
+        "source": null,
+        "stale": false,
+        "state": "unknown"
+      },
+      "is_default": true,
+      "is_virtual": null,
+      "name": "Label",
+      "printer_id": "6afcddc4-2b8f-c310-3ada-1af84cd112ad",
+      "queue": {
+        "accepting_jobs": true,
+        "observed_at": "2026-12-21T10:22:44.319759Z",
+        "queued_jobs": null,
+        "reasons": [
+          "paper_out"
+        ],
+        "source": "cups",
+        "stale": false,
+        "state": "unknown"
+      }
+    },
+    {
+      "device": {
+        "observed_at": null,
+        "reachability": "unknown",
+        "reasons": [],
+        "source": null,
+        "stale": false,
+        "state": "unknown"
+      },
+      "is_default": false,
+      "is_virtual": null,
+      "name": "Slow",
+      "printer_id": "056d10c7-1b62-07b2-d6ed-4f83f32e2b45",
+      "queue": {
+        "accepting_jobs": null,
+        "observed_at": null,
+        "queued_jobs": null,
+        "reasons": [],
+        "source": null,
+        "stale": false,
+        "state": "unknown"
+      }
+    }
+  ],
+  "printers_included": true,
+  "schema_version": 1,
+  "seq": 1,
+  "session_id": "01a29820-0255-79a3-8ea2-1c81fe239fcd",
+  "snapshot_complete": true
+}
+```
+
+- Missing settings default to disabled, null URL and token, a 30 second interval (10–3600), inventory included and known virtual queues filtered. With `printers_included: false`, omit `printers` and `snapshot_complete`. Preserve prior inventory.
+- The Agent uses UUIDv7 for new device, event, session and attempt IDs. Existing IDs (including UUIDv4 and custom device IDs) stay intact. After automatic ID assignment, each task URL retains its own anonymous deduplication records and pending receipts. For example, switching from A to B, enabling heartbeats for the first time and returning to A still delivers A’s pending receipts. Manually changing the device ID selects a separate task history.
+- If concurrent saves conflict, reload the configuration before editing again. An invalid heartbeat URL or interval in a manually edited file still allows disabling either channel and saving unrelated settings. Correct the settings before enabling, editing or testing heartbeats.
+- Heartbeat `printer_id` uses the first 16 bytes of SHA-256 over the device ID, a zero byte and the local queue name (lowercase on Windows), formatted as a UUID. Reinstalling the same name keeps the ID. Renaming the queue or changing the device ID changes it. Detailed job events still use the queue name. Never merge across Agents by name or IP.
+- `queue` describes the spooler. Unknown depth and acceptance are null. `device` uses only configured IPP / SNMP bindings. Reachability is reachable, unreachable or unknown. State is idle, processing, stopped or unknown. A reachable device can be stopped with paper_out. Enumeration cannot establish reachability. Reasons can include paper_jam, door_open, offline, paused and toner_low together. Evaluate each source using UTC `observed_at` and `stale`.
+- Enumeration and observation each have a 1.5 second budget. The limit is 512 queues. Up to four short-lived processes query system queues in parallel. Cancellation or timeout stops unfinished queries. A slow device remains listed with unknown or null fields. Only successful full enumeration permits `snapshot_complete: true`, including an empty array. Merge only present entries on errors, stale inventory or truncation. Cached timestamps stay unchanged. Two consecutive complete omissions may mark a queue as no longer listed without implying power loss.
+
+### Receiver rules
+
+Store each printer sample’s expiry using the interval in effect when it arrived. A later Agent-only heartbeat with a longer interval cannot make a stale printer sample fresh again.
+
+1. Authenticate the route, scope device_id to the credential and check the header. Return 204 for validated tests without updating activity or dispatching work. Deduplicate event_id and require increasing seq within session_id. Allow a reset on a new session and reject late events from retired sessions. Sharing an ID causes machines to overwrite each other. Avoid ordering by client time.
+2. Start at unknown. Record last_seen_at using server receipt time for accepted new events. After `3 × clamp(interval_seconds, 10, 3600) + 10` seconds (100 by default), mark the Agent heartbeat timed out. Sleep, connectivity, authentication or exit can cause this. Retain history as stale and resume on a fresh event. Evaluate each printer source separately. Never infer fleet-wide device failure, conclude a job completed or reprint automatically from a snapshot.
+3. Any 2xx acknowledges receipt. Prefer 204. The body is discarded. Requests time out after five seconds. Network errors and 5xx back off by 2, 4 and 8 intervals up to one hour. 429 respects bounded Retry-After. Redirects are blocked. 3xx, 401, 403 and 404 pause only heartbeat until correction or explicit retry. Only fresh snapshots are sent, without replay or fallback credentials.
+
+[Two local ports and PHP SQLite presence example](../examples/remote-task/README.md)
+
 ## Remote Task Polling
 
 Remote task polling is for deployments where the business server owns the print task queue, and PrintBridge only polls and prints from the user's local machine.
@@ -594,7 +734,7 @@ X-PrintBridge-Device-Id: <device_id>
 X-PrintBridge-Device-Name: <device_name>
 ```
 
-`device_id` and `device_name` are optional. If only one is configured, only that header and report field are sent. The UI's "generate random" button creates a UUID v4 as `device_id`.
+`device_name` is optional. Saving with either worker enabled generates a missing `device_id`. Legacy task requests only include available identity fields.
 
 ### Fetching Tasks
 
@@ -676,7 +816,7 @@ Status report body example:
 ```json
 {
   "event": "status",
-  "event_id": "8c3f0f3a-0f6c-44c1-9e8e-1f0a60f5c813",
+  "event_id": "019f36de-d100-74c1-9e8e-1f0a60f5c813",
   "request_id": "REQ-001",
   "job_id": "JOB-001",
   "status": "success",
@@ -687,7 +827,7 @@ Status report body example:
 }
 ```
 
-`event_id` is generated locally by PrintBridge as UUID v4 and persisted in SQLite. Remote servers can use it as an idempotency key.
+`event_id` is generated locally by PrintBridge as UUID v7 and persisted in SQLite. Remote servers can use it as an idempotency key.
 
 PrintBridge treats only HTTP `2xx` responses as successful reports. Network errors or non-`2xx` responses are retried according to `max_report_retries`, defaulting to 10 retries. `401`, `403`, and `404` are treated as configuration errors. Remote polling and status reporting are paused until the user updates the configuration.
 
@@ -742,7 +882,7 @@ print-bridge monitor inspect "Label-A"
 print-bridge monitor bind "Label-A" ipps://printer.local:631/ipp/print --test
 print-bridge monitor bind "Label-A" ipps://printer.local:631/ipp/print
 print-bridge monitor status "Label-A"
-print-bridge monitor events 882abb11-da7d-4f67-bcfa-055dc4ef1e87
+print-bridge monitor events 01a29781-d8d8-7f67-bcfa-055dc4ef1e87
 print-bridge monitor disable "Label-A"
 ```
 
@@ -771,7 +911,7 @@ Remote GET polling and legacy POST `event=status` retain accepted, success and f
 {
   "event": "job_status",
   "schema_version": 1,
-  "event_id": "b55328b6-10dc-4de3-820d-b2249ab86103",
+  "event_id": "01a29781-dcc0-7de3-820d-b2249ab86103",
   "device_id": "agent-01",
   "printer_id": "Label-A",
   "request_id": "req-15",

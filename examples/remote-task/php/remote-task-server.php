@@ -2,11 +2,32 @@
 
 declare(strict_types=1);
 
-$token = 'dev-token';
+// Each demo credential is scoped to one workstation.
+$device = getenv('DEVICE_ID') ?: 'warehouse-01';
+if (PHP_SAPI === 'cli') {
+    $state = load_state(database(), $device);
+    $now = time();
+    $state['online'] = !isset($state['last_seen_at']) ? 'unknown'
+        : ($now - $state['last_seen_at'] > $state['ttl'] ? 'timeout' : 'online');
+    foreach ($state['printers'] as &$printer) {
+        $ttl = $printer['ttl'] ?? 40;
+        foreach (['queue','device'] as $source) {
+            $sample = &$printer[$source];
+            $sample['stale'] = ($sample['stale'] ?? true) || empty($sample['observed_at'])
+                || $state['online'] !== 'online' || $now - $printer['seen'] > $ttl
+                || $now - strtotime($sample['observed_at']) > $ttl;
+        }
+    }
+    echo json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), PHP_EOL;
+    exit;
+}
+$path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
+$separate = $path === '/heartbeat';
+$token = $separate ? 'monitor-token' : 'dev-token';
 $fileUrl = 'https://raw.githubusercontent.com/vergil-lai/print-bridge-jssdk/main/examples/assets/printbridge-a4-sample.jpg';
 $format = 'image';
 
-if (parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) !== '/print-task') {
+if (!$separate && $path !== '/print-task') {
     send_json(404, ['error' => 'not_found']);
 }
 
@@ -16,13 +37,13 @@ if (($_SERVER['HTTP_AUTHORIZATION'] ?? '') !== 'Bearer ' . $token) {
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
-if (($_SERVER['HTTP_X_PRINTBRIDGE_TEST'] ?? '') === 'true') {
-    if ($method === 'GET' || $method === 'POST') {
-        http_response_code(204);
-        exit;
-    }
-
+$test = ($_SERVER['HTTP_X_PRINTBRIDGE_TEST'] ?? '') === 'true';
+if ($separate && $method !== 'POST') {
     send_json(405, ['error' => 'method_not_allowed']);
+}
+if ($test && $method === 'GET') {
+    http_response_code(204);
+    exit;
 }
 
 if ($method === 'GET') {
@@ -38,6 +59,35 @@ if ($method === 'GET') {
 
 if ($method === 'POST') {
     $report = json_decode(file_get_contents('php://input') ?: 'null', true);
+    if ($separate || ($report['event'] ?? '') === 'heartbeat') {
+        if (($report['event'] ?? '') !== 'heartbeat' || ($report['schema_version'] ?? null) !== 1
+            || ($report['device_id'] ?? '') !== $device || ($_SERVER['HTTP_X_PRINTBRIDGE_DEVICE_ID'] ?? '') !== $device
+            || !is_string($report['session_id'] ?? null) || !$report['session_id']
+            || !is_string($report['event_id'] ?? null) || !$report['event_id']
+            || !is_int($report['seq'] ?? null) || $report['seq'] < ($test ? 0 : 1)
+            || !is_int($report['interval_seconds'] ?? null) || !is_bool($report['printers_included'] ?? null)
+            || ($report['printers_included'] && (!is_bool($report['snapshot_complete'] ?? null)
+                || !is_array($report['printers'] ?? null) || !array_is_list($report['printers'])))) {
+            send_json(400, ['error' => 'invalid_heartbeat']);
+        }
+        if ($report['printers_included']) {
+            foreach ($report['printers'] as $p) {
+                if (!is_string($p['printer_id'] ?? null) || !$p['printer_id'] || !is_string($p['name'] ?? null)
+                    || !is_array($p['queue'] ?? null) || !is_array($p['device'] ?? null)) {
+                    send_json(400, ['error' => 'invalid_printer']);
+                }
+            }
+        }
+        if (!$test) {
+            receive(database(), $device, $report, time());
+        }
+        http_response_code(204);
+        exit;
+    }
+    if ($test) {
+        http_response_code(204);
+        exit;
+    }
     $fields = ($report['event'] ?? '') === 'job_status'
         ? ['attempt_id', 'event_id', 'seq', 'status', 'reasons']
         : ['job_id', 'status'];
@@ -54,4 +104,67 @@ function send_json(int $statusCode, array $body): never
     header('Content-Type: application/json; charset=utf-8');
     echo json_encode($body, JSON_UNESCAPED_SLASHES);
     exit;
+}
+
+function database(): PDO
+{
+    $db = new PDO('sqlite:' . (getenv('HEARTBEAT_DB') ?: sys_get_temp_dir() . '/printbridge-demo.sqlite'));
+    $db->exec('CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, state TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS events (id TEXT, event TEXT, PRIMARY KEY(id,event));
+        CREATE TABLE IF NOT EXISTS retired (id TEXT, session TEXT, PRIMARY KEY(id,session))');
+    return $db;
+}
+
+function load_state(PDO $db, string $device): array
+{
+    $query = $db->prepare('SELECT state FROM agents WHERE id=?');
+    $query->execute([$device]);
+    return json_decode($query->fetchColumn() ?: '{}', true, flags: JSON_THROW_ON_ERROR) + ['printers' => []];
+}
+
+function receive(PDO $db, string $device, array $event, int $now): void
+{
+    $db->exec('BEGIN IMMEDIATE');
+    $state = load_state($db, $device);
+    $session = $event['session_id'];
+    $previous = $state['session'] ?? null;
+    $check = $db->prepare('SELECT 1 FROM retired WHERE id=? AND session=?');
+    $check->execute([$device, $session]);
+    $insert = $db->prepare('INSERT OR IGNORE INTO events VALUES (?,?)');
+    $insert->execute([$device, $event['event_id']]);
+    if (!$insert->rowCount() || $check->fetchColumn() || ($session === $previous && $event['seq'] <= $state['seq'])) {
+        $db->exec('COMMIT');
+        return;
+    }
+    if ($previous !== null && $previous !== $session) {
+        $db->prepare('INSERT INTO retired VALUES (?,?)')->execute([$device, $previous]);
+    }
+    $state['last_seen_at'] = $now;
+    $state['ttl'] = 3 * max(10, min(3600, $event['interval_seconds'])) + 10;
+    $state['session'] = $session;
+    $state['seq'] = $event['seq'];
+    if ($event['printers_included']) {
+        $seen = [];
+        foreach ($event['printers'] as $p) {
+            $id = $p['printer_id'];
+            $seen[$id] = true;
+            $row = array_intersect_key($p, array_flip(['name','is_default','is_virtual']));
+            foreach (['queue','device'] as $source) {
+                $row[$source] = array_intersect_key($p[$source], array_flip([
+                    'source','observed_at','stale','state','reasons','reachability','accepting_jobs','queued_jobs',
+                ]));
+            }
+            $state['printers'][$id] = $row + ['seen' => $now, 'ttl' => $state['ttl'], 'missing' => 0, 'listed' => true];
+        }
+        if ($event['snapshot_complete']) {
+            foreach ($state['printers'] as $id => &$row) {
+                if (!isset($seen[$id]) && ++$row['missing'] >= 2) {
+                    $row['listed'] = false;
+                }
+            }
+        }
+    }
+    $db->prepare('INSERT OR REPLACE INTO agents VALUES (?,?)')
+        ->execute([$device, json_encode($state, JSON_THROW_ON_ERROR)]);
+    $db->exec('COMMIT');
 }

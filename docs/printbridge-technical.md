@@ -279,6 +279,7 @@ printbridge-config.json
 - 本地端口
 - Origin 白名单列表
 - IP 白名单列表
+- 设备心跳配置及单独可选的心跳 Token
 - 远程任务开关
 - 远程任务 URL
 - 远程任务 Authorization Token
@@ -291,7 +292,7 @@ CLI 默认导出全部字段，也可以重复使用 `--only` 选择 `service-po
 
 导入时需要选择配置文件并输入导出时使用的密码。导入会先展示预览，确认后只覆盖文件中包含的配置项；文件中没有包含的配置会保留现有值。
 
-Authorization Token 有额外保护规则：导入文件中 token 字段缺失、为 `null` 或为空字符串时，都会保留当前 token；只有非空字符串才会覆盖当前 token。
+`--only heartbeat` 选择心跳设置，另加 `--only heartbeat-token` 才包含心跳凭证。导入保留本机身份。目标 URL 改变时清除原凭证，除非同时提供新凭证。任务 URL 不变时，缺失、null 或空白任务 Token 保留原值。独立心跳 URL 不变时，缺失保留，显式 null 或空白清除。
 
 加密文件是普通 JSON 外壳，内部配置 payload 使用 Argon2id v1.3 和 AES-256-GCM 加密：
 
@@ -570,6 +571,145 @@ unknown
 cancelled
 ```
 
+## 设备心跳
+
+在桌面「远程 → 设备心跳」中开启。升级后默认关闭。启用或测试前确认接收方有权获取工位身份、设备名和队列名，这些名称可能含内部信息。Agent 只向指定的 HTTP(S) 地址发起 POST，生产环境请使用 HTTPS。没有新增监听端口、官方服务或打印指令通道。
+
+下面是仅监控的配置片段。要同时拉取任务，请为 `remote` 设置任务 URL、可选 Token 和 `enabled: true`。两个开关互相独立，关闭心跳不会改变任务 GET、status、job_status 或 WebSocket ping/pong。关闭任务后可以继续用已保存的任务地址发送心跳。
+
+```json
+{
+  "remote": {
+    "enabled": false,
+    "endpoint_url": null,
+    "bearer_token": null,
+    "device_id": "warehouse-01",
+    "device_name": "packing-station-01",
+    "heartbeat": {
+      "enabled": true,
+      "endpoint_url": "https://monitor.example.net/heartbeat",
+      "bearer_token": "token-c",
+      "interval_seconds": 30,
+      "include_printers": true,
+      "include_virtual_printers": false
+    }
+  }
+}
+```
+
+| 心跳地址 | 认证选择 |
+| --- | --- |
+| 缺失、null、空串或纯空白 | 使用完整的任务 URL（保留查询参数）和任务 Token，忽略心跳 Token 残值 |
+| 同域独立路径，例如 `https://erp.example.com/print/heartbeat` | 只用心跳 Token。显式输入和任务完全相同的 URL 也适用 |
+| 不同服务，例如 `https://monitor.example.net/heartbeat` | 只用心跳 Token。无 Token 时完全省略 Authorization |
+
+默认勾选「使用远程任务接口」。取消后必须填写完整地址。更换地址会清除旧凭证，切回继承会撤销独立 Token。任务或独立 Token 留空均不发送认证头。继承时缺少任务 URL 可改填独立地址，无需启用轮询。首次保存启用设置时，空白 ID 自动生成 UUID。自定义 ID 保留，配置迁移不覆盖本机身份。手工配置缺少 ID 时，心跳暂停，可用 `doctor` 检查。
+
+### Headless 操作
+
+前四条命令用于配置和检查监控。后四条按需选用。重试只恢复已暂停的心跳，启用状态下切回继承需要已保存的任务 URL。
+
+```sh
+print-bridge remote set-device-id warehouse-01
+print-bridge heartbeat test --url https://monitor.example.net/heartbeat --token-file ./monitor.token
+print-bridge heartbeat set --enabled true --interval 30 --printers true --virtual-printers false --url https://monitor.example.net/heartbeat --token-file ./monitor.token
+print-bridge heartbeat status
+
+print-bridge heartbeat retry
+print-bridge heartbeat set --clear-token
+print-bridge heartbeat set --inherit
+print-bridge heartbeat set --enabled false
+```
+
+`set` 一次保存所有传入字段。`--url` 未同时给出 `--token-file` 时清除独立凭证。请限制凭证文件和本机配置的读取权限。`test` 也可接受这些临时参数，只发一次带 `X-PrintBridge-Test: true` 的 POST，使用独立测试会话和序号 0，缺少设备 ID 时使用临时 UUID。不会保存、启用或覆盖最近成功时间。需要服务端预先授权 ID 时先设置本机 ID。原 `test-remote` 仍测试任务 GET 和 POST。
+
+### 请求和清单语义
+
+请求使用 `Content-Type: application/json`、`X-PrintBridge-Device-Id`、可选的 `X-PrintBridge-Device-Name`（UTF-8 字节）及可选的 `Authorization: Bearer …`。JSON 中的可选设备名保留 Unicode。共享入口按 `event` 分流。接收方忽略未知字段。以下是本地测试服务捕获的完整请求体。模拟队列 Label 报告缺纸，Slow 查询超时，两台都没有直连证据。
+
+```json
+{
+  "device_id": "01a29820-0243-7783-9679-a7375a9269fe",
+  "device_name": "仓库打印工作站",
+  "event": "heartbeat",
+  "event_id": "01a29820-0255-79a3-8ea2-1c9c205a6aed",
+  "interval_seconds": 10,
+  "occurred_at": "2026-12-21T10:22:45.820602Z",
+  "printers": [
+    {
+      "device": {
+        "observed_at": null,
+        "reachability": "unknown",
+        "reasons": [],
+        "source": null,
+        "stale": false,
+        "state": "unknown"
+      },
+      "is_default": true,
+      "is_virtual": null,
+      "name": "Label",
+      "printer_id": "6afcddc4-2b8f-c310-3ada-1af84cd112ad",
+      "queue": {
+        "accepting_jobs": true,
+        "observed_at": "2026-12-21T10:22:44.319759Z",
+        "queued_jobs": null,
+        "reasons": [
+          "paper_out"
+        ],
+        "source": "cups",
+        "stale": false,
+        "state": "unknown"
+      }
+    },
+    {
+      "device": {
+        "observed_at": null,
+        "reachability": "unknown",
+        "reasons": [],
+        "source": null,
+        "stale": false,
+        "state": "unknown"
+      },
+      "is_default": false,
+      "is_virtual": null,
+      "name": "Slow",
+      "printer_id": "056d10c7-1b62-07b2-d6ed-4f83f32e2b45",
+      "queue": {
+        "accepting_jobs": null,
+        "observed_at": null,
+        "queued_jobs": null,
+        "reasons": [],
+        "source": null,
+        "stale": false,
+        "state": "unknown"
+      }
+    }
+  ],
+  "printers_included": true,
+  "schema_version": 1,
+  "seq": 1,
+  "session_id": "01a29820-0255-79a3-8ea2-1c81fe239fcd",
+  "snapshot_complete": true
+}
+```
+
+- 省略整个心跳配置或单个字段时，默认关闭、地址和 Token 为 null、周期 30 秒（允许 10–3600）、含清单、过滤已识别的虚拟打印机。关闭清单时只发送 `printers_included: false`，省略 `printers` 和 `snapshot_complete`，服务端保留旧清单。
+- 新生成的设备、事件、会话和打印尝试 ID 使用 UUIDv7。已有 UUIDv4 和自定义设备 ID 保持不变。匿名工位自动补齐 ID 后，各任务地址沿用各自的匿名去重记录和待发回执。例如从 A 切到 B 后首次启用心跳，再切回 A，仍能发出 A 的旧回执。手动更换设备 ID 后，任务历史按新身份隔离。
+- 并发保存发生冲突时，请重新读取配置再编辑。手工写入的无效心跳地址或周期不影响关闭通道和保存无关设置。重新启用、修改或测试心跳前须修正配置。
+- 心跳的 `printer_id` 取设备 ID、零字节和本机队列名的 SHA-256 前 16 字节，以 UUID 格式表示。Windows 名称转小写。相同 ID 下同名重装沿用，改名或更换 ID 产生新标识。详细任务事件仍用原队列名。禁止按名称或 IP 跨工位合并。
+- `queue` 表示系统队列，未知长度或接单能力为 null。`device` 只用已绑定的 IPP / SNMP 证据。可达性为 reachable、unreachable 或 unknown，状态为 idle、processing、stopped 或 unknown。缺纸可以是 reachable + stopped + paper_out。枚举成功不能证明设备在线。原因可同时包含 paper_jam、door_open、offline、paused、toner_low 等。按各来源的 UTC `observed_at` 和 `stale` 判断新鲜度。
+- 轻量枚举和状态查询各限 1.5 秒，最多 512 条。系统队列查询使用最多 4 个并行的短时子进程，到期或取消时终止未完成的查询。单台查询超时保留队列，未知字段为 null 或 unknown。只有成功完整枚举才允许 `snapshot_complete: true`，包括完整空数组。失败、旧缓存、截断只合并出现的条目，过期缓存保留原时间。连续两次完整清单缺失才标记不在清单，不推断关机。
+
+### 服务端处理
+
+打印机样本按收到该样本时的周期计算有效期。后续仅上报 Agent 的心跳即使延长周期，也不能让过期样本恢复有效。
+
+1. 先验证入口凭证，限制可用的 device_id 并核对请求头。测试请求验证后返回 204，不更新时间或分发任务。正式快照按 event_id 去重，同一 session_id 只接受更大的 seq。新会话允许重置，记录被替换会话并拒绝迟到包。多台机器共用 ID 会互相覆盖。不要依赖客户端时间排序。
+2. 初始 unknown。用服务端收到有效新事件的时间更新 last_seen_at。超过 `3 × clamp(interval_seconds, 10, 3600) + 10` 秒（默认 100 秒）标记 Agent 心跳超时。可能是休眠、网络、认证或退出。保留历史并标过期，新包恢复在线。独立评估每个打印机来源，不能据此标记所有设备离线、确认任务完成或自动重打。
+3. 任意 2xx 表示接收，建议 204。响应体一律丢弃。HTTP 总超时 5 秒，网络错误和 5xx 按 2、4、8 倍周期退避，最长一小时。429 遵守有界 Retry-After。3xx 不跟随，401、403、404 等只暂停心跳，修正配置或主动重试。每次只发送新快照，无积压重放或凭证回退。
+
+[两个本地端口与 PHP SQLite 在线判定示例](../examples/remote-task/README.md)
+
 ## 远程任务轮询
 
 远程任务轮询适合业务服务器统一维护打印任务，而 PrintBridge 只负责在用户本机按配置拉取并打印的场景。
@@ -594,7 +734,7 @@ X-PrintBridge-Device-Id: <device_id>
 X-PrintBridge-Device-Name: <device_name>
 ```
 
-`device_id` 和 `device_name` 都是可选字段；只填写其中一个时，只发送对应的请求头和上报字段。界面里的“随机生成”按钮会生成 UUID v4 作为 `device_id`。
+`device_name` 可选。启用任一通道并保存时会补齐缺失的 `device_id`。旧任务请求只发送已有身份字段。
 
 ### 拉取任务
 
@@ -676,7 +816,7 @@ cancelled -> failed
 ```json
 {
   "event": "status",
-  "event_id": "8c3f0f3a-0f6c-44c1-9e8e-1f0a60f5c813",
+  "event_id": "019f36de-d100-74c1-9e8e-1f0a60f5c813",
   "request_id": "REQ-001",
   "job_id": "JOB-001",
   "status": "success",
@@ -687,7 +827,7 @@ cancelled -> failed
 }
 ```
 
-`event_id` 由 PrintBridge 本地生成 UUID v4，并持久化到 SQLite。远程服务器可以用它做状态上报的幂等键。
+`event_id` 由 PrintBridge 本地生成 UUID v7，并持久化到 SQLite。远程服务器可以用它做状态上报的幂等键。
 
 PrintBridge 只把 HTTP `2xx` 视为上报成功。网络错误或非 `2xx` 响应会按 `max_report_retries` 重试，默认最多 10 次。`401`、`403` 和 `404` 会被视为配置类错误，远程轮询和状态上报会暂停，等待用户修改配置后恢复。
 
@@ -742,7 +882,7 @@ print-bridge monitor inspect "Label-A"
 print-bridge monitor bind "Label-A" ipps://printer.local:631/ipp/print --test
 print-bridge monitor bind "Label-A" ipps://printer.local:631/ipp/print
 print-bridge monitor status "Label-A"
-print-bridge monitor events 882abb11-da7d-4f67-bcfa-055dc4ef1e87
+print-bridge monitor events 01a29781-d8d8-7f67-bcfa-055dc4ef1e87
 print-bridge monitor disable "Label-A"
 ```
 
@@ -771,7 +911,7 @@ WebSocket 建立后先发送 `{"type":"subscribe_job_tracking","request_id":"sub
 {
   "event": "job_status",
   "schema_version": 1,
-  "event_id": "b55328b6-10dc-4de3-820d-b2249ab86103",
+  "event_id": "01a29781-dcc0-7de3-820d-b2249ab86103",
   "device_id": "agent-01",
   "printer_id": "Label-A",
   "request_id": "req-15",

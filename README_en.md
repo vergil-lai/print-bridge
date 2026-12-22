@@ -115,6 +115,8 @@ If your business system already generates PDF files, images, Office files, or de
 
 ## Remote Task Polling
 
+[Device heartbeat](docs/printbridge-technical_en.md#device-heartbeat) is off by default. Enable it under Remote to send workstation and queue snapshots to your task endpoint or a separate API, even when polling is off.
+
 PrintBridge can run as a local agent on a workstation, store terminal, or warehouse computer. It periodically polls a business server for print tasks and reports execution status back to the server.
 
 This is useful when the business system creates tasks and expects a specific local terminal to print them automatically, such as production labels, shipping labels, picking lists, and receipts.
