@@ -82,21 +82,21 @@ A `queued` response from `print()` only means that the job has entered the Print
 ## Desktop Screenshots
 
 <p>
-  <img src="screenshots/1.png" alt="PrintBridge default printer and paper settings" width="49%">
-  <img src="screenshots/5.png" alt="PrintBridge print task history" width="49%">
+  <img src="screenshots/en/1.png" alt="PrintBridge default printer and paper settings" width="49%">
+  <img src="screenshots/en/5.png" alt="PrintBridge print task history" width="49%">
 </p>
 
 <details>
 <summary>View more screenshots</summary>
 
 <p>
-  <img src="screenshots/2.png" alt="PrintBridge remote task settings" width="49%">
-  <img src="screenshots/3.png" alt="PrintBridge website Origin allowlist" width="49%">
+  <img src="screenshots/en/2.png" alt="PrintBridge remote task settings" width="49%">
+  <img src="screenshots/en/3.png" alt="PrintBridge website Origin allowlist" width="49%">
 </p>
 
 <p>
-  <img src="screenshots/4.png" alt="PrintBridge IP allowlist" width="49%">
-  <img src="screenshots/6.png" alt="PrintBridge encrypted configuration export" width="49%">
+  <img src="screenshots/en/4.png" alt="PrintBridge IP allowlist" width="49%">
+  <img src="screenshots/en/6.png" alt="PrintBridge encrypted configuration export" width="49%">
 </p>
 
 </details>
