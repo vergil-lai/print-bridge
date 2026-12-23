@@ -8,21 +8,22 @@ use url::Url;
 pub const DEFAULT_HTML_WAIT_MS: u64 = 1_000;
 pub const MAX_HTML_WAIT_MS: u64 = 30_000;
 
-/// HTML 作业的渲染方式，省略时使用内置引擎。
+/// HTML 和 Office 作业的渲染方式，省略时使用内置引擎。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum HtmlRendererKind {
+pub enum RendererKind {
     #[default]
     Native,
     Browser,
+    System,
 }
 
 /// 允许省略 renderer，显式传值时只接受枚举中的字符串。
 fn deserialize_renderer<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<HtmlRendererKind>, D::Error> {
+) -> Result<Option<RendererKind>, D::Error> {
     let value = String::deserialize(deserializer)?;
-    HtmlRendererKind::deserialize(serde::de::value::StringDeserializer::new(value)).map(Some)
+    RendererKind::deserialize(serde::de::value::StringDeserializer::new(value)).map(Some)
 }
 
 /// 浏览器侧打印任务可提交的文件格式。
@@ -128,8 +129,8 @@ pub enum JobValidationError {
     NonHtmlHtmlNotAllowed,
     #[error("non-html job does not accept wait_ms")]
     NonHtmlWaitNotAllowed,
-    #[error("non-html job does not accept renderer")]
-    NonHtmlRendererNotAllowed,
+    #[error("renderer is not supported for this job format")]
+    RendererNotAllowed,
     #[error("html wait_ms must be between 0 and 30000")]
     HtmlWaitOutOfRange,
 }
@@ -170,7 +171,7 @@ pub struct PrintJobInput {
         deserialize_with = "deserialize_renderer",
         skip_serializing_if = "Option::is_none"
     )]
-    pub renderer: Option<HtmlRendererKind>,
+    pub renderer: Option<RendererKind>,
     #[serde(default)]
     pub wait_ms: Option<u64>,
     #[serde(default)]
@@ -182,6 +183,20 @@ pub struct PrintJobInput {
 impl PrintJobInput {
     /// 校验任务字段组合是否可被接收进入队列。
     pub fn validate_for_acceptance(&self, max_file_size_mb: u64) -> Result<(), JobValidationError> {
+        if let Some(renderer) = self.renderer {
+            let allowed = match self.format {
+                SupportedFormat::Html | SupportedFormat::RawHtml => {
+                    matches!(renderer, RendererKind::Native | RendererKind::Browser)
+                }
+                SupportedFormat::Docx | SupportedFormat::Xlsx | SupportedFormat::Pptx => {
+                    matches!(renderer, RendererKind::Native | RendererKind::System)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(JobValidationError::RendererNotAllowed);
+            }
+        }
         match self.format {
             SupportedFormat::Raw => self.validate_raw(max_file_size_mb),
             SupportedFormat::Pdf
@@ -249,9 +264,6 @@ impl PrintJobInput {
         }
         if self.wait_ms.is_some() {
             return Err(JobValidationError::NonHtmlWaitNotAllowed);
-        }
-        if self.renderer.is_some() {
-            return Err(JobValidationError::NonHtmlRendererNotAllowed);
         }
 
         Ok(())

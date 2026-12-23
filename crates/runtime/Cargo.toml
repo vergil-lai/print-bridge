@@ -21,9 +21,11 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 image = "0.25.10"
 ipnet = "2"
 libloading = "0.7.4"
+office2pdf = { version = "=0.12.1", default-features = false }
 log = "0.4"
 mime_guess = "2.0.5"
 printpdf = { version = "0.9.1", features = ["images"] }
+quick-xml = "0.39.4"
 reqwest = { version = "0.13.4", features = ["rustls", "stream", "json"] }
 roxmltree = "0.20"
 rusqlite = { version = "0.40.1", features = ["bundled"] }
@@ -34,7 +36,7 @@ thiserror = "2.0.18"
 snmp2 = { version = "0.5.3", default-features = false }
 sha2 = "0.10"
 time = { version = "0.3.53", features = ["formatting", "macros", "parsing"] }
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net", "io-util"] }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net", "io-util", "io-std"] }
 tokio-util = { version = "0.7.18", features = ["rt"] }
 turbo-html2pdf-core = { version = "=0.8.11", default-features = false, features = ["svg"] }
 url = "2.5.8"

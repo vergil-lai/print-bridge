@@ -2,6 +2,7 @@ use super::{
     proxy::FilteringProxy, resource_policy::ResourcePolicy, EffectivePaper, HtmlRenderError,
     HtmlRenderFuture, HtmlRenderRequest, HtmlRenderResult, HtmlSource,
 };
+use crate::fonts;
 use cssparser::{Delimiter, ParseErrorKind, Parser, ParserInput, Token};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::LazyLock, time::Duration};
@@ -27,24 +28,9 @@ static FONTS: LazyLock<FontRegistry> = LazyLock::new(|| {
     ];
     let serif = &["serif", "SimSun", "宋体"];
     for (bytes, family, weight, aliases) in [
-        (
-            include_bytes!("../../assets/fonts/NotoSansSC-Regular.otf").as_slice(),
-            "Noto Sans SC",
-            400,
-            sans.as_slice(),
-        ),
-        (
-            include_bytes!("../../assets/fonts/NotoSansSC-Bold.otf").as_slice(),
-            "Noto Sans SC",
-            700,
-            sans.as_slice(),
-        ),
-        (
-            include_bytes!("../../assets/fonts/NotoSerifSC-Regular.otf").as_slice(),
-            "Noto Serif SC",
-            400,
-            serif.as_slice(),
-        ),
+        (fonts::SANS, "Noto Sans SC", 400, sans.as_slice()),
+        (fonts::SANS_BOLD, "Noto Sans SC", 700, sans.as_slice()),
+        (fonts::SERIF, "Noto Serif SC", 400, serif.as_slice()),
     ] {
         let face = FontFace::from_bytes(bytes.to_vec(), family, weight, false)
             .expect("embedded Noto font");
@@ -509,7 +495,7 @@ mod tests {
             <svg width="20" height="20"><rect width="20" height="20" fill="blue"/></svg>"#;
         let request = HtmlRenderRequest {
             source: HtmlSource::Inline(html.into()),
-            renderer: crate::protocol::HtmlRendererKind::Native,
+            renderer: crate::protocol::RendererKind::Native,
             limits: crate::config::AgentConfig::default().limits,
             paper: EffectivePaper {
                 width_mm: 100.0,

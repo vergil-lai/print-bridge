@@ -3,7 +3,13 @@
 This project includes or may distribute third-party components under their own
 licenses.
 
-## Native HTML renderer and embedded Chinese fonts
+## Native Office and HTML renderers
+
+The native Office renderer uses [office2pdf](https://github.com/developer0hye/office2pdf)
+0.12.1 and [Typst](https://github.com/typst/typst) under the [Apache License 2.0](LICENSE).
+It shares the Chinese fonts below with the HTML renderer. Typst's default fonts
+are disabled. The additional Noto Sans, Noto Serif and Selawik fallback fonts
+from office2pdf are covered by the bundled SIL Open Font License 1.1.
 
 The raw-html renderer uses [turbo-html2pdf-core](https://github.com/miaskiewicz/turbo-html2pdf)
 and [turbo-dom](https://github.com/miaskiewicz/turbo-dom) under MIT.

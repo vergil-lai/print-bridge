@@ -10,7 +10,8 @@ use crate::{
     },
     printing::{paper_name, PaperInfo, PrintError, PrintOptions, RawPrintOptions},
     protocol::{
-        validate_html_file_url, EffectivePaper, JobStatus, SupportedFormat, DEFAULT_HTML_WAIT_MS,
+        validate_html_file_url, EffectivePaper, JobStatus, PrintJobInput, SupportedFormat,
+        DEFAULT_HTML_WAIT_MS,
     },
     remote_store::{NewRemoteStatusEvent, RemoteReportStatus},
     state::AgentState,
@@ -74,6 +75,9 @@ impl ProcessJobError {
             Self::InvalidMessage(_) => "invalid print request".into(),
             Self::Document(_) => "document normalization failed".into(),
             Self::OfficeConvert(e) => match e {
+                OfficeConvertError::MissingFormula | OfficeConvertError::OmittedContent => {
+                    return e.to_string()
+                }
                 OfficeConvertError::ConverterUnavailable { .. }
                 | OfficeConvertError::ConvertersUnavailable { .. } => {
                     "office converter unavailable"
@@ -312,8 +316,13 @@ async fn print_downloaded_file(
     options: &PrintOptions,
     downloaded_path: &Path,
 ) -> Result<(), ProcessJobError> {
-    let printable =
-        prepare_printable_pdf(downloaded_path, queued_job.job.format, &options.paper).await?;
+    let printable = prepare_printable_pdf(
+        &state.office_worker,
+        downloaded_path,
+        &queued_job.job,
+        &options.paper,
+    )
+    .await?;
 
     if let Some(converter) = printable.office_converter {
         push_log_with_metadata(
@@ -455,10 +464,12 @@ fn resolve_printer_name(
 
 /// 确保下载文档是可打印 PDF，并与请求格式一致。
 async fn prepare_printable_pdf(
+    worker: &crate::office::NativeWorker,
     downloaded_path: &Path,
-    expected_format: SupportedFormat,
+    job: &PrintJobInput,
     paper: &PaperInfo,
 ) -> Result<PreparedPdf, ProcessJobError> {
+    let expected_format = job.format;
     if let Some(expected_office_format) = office_format_from_supported(expected_format) {
         let actual_office_format = detect_office_format(downloaded_path)?;
         if actual_office_format != Some(expected_office_format) {
@@ -469,8 +480,14 @@ async fn prepare_printable_pdf(
         }
 
         let output_path = downloaded_path.with_extension("pdf");
-        let converter =
-            office_to_pdf(downloaded_path, expected_office_format, &output_path).await?;
+        let converter = office_to_pdf(
+            worker,
+            downloaded_path,
+            expected_office_format,
+            &output_path,
+            job,
+        )
+        .await?;
         return Ok(PreparedPdf {
             path: output_path,
             office_converter: Some(converter),
@@ -1039,10 +1056,7 @@ mod worker_tests {
             let requests = render_calls.lock().unwrap();
             assert_eq!(requests.len(), 1);
             assert!(matches!(requests[0].source, HtmlSource::Url(_)));
-            assert_eq!(
-                requests[0].renderer,
-                crate::protocol::HtmlRendererKind::Native
-            );
+            assert_eq!(requests[0].renderer, crate::protocol::RendererKind::Native);
             assert_eq!(
                 requests[0]
                     .allowed_loopback_origin
@@ -1131,7 +1145,7 @@ mod worker_tests {
         let mut job = job_with("raw-html-job", SupportedFormat::RawHtml, "", 2, None);
         job.file_url = None;
         job.html = Some("<h1>Label</h1>".to_string());
-        job.renderer = Some(crate::protocol::HtmlRendererKind::Browser);
+        job.renderer = Some(crate::protocol::RendererKind::Browser);
         job.wait_ms = Some(2_400);
 
         process_job(&state, queued_job(job)).await;
@@ -1143,10 +1157,7 @@ mod worker_tests {
             HtmlSource::Inline(html) if html == "<h1>Label</h1>"
         ));
         assert_eq!(requests[0].wait_ms, 2_400);
-        assert_eq!(
-            requests[0].renderer,
-            crate::protocol::HtmlRendererKind::Browser
-        );
+        assert_eq!(requests[0].renderer, crate::protocol::RendererKind::Browser);
         drop(requests);
         assert_eq!(print_calls.lock().unwrap().len(), 1);
     }

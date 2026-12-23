@@ -133,13 +133,15 @@ This is useful for label printers, receipt printers, and industrial printing dev
 
 PrintBridge supports DOCX, XLSX, and PPTX files. Office jobs must provide an HTTP(S) `file_url`; the local Agent downloads the file, converts it to PDF, and then sends it through the printing flow.
 
-Office file printing requires locally installed conversion software:
+**Compatibility change in 0.3.x** — `docx`, `xlsx` and `pptx` default to `renderer: "native"`. The built-in `office2pdf` converter shares the HTML renderer’s Chinese fonts and works without installed Office software. Complex layouts may differ. The Agent stops before printing if a formula lacks a cached result or the converter reports missing content. Set `renderer: "system"` per job for formula recalculation or the previous conversion path. The Agent never switches modes automatically.
+
+The `system` mode uses installed software.
 
 - Windows: DOCX, XLSX, and PPTX try the matching Microsoft Office, WPS Office, and LibreOffice application in that order. Fallback occurs only when a converter is not installed, COM cannot create a new independently owned instance, or required automation security controls are unavailable. Document-open, conversion, timeout, and PDF-validation failures do not fall back.
 - macOS/Linux: install LibreOffice and make `soffice` or `libreoffice` available to the system.
 - WPS conversion must prove that PrintBridge owns a newly created process; otherwise the next converter is tried. If a single-component WPS installation always reuses an existing user process, a multi-component installation can be tried. PrintBridge never closes an Office/WPS process that was already running for the user.
 
-PrintBridge does not bundle an Office converter. The Office print job fails when the required software is unavailable, conversion fails, or conversion exceeds 120 seconds. When a Windows conversion times out, PrintBridge only cleans up the Office instance started for that task; it does not close Word, Excel, or PowerPoint sessions already opened by the user.
+A system job fails when the required software is unavailable, conversion fails, or conversion exceeds 120 seconds. When a Windows conversion times out, PrintBridge only cleans up the Office instance started for that task; it does not close Word, Excel, or PowerPoint sessions already opened by the user.
 
 ## HTML Printing
 
@@ -169,7 +171,7 @@ PrintBridge does not bundle an Office converter. The Office print job fails when
 }
 ```
 
-**Compatibility change in 0.3.x** — `html` (URL) and `raw-html` (inline) both default to `renderer: "native"`. Set `renderer: "browser"` on each job that needs JavaScript, external assets or Chromium layout. Other formats reject `renderer`.
+**Compatibility change in 0.3.x** — `html` (URL) and `raw-html` (inline) both default to `renderer: "native"`. Set `renderer: "browser"` on each job that needs JavaScript, external assets or Chromium layout. PDF, image and `raw` jobs reject `renderer`.
 
 `native` uses turbo-html2pdf without browser fallback. For `html`, the Agent downloads the UTF-8 document subject to the download size and timeout limits. Use static HTML with inline CSS, PNG/JPEG/SVG data URLs or inline SVG graphics. Scripts and external resources are unsupported. CSS and pagination can differ from Chromium. The job paper takes precedence over `@page`, with zero page margins. Set `body { margin: 0 }` for edge-to-edge labels.
 

@@ -133,13 +133,15 @@ PrintBridge 支持原始打印指令（Raw Commands）。业务系统可以自�
 
 PrintBridge 支持 DOCX、XLSX 和 PPTX 文件。Office 任务必须提供 HTTP(S) `file_url`；本机 Agent 下载文件并转换为 PDF 后，再进入打印流程。
 
-Office 文件打印依赖本机安装的转换软件：
+**0.3.x 兼容性变更** — `docx`、`xlsx` 和 `pptx` 默认使用 `renderer: "native"`。内置的 `office2pdf` 复用 HTML 的中文字体，无需安装 Office。复杂排版可能有差异。检测到 Excel 公式缺少缓存结果或转换器报告内容遗漏时，任务会在送印前失败。依赖公式重算或原有排版时，请为该任务指定 `renderer: "system"`。两种模式之间不会自动切换。
+
+`system` 模式使用本机已安装的软件。
 
 - Windows：DOCX、XLSX、PPTX 会按对应格式依次尝试 Microsoft Office、WPS Office、LibreOffice。仅当当前转换器未安装、COM 无法创建新的独立实例，或必要的自动化安全控制不可用时才回退；文档打开、转换、超时或 PDF 校验失败不会回退。
 - macOS/Linux：需要安装 LibreOffice，并确保系统能够调用 `soffice` 或 `libreoffice`。
 - WPS 转换必须能确认 PrintBridge 拥有一个新建进程；否则会尝试下一个转换器。若单组件 WPS 总是复用已有用户进程，可以尝试安装多组件模式。PrintBridge 不会关闭用户原有的 Office/WPS 进程。
 
-PrintBridge 不内置 Office 转换器。缺少对应软件、转换失败或转换超过 120 秒时，该 Office 打印任务会失败。Windows 发生转换超时时，只会清理该任务启动的 Office 实例，不会关闭用户已经打开的 Word、Excel 或 PowerPoint。
+系统模式缺少对应软件、转换失败或转换超过 120 秒时，该 Office 打印任务会失败。Windows 发生转换超时时，只会清理该任务启动的 Office 实例，不会关闭用户已经打开的 Word、Excel 或 PowerPoint。
 
 ## HTML 打印
 
@@ -169,7 +171,7 @@ PrintBridge 不内置 Office 转换器。缺少对应软件、转换失败或转
 }
 ```
 
-**0.3.x 兼容性变更** — `html`（网页地址）和 `raw-html`（内联源码）均默认使用 `renderer: "native"`。依赖 JavaScript、外部资源或 Chromium 排版的任务请显式指定 `renderer: "browser"`。其他格式不接受 `renderer`。
+**0.3.x 兼容性变更** — `html`（网页地址）和 `raw-html`（内联源码）均默认使用 `renderer: "native"`。依赖 JavaScript、外部资源或 Chromium 排版的任务请显式指定 `renderer: "browser"`。PDF、图片和 `raw` 不接受 `renderer`。
 
 `native` 使用内置 turbo-html2pdf 引擎，不回退到浏览器。对于 `html`，Agent 按下载大小和超时限制获取 UTF-8 文档。请使用静态 HTML、内联 CSS、PNG/JPEG/SVG 的 data URL 或内联 SVG 图形。脚本和外部资源不受支持。CSS 和分页效果可能与 Chromium 不同。按任务纸张尺寸输出，页边距为零，优先于文档的 `@page`。标签需要贴边时请设置 `body { margin: 0 }`。
 

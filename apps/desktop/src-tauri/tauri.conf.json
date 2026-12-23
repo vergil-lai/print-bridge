@@ -32,6 +32,7 @@
     "active": true,
     "targets": "all",
     "resources": {
+      "../../../LICENSE": "LICENSE",
       "../../../crates/runtime/assets/raw-html-licenses.txt": "raw-html-licenses.txt"
     },
     "createUpdaterArtifacts": true,

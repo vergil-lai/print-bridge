@@ -31,6 +31,7 @@ pub struct AgentState {
     pub print_lock: Arc<Mutex<()>>,
     pub printing: Arc<dyn PrintBackend + Send + Sync>,
     pub html_renderer: Arc<dyn HtmlRenderer>,
+    pub(crate) office_worker: Arc<crate::office::NativeWorker>,
     pub remote_store: Option<Arc<RemoteStore>>,
     pub task_history: Option<Arc<TaskHistoryStore>>,
 }
@@ -109,6 +110,7 @@ impl AgentState {
             print_lock: Arc::new(Mutex::new(())),
             printing: Arc::from(printing),
             html_renderer,
+            office_worker: Arc::default(),
             remote_store: None,
             task_history: None,
         }

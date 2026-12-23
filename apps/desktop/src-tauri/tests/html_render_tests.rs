@@ -35,7 +35,7 @@ fn browser_renders_css_image_font_and_javascript_fixture_to_pdf() {
     let result = tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(renderer.render(HtmlRenderRequest {
-            renderer: print_bridge_lib::protocol::HtmlRendererKind::Browser,
+            renderer: print_bridge_lib::protocol::RendererKind::Browser,
             limits: print_bridge_lib::config::AgentConfig::default().limits,
             source: HtmlSource::Inline(PUBLIC_ASSETS_HTML.to_string()),
             allowed_loopback_origin: None,
@@ -82,7 +82,7 @@ fn browser_reports_a_loopback_page_resource_without_connecting_to_it() {
     let result = tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(renderer.render(HtmlRenderRequest {
-            renderer: print_bridge_lib::protocol::HtmlRendererKind::Browser,
+            renderer: print_bridge_lib::protocol::RendererKind::Browser,
             limits: print_bridge_lib::config::AgentConfig::default().limits,
             source: HtmlSource::Inline(format!("<img src=\"{blocked_url}\" />")),
             allowed_loopback_origin: None,

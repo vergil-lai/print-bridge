@@ -25,6 +25,9 @@ SOFTWARE.
 
 Noto Sans SC Regular and Bold: Copyright 2014-2021 Adobe (http://www.adobe.com/).
 Noto Serif SC Regular: Copyright 2017-2024 Adobe (http://www.adobe.com/).
+office2pdf fallback fonts:
+Noto Sans and Noto Serif: Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)
+Selawik: Copyright 2015, Microsoft Corporation (www.microsoft.com), with Reserved Font Name Selawik. All Rights Reserved. Selawik is a trademark of Microsoft Corporation in the United States and/or other countries.
 
 This Font Software is licensed under the SIL Open Font License,
 Version 1.1.

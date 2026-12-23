@@ -1,4 +1,4 @@
-use crate::protocol::SupportedFormat;
+use crate::protocol::{PrintJobInput, RendererKind, SupportedFormat};
 use std::{
     ffi::OsString,
     fs,
@@ -11,6 +11,11 @@ use std::{
 use thiserror::Error;
 use tokio::{io::AsyncReadExt, process::Command};
 use zip::{result::ZipError, ZipArchive};
+
+mod native;
+mod xlsx;
+pub use native::run_office_worker_if_requested;
+pub(crate) use native::NativeWorker;
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod libreoffice;
@@ -47,6 +52,10 @@ impl OfficeFormat {
 pub enum OfficeConvertError {
     #[error("unsupported office format")]
     UnsupportedFormat,
+    #[error("Excel formula has no cached result; use renderer=system")]
+    MissingFormula,
+    #[error("native Office conversion omitted content; use renderer=system")]
+    OmittedContent,
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("office converter unavailable: {converter} ({reason})")]
@@ -117,20 +126,40 @@ pub fn detect_office_format(path: &Path) -> Result<Option<OfficeFormat>, OfficeC
 }
 
 /// 把 Office 文档转换为 PDF 并写入指定路径。
-pub async fn office_to_pdf(
+pub(crate) async fn office_to_pdf(
+    worker: &NativeWorker,
     input_path: &Path,
     format: OfficeFormat,
     output_path: &Path,
+    job: &PrintJobInput,
 ) -> Result<&'static str, OfficeConvertError> {
     office_to_pdf_with_converter(
         input_path,
         format,
         output_path,
-        |staged, format, output| async move {
-            convert_with_current_backend(&staged, format, &output).await
+        move |staged, format, output| async move {
+            select_renderer(
+                job,
+                worker.convert(&staged, &output),
+                convert_with_current_backend(&staged, format, &output),
+            )
+            .await
         },
     )
     .await
+}
+
+/// 只执行指定的转换器，失败后不切换到另一个引擎。
+async fn select_renderer(
+    job: &PrintJobInput,
+    native: impl Future<Output = Result<&'static str, OfficeConvertError>>,
+    system: impl Future<Output = Result<&'static str, OfficeConvertError>>,
+) -> Result<&'static str, OfficeConvertError> {
+    match job.renderer.unwrap_or_default() {
+        RendererKind::Native => native.await,
+        RendererKind::System => system.await,
+        RendererKind::Browser => Err(OfficeConvertError::UnsupportedFormat),
+    }
 }
 
 /// 在隔离工作目录中执行一次可注入的 Office 转换。
@@ -432,6 +461,49 @@ mod tests {
     };
     use tokio::process::Command;
     use zip::{write::SimpleFileOptions, ZipWriter};
+
+    #[tokio::test]
+    async fn dispatch_only_polls_the_requested_office_converter_even_on_failure() {
+        use crate::protocol::{PrintJobInput, RendererKind};
+        for renderer in [None, Some(RendererKind::Native), Some(RendererKind::System)] {
+            let mut input = serde_json::json!({"job_id":"office", "format":"xlsx", "file_url":"https://example.com/file.xlsx"});
+            if let Some(value) = renderer {
+                input["renderer"] = serde_json::to_value(value).unwrap();
+            }
+            let job: PrintJobInput = serde_json::from_value(input).unwrap();
+            job.validate_for_acceptance(20).unwrap();
+            let system = renderer == Some(RendererKind::System);
+            for fail in [false, true] {
+                let run = |name| async move {
+                    if fail {
+                        Err(OfficeConvertError::InvalidPdf { converter: name })
+                    } else {
+                        Ok(name)
+                    }
+                };
+                let result = super::select_renderer(
+                    &job,
+                    async {
+                        assert!(!system);
+                        run("native").await
+                    },
+                    async {
+                        assert!(system);
+                        run("system").await
+                    },
+                )
+                .await;
+                let expected = if system { "system" } else { "native" };
+                if fail {
+                    assert!(
+                        matches!(result, Err(OfficeConvertError::InvalidPdf { converter }) if converter == expected)
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn maps_supported_formats_to_office_formats() {

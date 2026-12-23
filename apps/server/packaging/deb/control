@@ -4,7 +4,8 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: Vergil Lai
-Depends: systemd, cups-client, libreoffice
+Depends: systemd, cups-client
+Suggests: libreoffice
 Provides: print-bridge
 Conflicts: print-bridge-desktop
 Description: Headless PrintBridge Agent

@@ -12,7 +12,7 @@
 | Build             | [Vite](https://vite.dev/)                                                            |
 | Backend           | Rust + [Axum](https://docs.rs/axum/latest/axum/) + [Tokio](https://tokio.rs/)        |
 | Storage           | JSON config file + [SQLite](https://www.sqlite.org/)                                 |
-| Office conversion | Windows: Microsoft Office → WPS Office → LibreOffice; macOS/Linux: LibreOffice  |
+| Office conversion | `native`: office2pdf / `system`: Windows: Microsoft Office → WPS Office → LibreOffice; macOS/Linux: LibreOffice  |
 | Platform printing | [PDFium](https://pdfium.googlesource.com/pdfium/) + GDI (Windows) / CUPS `lp` (macOS/Linux)   |
 
 ## Current Architecture
@@ -136,18 +136,24 @@ The current version is designed for these input types:
 
 - PDF
 - PNG/JPEG images. Tasks may use `format: "image"`; the local service detects the actual file content.
-- DOCX/XLSX/PPTX Office files. Windows tries the matching Microsoft Office, WPS Office, and LibreOffice application in that order; macOS/Linux uses the locally installed LibreOffice. PrintBridge converts the file to a temporary PDF before submitting it to the system print queue. Rendering depends on the selected Office software, fonts, and operating-system environment.
+- DOCX, XLSX and PPTX files are converted to a temporary PDF with the selected renderer before printing.
 - Raw printer commands. Use `format: "raw"` and inline `data_base64`.
 
 ### Office Conversion
 
-Office files are first identified from their OOXML container contents, then copied into a task-specific temporary directory with the correct extension. On macOS/Linux, LibreOffice runs headlessly with an isolated user profile, the highest macro-security level, and no trusted locations. Windows first uses Microsoft Word/Excel/PowerPoint COM, then WPS Writer/Spreadsheets/Presentation COM, and finally LibreOffice. Fallback occurs only when the executable or COM server is unavailable, ownership of a newly created process cannot be proven, or required automation security controls are unavailable. Document-open, password, conversion, timeout, and invalid-PDF failures do not fall back.
+Office files are first identified from their OOXML container contents, then copied into a task-specific temporary directory with the correct extension.
+
+**Compatibility change in 0.3.x** — `docx`, `xlsx` and `pptx` default to `renderer: "native"`. The built-in `office2pdf` converter shares the HTML renderer’s Chinese fonts and works without installed Office software. Complex layouts may differ. The Agent stops before printing if a formula lacks a cached result or the converter reports missing content. Set `renderer: "system"` per job for formula recalculation or the previous conversion path. The Agent never switches modes automatically.
+
+Native mode disables Typst’s default fonts and loads Noto Sans SC Regular and Bold and Noto Serif SC Regular. Noto Sans SC is the last fallback. Native conversion checks for missing formula results and accepts cached empty strings. It does not recalculate formulas or verify the freshness of the cache. Font substitutions and partial layout changes produce warnings.
+
+In `system` mode on macOS/Linux, LibreOffice runs headlessly with an isolated user profile, the highest macro-security level, and no trusted locations. Windows first uses Microsoft Word/Excel/PowerPoint COM, then WPS Writer/Spreadsheets/Presentation COM, and finally LibreOffice. Fallback occurs only when the executable or COM server is unavailable, ownership of a newly created process cannot be proven, or required automation security controls are unavailable. Document-open, password, conversion, timeout, and invalid-PDF failures do not fall back.
 
 Windows COM conversion disables macro automation and external-link interaction. It closes only an instance proven to have been created by the current task through its PID, start time, and process name; an existing user process is neither reused nor closed. WPS is considered unavailable when independent ownership cannot be proven. A multi-component WPS installation can be tried when single-component mode continually reuses an existing process. Successful task logs identify the converter actually used.
 
 Before releasing the Windows WPS capability, validate DOCX, XLSX, and PPTX on a real Windows system: conversion succeeds without a visible window, macros do not run, and an already-open user WPS session remains unaffected.
 
-Each conversion is limited to 120 seconds. PrintBridge verifies that the output exists, is non-empty, and begins with `%PDF-`, then removes temporary files. On Windows timeout, it confirms ownership using the process PID, start time, and process name, then terminates only the Office instance started for that task; existing user Office sessions remain untouched.
+The Agent waits up to 120 seconds for conversion. Native jobs share a worker process and reuse its in-memory fonts. On timeout, the Agent terminates the worker and waits for it to exit. The next native job starts a new worker. PrintBridge verifies that the output exists, is non-empty, and begins with `%PDF-`, then removes temporary files. On Windows timeout, it confirms ownership using the process PID, start time, and process name, then terminates only the Office instance started for that task; existing user Office sessions remain untouched.
 
 Raw mode can carry ESC/POS, TSPL, TSPL2, ZPL, EPL, PCL, PostScript, and similar device commands generated by the caller. PrintBridge only submits the bytes to the system print queue as-is. It does not parse these commands and does not generate labels, receipts, or RFID commands.
 
@@ -258,7 +264,7 @@ print-bridge serve
 
 The CLI and GUI share the strongly typed `CommandService`; the GUI executes commands in process, while an external CLI calls a running Agent over local IPC. `serve` exists only in the Linux headless product.
 
-`doctor` only checks local configuration, directory permissions, Agent/IPC state, the service port, printers, the browser, Office converters, remote configuration completeness, and the Headless systemd environment. It does not launch Office, contact the remote task server, submit prints, or change configuration. Office checks are split into `office.docx`, `office.xlsx`, and `office.pptx`; each shows the candidate order and the first passively detected converter. Actual COM activation, process ownership, and conversion capability are verified when a task runs. FAIL exits with 1; WARN-only reports exit with 0. Other stable exits are invalid input 2, Agent not running 3, permission denied 4, and conflict 5.
+`doctor` only checks local configuration, directory permissions, Agent/IPC state, the service port, printers, the browser, Office converters, remote configuration completeness, and the Headless systemd environment. It does not launch Office, contact the remote task server, submit prints, or change configuration. System Office checks are split into `office.docx`, `office.xlsx`, and `office.pptx`; each shows the candidate order and the first passively detected converter. Actual COM activation, process ownership, and conversion capability are verified when a task runs. FAIL exits with 1; WARN-only reports exit with 0. Other stable exits are invalid input 2, Agent not running 3, permission denied 4, and conflict 5.
 
 ## Headless Linux deployment
 
@@ -436,6 +442,7 @@ Office task:
   "request_id": "REQ-OFFICE-001",
   "job_id": "JOB-OFFICE-001",
   "format": "docx",
+  "renderer": "system",
   "file_url": "https://example.com/report.docx",
   "copies": 1,
   "paper": {
@@ -445,7 +452,7 @@ Office task:
 }
 ```
 
-Office files support `docx`, `xlsx`, and `pptx`. The local service uses the current platform's installed Office software to create a temporary PDF before entering the PDF print flow. Windows uses Microsoft Office → WPS Office → LibreOffice for each matching format; macOS/Linux uses LibreOffice. Office tasks only support HTTP(S) `file_url`; data URLs are not supported. The task enters `failed` when all converters are unavailable, conversion fails, or conversion exceeds 120 seconds.
+Office jobs accept an HTTP(S) `file_url` and an optional `renderer` (`native` by default or `system` as shown above). Data URLs and `wait_ms` are invalid. Conversion errors and timeouts set the job status to `failed`.
 
 HTML URL task:
 
@@ -485,7 +492,7 @@ Inline HTML task:
 
 `html` requires an HTTP(S) `file_url` and does not accept inline `html`. `raw-html` requires a non-empty `html` string without `file_url`. Both accept `paper` and `copies` and reject `data_base64`.
 
-**Compatibility change in 0.3.x** — `html` (URL) and `raw-html` (inline) both default to `renderer: "native"`. Set `renderer: "browser"` on each job that needs JavaScript, external assets or Chromium layout. Other formats reject `renderer`.
+**Compatibility change in 0.3.x** — `html` (URL) and `raw-html` (inline) both default to `renderer: "native"`. Set `renderer: "browser"` on each job that needs JavaScript, external assets or Chromium layout. PDF, image and `raw` jobs reject `renderer`.
 
 `native` uses turbo-html2pdf without browser fallback. For `html`, the Agent downloads the UTF-8 document subject to the download size and timeout limits. Use static HTML with inline CSS, PNG/JPEG/SVG data URLs or inline SVG graphics. Scripts and external resources are unsupported. CSS and pagination can differ from Chromium. The job paper takes precedence over `@page`, with zero page margins. Set `body { margin: 0 }` for edge-to-edge labels.
 

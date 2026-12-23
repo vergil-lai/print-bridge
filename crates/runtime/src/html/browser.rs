@@ -1025,7 +1025,7 @@ mod tests {
         for wait_ms in [1_000, 2_400] {
             renderer
                 .render(HtmlRenderRequest {
-                    renderer: crate::protocol::HtmlRendererKind::Browser,
+                    renderer: crate::protocol::RendererKind::Browser,
                     limits: crate::config::AgentConfig::default().limits,
                     source: HtmlSource::Url(
                         Url::parse("https://public.example.com/invoice").unwrap(),
@@ -1066,7 +1066,7 @@ mod tests {
 
         let result = renderer
             .render(HtmlRenderRequest {
-                renderer: crate::protocol::HtmlRendererKind::Browser,
+                renderer: crate::protocol::RendererKind::Browser,
                 limits: crate::config::AgentConfig::default().limits,
                 source: HtmlSource::Inline(format!("<img src=\"{blocked_url}\" />")),
                 allowed_loopback_origin: None,
@@ -1102,7 +1102,7 @@ mod tests {
         let _ = std::fs::remove_file(&output_path);
         let result = renderer
             .render(HtmlRenderRequest {
-                renderer: crate::protocol::HtmlRendererKind::Browser,
+                renderer: crate::protocol::RendererKind::Browser,
                 limits: crate::config::AgentConfig::default().limits,
                 source: HtmlSource::Url(Url::parse("https://public.example.com/").unwrap()),
                 allowed_loopback_origin: None,
@@ -1147,7 +1147,7 @@ mod tests {
 
         let result = renderer
             .render(HtmlRenderRequest {
-                renderer: crate::protocol::HtmlRendererKind::Browser,
+                renderer: crate::protocol::RendererKind::Browser,
                 limits: crate::config::AgentConfig::default().limits,
                 source: HtmlSource::Url(Url::parse("https://public.example.com/").unwrap()),
                 allowed_loopback_origin: None,

@@ -17,6 +17,7 @@ use print_bridge_runtime::{ipc, RuntimeBuilder, RuntimeCommandExecutor};
 
 /// Run the short-lived spooler reader without starting the server runtime.
 fn main() {
+    print_bridge_runtime::office::run_office_worker_if_requested();
     print_bridge_runtime::printing::run_queue_worker_if_requested();
     run()
 }

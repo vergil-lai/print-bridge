@@ -7,7 +7,7 @@ pub mod proxy;
 
 use crate::{
     config::LimitsConfig,
-    protocol::{EffectivePaper, HtmlRendererKind},
+    protocol::{EffectivePaper, RendererKind},
 };
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 use thiserror::Error;
@@ -24,7 +24,7 @@ pub enum HtmlSource {
 #[derive(Debug, Clone)]
 pub struct HtmlRenderRequest {
     pub source: HtmlSource,
-    pub renderer: HtmlRendererKind,
+    pub renderer: RendererKind,
     pub limits: LimitsConfig,
     /// 允许访问的、与提交页面同源的本机 HTML 地址。
     pub allowed_loopback_origin: Option<Url>,
@@ -60,11 +60,16 @@ impl HtmlRenderer for DefaultHtmlRenderer {
     /// 按任务选择渲染器，不根据来源或失败结果切换。
     fn render(&self, request: HtmlRenderRequest) -> HtmlRenderFuture {
         match request.renderer {
-            HtmlRendererKind::Browser => {
+            RendererKind::Browser => {
                 browser::BrowserHtmlRenderer::new(resource_policy::ResourcePolicy::system())
                     .render(request)
             }
-            HtmlRendererKind::Native => native::render(request),
+            RendererKind::Native => native::render(request),
+            RendererKind::System => Box::pin(async {
+                Err(HtmlRenderError::pdf_export(
+                    "system renderer is only available for Office",
+                ))
+            }),
         }
     }
 }

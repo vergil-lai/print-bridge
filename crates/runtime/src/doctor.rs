@@ -228,7 +228,7 @@ fn office_check(code: &str, candidates: &[OfficeCandidateStatus]) -> DoctorCheck
             code,
             DoctorStatus::Pass,
             format!(
-                "Selected {}. Candidates: {}. Runtime activation is verified when an Office print job runs.",
+                "Native office2pdf is built in. Selected {} for renderer=system. Candidates: {}. Activation is verified at conversion time.",
                 selected.name, chain
             ),
             None,
@@ -237,8 +237,8 @@ fn office_check(code: &str, candidates: &[OfficeCandidateStatus]) -> DoctorCheck
         check(
             code,
             DoctorStatus::Warn,
-            format!("No Office converter was detected. Candidates: {chain}."),
-            Some("Install a supported Office converter for this document format."),
+            format!("No system Office converter was detected. Candidates: {chain}."),
+            Some("Only renderer=system requires installed Office software. Native office2pdf is built in."),
         )
     }
 }
@@ -358,6 +358,8 @@ mod tests {
         let result = office_check("office.xlsx", &candidates);
 
         assert_eq!(result.status, DoctorStatus::Warn);
-        assert!(result.message.contains("No Office converter was detected"));
+        assert!(result
+            .message
+            .contains("No system Office converter was detected"));
     }
 }

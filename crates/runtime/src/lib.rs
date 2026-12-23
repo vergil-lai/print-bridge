@@ -9,6 +9,7 @@ pub mod command_executor;
 pub mod doctor;
 pub mod document;
 pub mod download;
+mod fonts;
 pub mod html;
 pub mod ipc;
 pub mod logs;

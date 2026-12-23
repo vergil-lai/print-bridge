@@ -17,4 +17,6 @@ print-bridge-runtime = { path = "../../crates/runtime" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 
 [dev-dependencies]
+serde_json = "1"
 tempfile = "3"
+zip = "4.6.1"

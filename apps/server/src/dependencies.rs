@@ -1,34 +1,12 @@
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+use std::env;
 
-/// 验证 headless 系统用户运行打印和文档转换所需的外部程序。
+/// 验证 headless 打印所需的 CUPS 命令，系统 Office 转换器按任务探测。
 pub fn preflight() -> Result<(), String> {
+    let path = env::var_os("PATH").unwrap_or_default();
     for program in ["lp", "lpstat", "lpoptions"] {
-        require_any(&[program], program, "install cups-client")?;
+        if !env::split_paths(&path).any(|dir| dir.join(program).is_file()) {
+            return Err(format!("missing {program}; install cups-client"));
+        }
     }
-    require_any(
-        &["soffice", "libreoffice"],
-        "LibreOffice",
-        "install libreoffice",
-    )?;
     Ok(())
-}
-
-fn require_any(candidates: &[&str], label: &str, suggestion: &str) -> Result<PathBuf, String> {
-    candidates
-        .iter()
-        .find_map(|candidate| find_on_path(candidate))
-        .ok_or_else(|| format!("missing {label}; {suggestion}"))
-}
-
-fn find_on_path(program: &str) -> Option<PathBuf> {
-    let direct = Path::new(program);
-    if direct.is_absolute() && direct.is_file() {
-        return Some(direct.to_path_buf());
-    }
-    env::split_paths(&env::var_os("PATH")?)
-        .map(|dir| dir.join(program))
-        .find(|path| path.is_file())
 }

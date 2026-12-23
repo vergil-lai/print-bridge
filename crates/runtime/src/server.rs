@@ -615,7 +615,7 @@ fn job_validation_error_response(
         | JobValidationError::HtmlDataBase64NotAllowed
         | JobValidationError::NonHtmlHtmlNotAllowed
         | JobValidationError::NonHtmlWaitNotAllowed
-        | JobValidationError::NonHtmlRendererNotAllowed
+        | JobValidationError::RendererNotAllowed
         | JobValidationError::HtmlWaitOutOfRange => ErrorCode::InvalidMessage,
     };
 

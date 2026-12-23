@@ -1,6 +1,6 @@
 use print_bridge_lib::protocol::{
     is_allowed_origin, validate_file_url, validate_origin, ClientMessage, EffectivePaper,
-    ErrorCode, HtmlRendererKind, JobStatus, JobValidationError, PrintJobInput, ServerMessage,
+    ErrorCode, JobStatus, JobValidationError, PrintJobInput, RendererKind, ServerMessage,
     SupportedFormat,
 };
 use std::str::FromStr;
@@ -116,7 +116,7 @@ fn parses_html_and_raw_html_jobs() {
     .unwrap();
     assert_eq!(url_job.format, SupportedFormat::Html);
     assert_eq!(url_job.wait_ms, Some(1500));
-    assert_eq!(url_job.renderer, Some(HtmlRendererKind::Browser));
+    assert_eq!(url_job.renderer, Some(RendererKind::Browser));
 
     let inline_job: PrintJobInput = serde_json::from_str(
         r#"{
@@ -129,7 +129,7 @@ fn parses_html_and_raw_html_jobs() {
     assert_eq!(inline_job.format, SupportedFormat::RawHtml);
     assert_eq!(
         inline_job.renderer.unwrap_or_default(),
-        HtmlRendererKind::Native
+        RendererKind::Native
     );
     assert!(serde_json::to_value(&inline_job)
         .unwrap()
@@ -139,10 +139,28 @@ fn parses_html_and_raw_html_jobs() {
 }
 
 #[test]
+fn office_renderer_defaults_to_native_and_only_accepts_native_or_system() {
+    for format in ["docx", "xlsx", "pptx"] {
+        let mut input = serde_json::json!({
+            "job_id":"office", "format":format, "file_url":"https://example.com/report"
+        });
+        let job: PrintJobInput = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(job.validate_for_acceptance(1), Ok(()));
+        assert_eq!(job.renderer.unwrap_or_default(), RendererKind::Native);
+        for value in ["native", "system", "browser"] {
+            input["renderer"] = value.into();
+            let job: PrintJobInput = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&job).unwrap()["renderer"], value);
+            assert_eq!(job.validate_for_acceptance(1).is_ok(), value != "browser");
+        }
+    }
+}
+
+#[test]
 fn renderer_only_accepts_native_or_browser_on_html_jobs() {
     let mut input = serde_json::json!({"job_id":"r","format":"raw-html","html":"<b>Label</b>","renderer":"native"});
     let mut job: PrintJobInput = serde_json::from_value(input.clone()).unwrap();
-    assert_eq!(job.renderer, Some(HtmlRendererKind::Native));
+    assert_eq!(job.renderer, Some(RendererKind::Native));
     assert_eq!(job.validate_for_acceptance(1), Ok(()));
     for value in [
         serde_json::json!("auto"),
@@ -156,12 +174,17 @@ fn renderer_only_accepts_native_or_browser_on_html_jobs() {
             "{input}"
         );
     }
+    job.renderer = Some(RendererKind::System);
+    assert_eq!(
+        job.validate_for_acceptance(1),
+        Err(JobValidationError::RendererNotAllowed)
+    );
     job.format = SupportedFormat::Pdf;
     job.file_url = Some("https://example.com/test.pdf".into());
     job.html = None;
     assert_eq!(
         job.validate_for_acceptance(1),
-        Err(JobValidationError::NonHtmlRendererNotAllowed)
+        Err(JobValidationError::RendererNotAllowed)
     );
 }
 
