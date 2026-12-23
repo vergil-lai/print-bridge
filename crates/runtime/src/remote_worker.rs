@@ -119,7 +119,7 @@ pub async fn poll_once(
     for task in tasks {
         match task {
             RemoteTask::Print { request_id, job } => {
-                validate_remote_job(state, &job).await?;
+                validate_remote_jobs(state, std::slice::from_ref(&job)).await?;
                 if enqueue_remote_job(
                     state,
                     store,
@@ -141,9 +141,10 @@ pub async fn poll_once(
                 batch_id,
                 jobs,
             } => {
+                // 整批校验通过后才能写去重记录，否则重试会跳过尚未入队的任务。
+                validate_remote_jobs(state, &jobs).await?;
                 let mut new_jobs = Vec::new();
                 for job in jobs {
-                    validate_remote_job(state, &job).await?;
                     if record_remote_job(store, &target, &now, &request_id, Some(&batch_id), &job)?
                     {
                         new_jobs.push(job);
@@ -169,13 +170,16 @@ pub async fn poll_once(
     Ok(outcome)
 }
 
-async fn validate_remote_job(
+/// 使用同一份大小限制校验本次远程任务。
+async fn validate_remote_jobs(
     state: &AgentState,
-    job: &PrintJobInput,
+    jobs: &[PrintJobInput],
 ) -> Result<(), RemoteWorkerError> {
     let max_file_size_mb = state.config.read().await.limits.max_file_size_mb;
-    job.validate_for_acceptance(max_file_size_mb)
-        .map_err(|error| RemoteWorkerError::InvalidTask(error.to_string()))
+    jobs.iter().try_for_each(|job| {
+        job.validate_for_acceptance(max_file_size_mb)
+            .map_err(|error| RemoteWorkerError::InvalidTask(error.to_string()))
+    })
 }
 
 /// 执行一次待回报状态事件投递。

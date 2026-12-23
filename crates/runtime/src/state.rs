@@ -1,6 +1,6 @@
 use crate::{
     config::{AgentConfig, MIN_REMOTE_MAX_REPORT_RETRIES, MIN_REMOTE_POLL_INTERVAL_SECONDS},
-    html::{browser::BrowserHtmlRenderer, resource_policy::ResourcePolicy, HtmlRenderer},
+    html::{default_html_renderer, HtmlRenderer},
     ip_whitelist::validate_allowed_ip_entry,
     logs::LogStore,
     logs::TaskLogEntry,
@@ -285,10 +285,6 @@ fn inherit_config_access(file: &std::fs::File, path: &std::path::Path) -> io::Re
         fchown(file, Some(owner.uid()), Some(owner.gid()))?;
     }
     file.set_permissions(std::fs::Permissions::from_mode(mode))
-}
-
-fn default_html_renderer() -> Arc<dyn HtmlRenderer> {
-    Arc::new(BrowserHtmlRenderer::new(ResourcePolicy::system()))
 }
 
 #[cfg(test)]

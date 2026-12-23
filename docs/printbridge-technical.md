@@ -456,6 +456,7 @@ HTML URL 任务：
   "job_id": "JOB-HTML-001",
   "format": "html",
   "file_url": "https://example.com/invoice/1",
+  "renderer": "browser",
   "wait_ms": 1000,
   "copies": 1,
   "paper": {
@@ -473,8 +474,7 @@ HTML URL 任务：
   "request_id": "REQ-RAW-HTML-001",
   "job_id": "JOB-RAW-HTML-001",
   "format": "raw-html",
-  "html": "<main><h1>Invoice</h1></main>",
-  "wait_ms": 1000,
+  "html": "<main><h1>出库单</h1></main>",
   "copies": 1,
   "paper": {
     "width_mm": 210,
@@ -483,13 +483,23 @@ HTML URL 任务：
 }
 ```
 
-`html` 必须提供 HTTP(S) `file_url`，不接受内联 `html` 或 `data_base64`；`raw-html` 必须提供非空 `html`，不接受 `file_url` 或 `data_base64`。两种 HTML 任务的 `wait_ms` 可为 0 到 30000 毫秒，且支持 `copies` 和 `paper`。
+`html` 必须提供 HTTP(S) `file_url`，不接受内联 `html`。`raw-html` 必须提供非空 `html`，不接受 `file_url`。两者均支持 `copies` 和 `paper`，不接受 `data_base64`。
 
-浏览器端 JSSDK 使用 `fileUrl`、`waitMs` 并只序列化协议字段；HTML 到 PDF 的下载、渲染和打印都由本机 Agent 完成。HTML 页面及其 CSS、图片、脚本等加载资源仅允许公开 HTTP/HTTPS 地址；`file:`、本机地址和私网地址均会被拒绝。
+**0.3.x 兼容性变更** — `html`（网页地址）和 `raw-html`（内联源码）均默认使用 `renderer: "native"`。依赖 JavaScript、外部资源或 Chromium 排版的任务请显式指定 `renderer: "browser"`。其他格式不接受 `renderer`。
+
+`native` 使用内置 turbo-html2pdf 引擎，不回退到浏览器。对于 `html`，Agent 按下载大小和超时限制获取 UTF-8 文档。请使用静态 HTML、内联 CSS、PNG/JPEG/SVG 的 data URL 或内联 SVG 图形。脚本和外部资源不受支持。CSS 和分页效果可能与 Chromium 不同。按任务纸张尺寸输出，页边距为零，优先于文档的 `@page`。标签需要贴边时请设置 `body { margin: 0 }`。
+
+原生引擎按打印环境处理 `@media` 和 `<style media>` 中的 `print`、`screen`、`all`。含复杂媒体条件、SVG 文字或 SVG 内嵌 SVG 图片的模板请指定 `renderer: "browser"`，否则任务会在送印前失败。也可以把 SVG 文字转成路径。
+
+原生引擎在解码前检查像素数，单图最多 1,600 万像素，每个任务累计最多 3,200 万像素。SVG 按栅格化尺寸计算。同一任务中重复使用相同的内联 SVG 或相同的图片 data URL 只计一次。
+
+内置 Noto Sans SC 常规、粗体和 Noto Serif SC 常规。微软雅黑、黑体、苹方及 sans-serif 映射到 Noto Sans SC，宋体和 serif 映射到 Noto Serif SC。
+
+JSSDK 对应字段为 `fileUrl`、`renderer` 和 `waitMs`。两种格式均接受 0 到 30000 毫秒的 `wait_ms`。`browser` 在页面加载后等待，默认 1000 毫秒。`native` 忽略该值。
 
 ### HTML 渲染前置条件与超时边界
 
-HTML 渲染不随 PrintBridge 打包浏览器。所有平台和运行模式都必须使用已安装的 Chromium 系浏览器；不提供原生 WebView fallback：
+两种引擎均检查网页地址和每次重定向。默认只允许公网地址。使用 `http://127.0.0.1:6688/label` 等受支持的本机回环地址时，协议、主机和端口必须与已获准连接的 WebSocket Origin 完全一致。浏览器加载页面资源时也会经过过滤代理。
 
 | 平台 | 浏览器渲染器 |
 | --- | --- |
@@ -497,11 +507,11 @@ HTML 渲染不随 PrintBridge 打包浏览器。所有平台和运行模式都�
 | macOS | Chrome → Chromium |
 | Linux | Chrome → Chromium |
 
-GUI 和 `print-bridge serve`（包括 systemd 托管的 headless 包）都遵循此要求；没有可用浏览器时，HTML 任务会返回 renderer-unavailable（`RendererUnavailable`）失败。
+桌面端与 Linux headless 服务均可在无浏览器环境启动。只有 `renderer: "browser"` 任务需要安装 Chromium 系浏览器，缺少浏览器时会返回 `RendererUnavailable`。
 
 代理会安全拦截没有 `Referer` 或 `Origin` 的被拒资源；但这类请求无法可靠关联到当前 HTML 页面，任务历史未必记录 `BlockedResource`，生成的 PDF 也可能缺少该资源。
 
-渲染使用总 deadline 的协作式取消：超时后不会开始后续浏览器阶段；已经开始的同步浏览器调用会在自身有界等待结束后返回并清理资源，不承诺跨进程的立即强制终止。
+浏览器渲染使用统一的超时时间。超时后，Agent 不再启动后续浏览器操作。已开始的同步调用会在自身的等待时限内返回，随后清理资源，浏览器进程可能不会立即退出。
 
 raw 任务：
 

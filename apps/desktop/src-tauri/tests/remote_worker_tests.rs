@@ -38,6 +38,36 @@ async fn poll_once_enqueues_new_remote_jobs() {
 }
 
 #[tokio::test]
+async fn invalid_batch_does_not_consume_job_ids_before_retry() {
+    let batch = r#"{
+        "type":"print_batch","request_id":"REQ","batch_id":"B",
+        "jobs":[
+            {"job_id":"A","format":"raw-html","html":"<p>A</p>"},
+            {"job_id":"B","format":"pdf","file_url":"https://example.com/b.pdf","renderer":"native"}
+        ]
+    }"#;
+    let corrected = batch.replace(r#","renderer":"native""#, "");
+    let server =
+        TestServer::with_responses([response("200 OK", batch), response("200 OK", &corrected)]);
+    let state = state(server.url());
+    let client = RemoteClient::default();
+    let first = poll_once(&state, &client).await;
+    let pending = state.queue.lock().await.pop_next();
+    let retry = poll_once(&state, &client).await.unwrap();
+
+    assert!(matches!(
+        first,
+        Err(print_bridge_lib::remote_worker::RemoteWorkerError::InvalidTask(_))
+    ));
+    assert!(pending.is_none());
+    assert_eq!((retry.enqueued, retry.duplicated), (2, 0));
+    let mut queue = state.queue.lock().await;
+    assert_eq!(queue.pop_next().unwrap().job.job_id, "A");
+    assert_eq!(queue.pop_next().unwrap().job.job_id, "B");
+    assert!(queue.pop_next().is_none());
+}
+
+#[tokio::test]
 async fn report_pending_once_marks_2xx_events_delivered() {
     let server = TestServer::start(response("204 No Content", ""));
     let state = state(server.url());
@@ -96,12 +126,18 @@ struct TestServer {
 
 impl TestServer {
     fn start(response: String) -> Self {
+        Self::with_responses([response])
+    }
+
+    fn with_responses<const N: usize>(responses: [String; N]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = read_request(&mut stream);
-            stream.write_all(response.as_bytes()).unwrap();
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = read_request(&mut stream);
+                stream.write_all(response.as_bytes()).unwrap();
+            }
         });
 
         Self {

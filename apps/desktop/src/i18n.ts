@@ -89,11 +89,11 @@ export const messages = {
           failSuggestion: '检查系统打印服务和 PrintBridge 权限',
         },
         browser: {
-          title: 'HTML 打印浏览器',
+          title: 'HTML 浏览器渲染',
           pass: '已检测到可用浏览器',
           warn: '未检测到可用浏览器',
           fail: '浏览器检测失败',
-          warnSuggestion: '安装 Chrome 或 Chromium',
+          warnSuggestion: '仅 renderer=browser 需要 Chrome 或 Chromium，默认原生渲染无需浏览器',
           failSuggestion: '检查 Chrome 或 Chromium 安装和执行权限',
         },
         docx: {
@@ -515,11 +515,11 @@ export const messages = {
           failSuggestion: 'Verify the system print service and PrintBridge permissions',
         },
         browser: {
-          title: 'HTML printing browser',
+          title: 'Browser rendering for HTML',
           pass: 'A supported browser was detected',
           warn: 'No supported browser was detected',
           fail: 'Browser detection failed',
-          warnSuggestion: 'Install Chrome or Chromium',
+          warnSuggestion: 'Only renderer=browser needs Chrome or Chromium. Native rendering is the default.',
           failSuggestion: 'Verify the Chrome or Chromium installation and execute permission',
         },
         docx: {

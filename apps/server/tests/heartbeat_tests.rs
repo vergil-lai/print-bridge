@@ -111,7 +111,7 @@ async fn snapshot(listener: &TcpListener) -> String {
 async fn hung_inventory_process_is_killed_before_the_next_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    for name in ["lp", "lpoptions", "soffice", "chromium"] {
+    for name in ["lp", "lpoptions", "soffice"] {
         fs::write(root.join(name), "").unwrap();
     }
     let lpstat = root.join("lpstat");

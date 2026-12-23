@@ -702,12 +702,6 @@ impl HtmlRenderError {
             message: error.to_string(),
         }
     }
-
-    fn pdf_export(error: impl std::fmt::Display) -> Self {
-        Self::PdfExport {
-            message: error.to_string(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1031,6 +1025,8 @@ mod tests {
         for wait_ms in [1_000, 2_400] {
             renderer
                 .render(HtmlRenderRequest {
+                    renderer: crate::protocol::HtmlRendererKind::Browser,
+                    limits: crate::config::AgentConfig::default().limits,
                     source: HtmlSource::Url(
                         Url::parse("https://public.example.com/invoice").unwrap(),
                     ),
@@ -1070,6 +1066,8 @@ mod tests {
 
         let result = renderer
             .render(HtmlRenderRequest {
+                renderer: crate::protocol::HtmlRendererKind::Browser,
+                limits: crate::config::AgentConfig::default().limits,
                 source: HtmlSource::Inline(format!("<img src=\"{blocked_url}\" />")),
                 allowed_loopback_origin: None,
                 paper: EffectivePaper {
@@ -1104,6 +1102,8 @@ mod tests {
         let _ = std::fs::remove_file(&output_path);
         let result = renderer
             .render(HtmlRenderRequest {
+                renderer: crate::protocol::HtmlRendererKind::Browser,
+                limits: crate::config::AgentConfig::default().limits,
                 source: HtmlSource::Url(Url::parse("https://public.example.com/").unwrap()),
                 allowed_loopback_origin: None,
                 paper: EffectivePaper {
@@ -1147,6 +1147,8 @@ mod tests {
 
         let result = renderer
             .render(HtmlRenderRequest {
+                renderer: crate::protocol::HtmlRendererKind::Browser,
+                limits: crate::config::AgentConfig::default().limits,
                 source: HtmlSource::Url(Url::parse("https://public.example.com/").unwrap()),
                 allowed_loopback_origin: None,
                 paper: EffectivePaper {

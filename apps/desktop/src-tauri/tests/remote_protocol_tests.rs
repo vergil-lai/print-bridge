@@ -1,5 +1,5 @@
 use print_bridge_lib::{
-    protocol::SupportedFormat,
+    protocol::{HtmlRendererKind, SupportedFormat},
     remote_protocol::{parse_remote_tasks, RemoteProtocolError, RemoteTask},
 };
 
@@ -35,6 +35,7 @@ fn parses_single_remote_html_print_task() {
         "job_id": "JOB-HTML-001",
         "format": "html",
         "file_url": "https://example.com/invoice/1",
+        "renderer": "browser",
         "wait_ms": 1500
     }"#;
 
@@ -44,6 +45,7 @@ fn parses_single_remote_html_print_task() {
         RemoteTask::Print { job, .. } => {
             assert_eq!(job.format, SupportedFormat::Html);
             assert_eq!(job.wait_ms, Some(1500));
+            assert_eq!(job.renderer, Some(HtmlRendererKind::Browser));
         }
         other => panic!("expected print task, got {other:?}"),
     }
@@ -82,6 +84,7 @@ fn parses_remote_print_batch_task() {
                 "job_id": "B-001",
                 "format": "raw-html",
                 "html": "<main>batch invoice</main>",
+                "renderer": "native",
                 "wait_ms": 0
             }
         ]
@@ -100,6 +103,7 @@ fn parses_remote_print_batch_task() {
             assert_eq!(batch_id, "BATCH-001");
             assert_eq!(jobs.len(), 2);
             assert_eq!(jobs[1].format, SupportedFormat::RawHtml);
+            assert_eq!(jobs[1].renderer, Some(HtmlRendererKind::Native));
             assert_eq!(jobs[1].html.as_deref(), Some("<main>batch invoice</main>"));
         }
         other => panic!("expected print_batch task, got {other:?}"),

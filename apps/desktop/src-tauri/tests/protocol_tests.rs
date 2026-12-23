@@ -1,6 +1,7 @@
 use print_bridge_lib::protocol::{
     is_allowed_origin, validate_file_url, validate_origin, ClientMessage, EffectivePaper,
-    ErrorCode, JobStatus, JobValidationError, PrintJobInput, ServerMessage, SupportedFormat,
+    ErrorCode, HtmlRendererKind, JobStatus, JobValidationError, PrintJobInput, ServerMessage,
+    SupportedFormat,
 };
 use std::str::FromStr;
 
@@ -107,6 +108,7 @@ fn parses_html_and_raw_html_jobs() {
         r#"{
             "job_id":"html-url",
             "format":"html",
+            "renderer":"browser",
             "file_url":"https://example.com/invoice/1",
             "wait_ms":1500
         }"#,
@@ -114,6 +116,7 @@ fn parses_html_and_raw_html_jobs() {
     .unwrap();
     assert_eq!(url_job.format, SupportedFormat::Html);
     assert_eq!(url_job.wait_ms, Some(1500));
+    assert_eq!(url_job.renderer, Some(HtmlRendererKind::Browser));
 
     let inline_job: PrintJobInput = serde_json::from_str(
         r#"{
@@ -124,7 +127,42 @@ fn parses_html_and_raw_html_jobs() {
     )
     .unwrap();
     assert_eq!(inline_job.format, SupportedFormat::RawHtml);
+    assert_eq!(
+        inline_job.renderer.unwrap_or_default(),
+        HtmlRendererKind::Native
+    );
+    assert!(serde_json::to_value(&inline_job)
+        .unwrap()
+        .get("renderer")
+        .is_none());
     assert_eq!(inline_job.html.as_deref(), Some("<main>invoice</main>"));
+}
+
+#[test]
+fn renderer_only_accepts_native_or_browser_on_html_jobs() {
+    let mut input = serde_json::json!({"job_id":"r","format":"raw-html","html":"<b>Label</b>","renderer":"native"});
+    let mut job: PrintJobInput = serde_json::from_value(input.clone()).unwrap();
+    assert_eq!(job.renderer, Some(HtmlRendererKind::Native));
+    assert_eq!(job.validate_for_acceptance(1), Ok(()));
+    for value in [
+        serde_json::json!("auto"),
+        serde_json::json!("Browser"),
+        serde_json::json!(null),
+        serde_json::json!({"native":null}),
+    ] {
+        input["renderer"] = value;
+        assert!(
+            serde_json::from_value::<PrintJobInput>(input.clone()).is_err(),
+            "{input}"
+        );
+    }
+    job.format = SupportedFormat::Pdf;
+    job.file_url = Some("https://example.com/test.pdf".into());
+    job.html = None;
+    assert_eq!(
+        job.validate_for_acceptance(1),
+        Err(JobValidationError::NonHtmlRendererNotAllowed)
+    );
 }
 
 #[test]
@@ -136,6 +174,7 @@ fn validates_html_field_combinations_and_wait_range() {
         file_url: Some("https://example.com/page".into()),
         data_base64: None,
         html: None,
+        renderer: None,
         wait_ms: Some(30_000),
         copies: Some(1),
         paper: None,
@@ -178,6 +217,7 @@ fn html_file_jobs_require_absolute_http_or_https_urls() {
         file_url: Some("https://example.com/invoice".into()),
         data_base64: None,
         html: None,
+        renderer: None,
         wait_ms: None,
         copies: Some(1),
         paper: None,
@@ -213,6 +253,7 @@ fn validates_raw_html_and_non_html_field_combinations() {
         file_url: None,
         data_base64: None,
         html: None,
+        renderer: None,
         wait_ms: Some(0),
         copies: Some(1),
         paper: None,
@@ -260,6 +301,7 @@ fn validates_raw_html_and_non_html_field_combinations() {
         file_url: Some("https://example.com/document.pdf".into()),
         data_base64: None,
         html: Some("<main>forbidden</main>".into()),
+        renderer: None,
         wait_ms: None,
         copies: Some(1),
         paper: None,
@@ -283,6 +325,7 @@ fn validates_raw_html_and_non_html_field_combinations() {
         file_url: None,
         data_base64: Some("XlhB".into()),
         html: Some("<main>forbidden</main>".into()),
+        renderer: None,
         wait_ms: None,
         copies: None,
         paper: None,

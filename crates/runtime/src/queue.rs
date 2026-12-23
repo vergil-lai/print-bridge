@@ -86,6 +86,8 @@ impl ProcessJobError {
             Self::Html(e) => match e {
                 HtmlRenderError::RendererUnavailable { .. } => "HTML renderer unavailable",
                 HtmlRenderError::BlockedResource { .. } => "HTML resource blocked",
+                HtmlRenderError::Download(_) => "HTML document download failed",
+                HtmlRenderError::Unsupported(reason) => reason,
                 HtmlRenderError::Navigation { .. } => "HTML navigation failed",
                 HtmlRenderError::Timeout { .. } => "HTML rendering timed out",
                 HtmlRenderError::PdfExport { .. } => "HTML PDF export failed",
@@ -174,7 +176,7 @@ async fn process_job_inner(
         SupportedFormat::Html | SupportedFormat::RawHtml
     ) {
         let options = resolve_print_options(queued_job, &config)?;
-        return print_html_job(state, queued_job, &options).await;
+        return print_html_job(state, queued_job, &options, config.limits).await;
     }
 
     if queued_job.job.format == SupportedFormat::Raw {
@@ -243,6 +245,7 @@ async fn print_html_job(
     state: &AgentState,
     queued_job: &QueuedJob,
     options: &PrintOptions,
+    limits: crate::config::LimitsConfig,
 ) -> Result<(), ProcessJobError> {
     let source = match queued_job.job.format {
         SupportedFormat::Html => {
@@ -264,6 +267,8 @@ async fn print_html_job(
         std::env::temp_dir().join(format!("print-bridge-html-{}.pdf", Uuid::now_v7()));
     let request = HtmlRenderRequest {
         source,
+        renderer: queued_job.job.renderer.unwrap_or_default(),
+        limits,
         allowed_loopback_origin: queued_job
             .html_local_origin
             .as_deref()
@@ -1035,6 +1040,10 @@ mod worker_tests {
             assert_eq!(requests.len(), 1);
             assert!(matches!(requests[0].source, HtmlSource::Url(_)));
             assert_eq!(
+                requests[0].renderer,
+                crate::protocol::HtmlRendererKind::Native
+            );
+            assert_eq!(
                 requests[0]
                     .allowed_loopback_origin
                     .as_ref()
@@ -1065,6 +1074,50 @@ mod worker_tests {
     }
 
     #[tokio::test]
+    async fn default_url_job_fetches_static_html_and_submits_native_pdf() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/label",
+            axum::routing::get(|| async { axum::response::Html("<main>静态标签</main>") }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let backend = MockPrintBackend::default();
+        let calls = backend.calls.clone();
+        let state = AgentState::with_printing(
+            config_with_defaults(Some(default_paper())),
+            Box::new(backend),
+        );
+        let mut queued = queued_job(job_with(
+            "native-url",
+            SupportedFormat::Html,
+            &format!("{origin}/label"),
+            1,
+            None,
+        ));
+        queued.html_local_origin = Some(origin);
+        queued.job.wait_ms = Some(30_000);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            process_job(&state, queued),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let logs = state.logs.lock().await.recent();
+        assert!(
+            logs.iter()
+                .any(|entry| entry.message == "rendering html with turbo-html2pdf"),
+            "{logs:?}"
+        );
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let doc = lopdf::Document::load_mem(&calls[0].path_bytes).unwrap();
+        assert!(doc.extract_text(&[1]).unwrap().contains("静态标签"));
+        assert!(!calls[0].path.exists());
+    }
+
+    #[tokio::test]
     async fn process_raw_html_uses_inline_source_and_wait_override() {
         let renderer = FakeHtmlRenderer::default();
         let render_calls = renderer.calls.clone();
@@ -1078,6 +1131,7 @@ mod worker_tests {
         let mut job = job_with("raw-html-job", SupportedFormat::RawHtml, "", 2, None);
         job.file_url = None;
         job.html = Some("<h1>Label</h1>".to_string());
+        job.renderer = Some(crate::protocol::HtmlRendererKind::Browser);
         job.wait_ms = Some(2_400);
 
         process_job(&state, queued_job(job)).await;
@@ -1089,6 +1143,10 @@ mod worker_tests {
             HtmlSource::Inline(html) if html == "<h1>Label</h1>"
         ));
         assert_eq!(requests[0].wait_ms, 2_400);
+        assert_eq!(
+            requests[0].renderer,
+            crate::protocol::HtmlRendererKind::Browser
+        );
         drop(requests);
         assert_eq!(print_calls.lock().unwrap().len(), 1);
     }
@@ -1681,6 +1739,7 @@ mod worker_tests {
             file_url: Some(file_url.to_string()),
             data_base64: None,
             html: None,
+            renderer: None,
             wait_ms: None,
             copies: Some(copies),
             paper,
@@ -1695,6 +1754,7 @@ mod worker_tests {
             file_url: None,
             data_base64: Some(data_base64.to_string()),
             html: None,
+            renderer: None,
             wait_ms: None,
             copies: None,
             paper: None,

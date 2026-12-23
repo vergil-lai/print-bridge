@@ -1,9 +1,7 @@
 use print_bridge_lib::{
     html::{
-        browser::{BrowserHtmlRenderer, BrowserLocator},
-        proxy::FilteringProxy,
-        resource_policy::ResourcePolicy,
-        HtmlRenderError, HtmlRenderRequest, HtmlRenderer, HtmlSource,
+        browser::BrowserLocator, proxy::FilteringProxy, resource_policy::ResourcePolicy,
+        HtmlRenderError, HtmlRenderRequest, HtmlSource,
     },
     protocol::EffectivePaper,
 };
@@ -33,10 +31,12 @@ fn browser_renders_css_image_font_and_javascript_fixture_to_pdf() {
 
     let directory = tempfile::tempdir().unwrap();
     let output_path = directory.path().join("public-assets.pdf");
-    let renderer = BrowserHtmlRenderer::new(ResourcePolicy::system());
+    let renderer = print_bridge_lib::state::AgentState::new(Default::default()).html_renderer;
     let result = tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(renderer.render(HtmlRenderRequest {
+            renderer: print_bridge_lib::protocol::HtmlRendererKind::Browser,
+            limits: print_bridge_lib::config::AgentConfig::default().limits,
             source: HtmlSource::Inline(PUBLIC_ASSETS_HTML.to_string()),
             allowed_loopback_origin: None,
             paper: EffectivePaper {
@@ -49,6 +49,7 @@ fn browser_renders_css_image_font_and_javascript_fixture_to_pdf() {
         .unwrap();
 
     assert_eq!(result.output_path, output_path);
+    assert_eq!(result.renderer, "chromium");
     let pdf = std::fs::read(&output_path).unwrap();
     assert!(pdf.starts_with(b"%PDF-"), "PDF header is missing");
     assert!(pdf.len() > 5, "PDF is empty");
@@ -77,10 +78,12 @@ fn browser_reports_a_loopback_page_resource_without_connecting_to_it() {
     listener.set_nonblocking(true).unwrap();
     let blocked_url = format!("http://{}/private.png", listener.local_addr().unwrap());
     let directory = tempfile::tempdir().unwrap();
-    let renderer = BrowserHtmlRenderer::new(ResourcePolicy::system());
+    let renderer = print_bridge_lib::state::AgentState::new(Default::default()).html_renderer;
     let result = tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(renderer.render(HtmlRenderRequest {
+            renderer: print_bridge_lib::protocol::HtmlRendererKind::Browser,
+            limits: print_bridge_lib::config::AgentConfig::default().limits,
             source: HtmlSource::Inline(format!("<img src=\"{blocked_url}\" />")),
             allowed_loopback_origin: None,
             paper: EffectivePaper {

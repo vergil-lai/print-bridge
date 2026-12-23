@@ -12,6 +12,7 @@ fn job(job_id: &str) -> PrintJobInput {
         file_url: Some(format!("https://example.com/{job_id}.pdf")),
         data_base64: None,
         html: None,
+        renderer: None,
         wait_ms: None,
         copies: Some(1),
         paper: None,

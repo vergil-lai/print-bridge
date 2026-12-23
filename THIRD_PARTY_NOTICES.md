@@ -3,6 +3,15 @@
 This project includes or may distribute third-party components under their own
 licenses.
 
+## Native HTML renderer and embedded Chinese fonts
+
+The raw-html renderer uses [turbo-html2pdf-core](https://github.com/miaskiewicz/turbo-html2pdf)
+and [turbo-dom](https://github.com/miaskiewicz/turbo-dom) under MIT.
+It embeds Noto Sans SC Regular and Bold and Noto
+Serif SC Regular from the [Noto CJK regional subsets](https://github.com/notofonts/noto-cjk/tree/f8d157532fbfaeda587e826d4cd5b21a49186f7c).
+The [copyright notices, MIT license and SIL Open Font License 1.1](crates/runtime/assets/raw-html-licenses.txt)
+ship with the desktop and server packages.
+
 ## PDFium for Windows x64
 
 PrintBridge loads `pdfium.dll` in the Windows print worker. The installer

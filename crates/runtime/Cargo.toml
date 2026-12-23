@@ -12,6 +12,7 @@ print-bridge-core = { path = "../core" }
 axum = { version = "0.8.9", features = ["ws", "json"] }
 base64 = "0.22.1"
 bytes = "1"
+cssparser = "0.37"
 futures-util = "0.3.32"
 headless_chrome = { version = "1.0.22", default-features = false, features = ["offline"] }
 http-body-util = "0.1"
@@ -24,6 +25,7 @@ log = "0.4"
 mime_guess = "2.0.5"
 printpdf = { version = "0.9.1", features = ["images"] }
 reqwest = { version = "0.13.4", features = ["rustls", "stream", "json"] }
+roxmltree = "0.20"
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -34,6 +36,7 @@ sha2 = "0.10"
 time = { version = "0.3.53", features = ["formatting", "macros", "parsing"] }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net", "io-util"] }
 tokio-util = { version = "0.7.18", features = ["rt"] }
+turbo-html2pdf-core = { version = "=0.8.11", default-features = false, features = ["svg"] }
 url = "2.5.8"
 uuid = { version = "1.23.4", features = ["v7", "serde"] }
 zeroize = "1"
@@ -44,5 +47,6 @@ version = "0.61"
 features = ["Win32_Security", "Win32_System_Threading",  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Storage_Xps"]
 
 [dev-dependencies]
+lopdf = { version = "0.39", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

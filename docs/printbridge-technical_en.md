@@ -456,6 +456,7 @@ HTML URL task:
   "job_id": "JOB-HTML-001",
   "format": "html",
   "file_url": "https://example.com/invoice/1",
+  "renderer": "browser",
   "wait_ms": 1000,
   "copies": 1,
   "paper": {
@@ -474,7 +475,6 @@ Inline HTML task:
   "job_id": "JOB-RAW-HTML-001",
   "format": "raw-html",
   "html": "<main><h1>Invoice</h1></main>",
-  "wait_ms": 1000,
   "copies": 1,
   "paper": {
     "width_mm": 210,
@@ -483,13 +483,23 @@ Inline HTML task:
 }
 ```
 
-`html` requires an HTTP(S) `file_url` and does not accept inline `html` or `data_base64`; `raw-html` requires a non-empty `html` and does not accept `file_url` or `data_base64`. Both HTML task types accept `wait_ms` from 0 to 30000 milliseconds and support `copies` and `paper`.
+`html` requires an HTTP(S) `file_url` and does not accept inline `html`. `raw-html` requires a non-empty `html` string without `file_url`. Both accept `paper` and `copies` and reject `data_base64`.
 
-The browser JSSDK uses `fileUrl` and `waitMs` and only serializes protocol fields. The local Agent downloads, renders, and prints HTML as PDF. The HTML page and every loaded resource, including CSS, images, and scripts, may use only public HTTP/HTTPS addresses; `file:`, local, and private-network addresses are rejected.
+**Compatibility change in 0.3.x** — `html` (URL) and `raw-html` (inline) both default to `renderer: "native"`. Set `renderer: "browser"` on each job that needs JavaScript, external assets or Chromium layout. Other formats reject `renderer`.
+
+`native` uses turbo-html2pdf without browser fallback. For `html`, the Agent downloads the UTF-8 document subject to the download size and timeout limits. Use static HTML with inline CSS, PNG/JPEG/SVG data URLs or inline SVG graphics. Scripts and external resources are unsupported. CSS and pagination can differ from Chromium. The job paper takes precedence over `@page`, with zero page margins. Set `body { margin: 0 }` for edge-to-edge labels.
+
+The native engine evaluates `print`, `screen` and `all` in `@media` and `<style media>` for print. Use `renderer: "browser"` for complex media conditions, SVG text or SVG images embedded inside other SVGs. Otherwise the job fails before submission. You can also convert SVG text to paths.
+
+The native engine checks image sizes before decoding. It allows up to 16 million pixels per image and 32 million pixels per job. SVGs count at their rasterized dimensions. Repeated identical inline SVGs or identical image data URLs count once per job.
+
+The Agent embeds Noto Sans SC Regular and Bold and Noto Serif SC Regular. Microsoft YaHei, SimHei, PingFang SC and sans-serif map to Noto Sans SC. SimSun and serif map to Noto Serif SC.
+
+The SDK fields are `fileUrl`, `renderer` and `waitMs`. Both formats accept `wait_ms` from 0 to 30000 ms. `browser` waits after page load (default 1000 ms). `native` ignores the value.
 
 ### HTML Rendering Prerequisites and Timeout Boundary
 
-HTML rendering does not bundle a browser. Every platform and runtime mode requires an installed Chromium-family browser; native WebView fallbacks are not provided:
+Both engines check the document URL and each redirect. Only public addresses are allowed, except for an approved loopback URL such as `http://127.0.0.1:6688/label` with exactly the same scheme, host and port as the WebSocket Origin. Browser resource requests also pass through the filtering proxy.
 
 | Platform | Browser renderer |
 | --- | --- |
@@ -497,11 +507,11 @@ HTML rendering does not bundle a browser. Every platform and runtime mode requir
 | macOS | Chrome → Chromium |
 | Linux | Chrome → Chromium |
 
-Both the GUI and `print-bridge serve`, including systemd-managed headless package deployments, follow this requirement. Without a usable browser, an HTML task returns a renderer-unavailable (`RendererUnavailable`) failure.
+The desktop Agent and Linux headless server can start without a browser. Only `renderer: "browser"` jobs require an installed Chromium-family browser and fail with `RendererUnavailable` if none is available.
 
 The proxy still safely blocks a rejected resource without `Referer` or `Origin`; however, it cannot reliably associate that request with the current HTML page. Task history may therefore omit `BlockedResource`, and the resulting PDF may omit that resource.
 
-Rendering uses cooperative cancellation at a total deadline: after timeout it does not start later browser stages; an already-started synchronous browser operation returns through its own bounded wait before resources are cleaned up. It does not promise immediate cross-process termination.
+Browser rendering uses a single deadline. After timeout, the Agent skips subsequent browser stages and lets an in-progress synchronous call finish within its own time limit before cleanup. The browser process may take time to exit.
 
 Raw task:
 

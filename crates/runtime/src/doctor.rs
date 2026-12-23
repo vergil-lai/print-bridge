@@ -188,7 +188,7 @@ fn browser_check(result: Result<BrowserExecutable, HtmlRenderError>) -> DoctorCh
             "browser.available",
             DoctorStatus::Warn,
             error.to_string(),
-            Some("Install Chrome or Chromium for HTML printing."),
+            Some("Install Chrome or Chromium for renderer=browser. Native HTML printing needs no browser."),
         ),
     }
 }

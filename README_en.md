@@ -143,7 +143,7 @@ PrintBridge does not bundle an Office converter. The Office print job fails when
 
 ## HTML Printing
 
-`html` prints an HTML page at a public URL and requires an HTTP(S) `file_url`; `raw-html` prints inline HTML and requires a non-empty `html` field with no `file_url`. Both HTML task types support `wait_ms` (0 to 30000 milliseconds), `copies`, and `paper`:
+`html` prints a URL supplied in `file_url`. `raw-html` prints a non-empty inline `html` string without `file_url`. Both support `copies` and `paper`.
 
 ```json
 {
@@ -151,6 +151,7 @@ PrintBridge does not bundle an Office converter. The Office print job fails when
   "job_id": "JOB-HTML-001",
   "format": "html",
   "file_url": "https://example.com/invoice/1",
+  "renderer": "browser",
   "wait_ms": 1000,
   "copies": 1,
   "paper": { "width_mm": 210, "height_mm": 297 }
@@ -163,15 +164,24 @@ PrintBridge does not bundle an Office converter. The Office print job fails when
   "job_id": "JOB-RAW-HTML-001",
   "format": "raw-html",
   "html": "<main><h1>Invoice</h1></main>",
-  "wait_ms": 1000,
   "copies": 1,
   "paper": { "width_mm": 210, "height_mm": 297 }
 }
 ```
 
-The browser JSSDK uses camelCase `fileUrl` and `waitMs` and only serializes the task. The local Agent renders HTML to PDF before printing. HTML pages and their loaded resources may access only public HTTP/HTTPS addresses; local, private-network, and `file:` resources are rejected.
+**Compatibility change in 0.3.x** — `html` (URL) and `raw-html` (inline) both default to `renderer: "native"`. Set `renderer: "browser"` on each job that needs JavaScript, external assets or Chromium layout. Other formats reject `renderer`.
 
-HTML rendering does not bundle a browser. Every platform and runtime mode requires an installed Chromium-family browser; native WebView fallbacks are not provided:
+`native` uses turbo-html2pdf without browser fallback. For `html`, the Agent downloads the UTF-8 document subject to the download size and timeout limits. Use static HTML with inline CSS, PNG/JPEG/SVG data URLs or inline SVG graphics. Scripts and external resources are unsupported. CSS and pagination can differ from Chromium. The job paper takes precedence over `@page`, with zero page margins. Set `body { margin: 0 }` for edge-to-edge labels.
+
+The native engine evaluates `print`, `screen` and `all` in `@media` and `<style media>` for print. Use `renderer: "browser"` for complex media conditions, SVG text or SVG images embedded inside other SVGs. Otherwise the job fails before submission. You can also convert SVG text to paths.
+
+The native engine checks image sizes before decoding. It allows up to 16 million pixels per image and 32 million pixels per job. SVGs count at their rasterized dimensions. Repeated identical inline SVGs or identical image data URLs count once per job.
+
+The Agent embeds Noto Sans SC Regular and Bold and Noto Serif SC Regular. Microsoft YaHei, SimHei, PingFang SC and sans-serif map to Noto Sans SC. SimSun and serif map to Noto Serif SC.
+
+The SDK fields are `fileUrl`, `renderer` and `waitMs`. Both formats accept `wait_ms` from 0 to 30000 ms. `browser` waits after page load (default 1000 ms). `native` ignores the value.
+
+Both engines check the document URL and each redirect. Only public addresses are allowed, except for an approved loopback URL such as `http://127.0.0.1:6688/label` with exactly the same scheme, host and port as the WebSocket Origin. Browser resource requests also pass through the filtering proxy.
 
 | Platform | Browser renderer         |
 | -------- | ------------------------ |
@@ -179,7 +189,7 @@ HTML rendering does not bundle a browser. Every platform and runtime mode requir
 | macOS    | Chrome → Chromium        |
 | Linux    | Chrome → Chromium        |
 
-Both the GUI and the systemd-managed Linux headless product follow this requirement. Without a usable browser, an HTML task fails with renderer-unavailable (`RendererUnavailable`).
+The desktop Agent and Linux headless server can start without a browser. Only `renderer: "browser"` jobs require an installed Chromium-family browser and fail with `RendererUnavailable` if none is available.
 
 ## Installation
 

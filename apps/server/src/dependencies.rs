@@ -13,16 +13,6 @@ pub fn preflight() -> Result<(), String> {
         "LibreOffice",
         "install libreoffice",
     )?;
-    require_any(
-        &[
-            "google-chrome",
-            "google-chrome-stable",
-            "chromium",
-            "chromium-browser",
-        ],
-        "Chrome/Chromium",
-        "install Google Chrome or Chromium system-wide",
-    )?;
     Ok(())
 }
 

@@ -8,6 +8,23 @@ use url::Url;
 pub const DEFAULT_HTML_WAIT_MS: u64 = 1_000;
 pub const MAX_HTML_WAIT_MS: u64 = 30_000;
 
+/// HTML 作业的渲染方式，省略时使用内置引擎。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HtmlRendererKind {
+    #[default]
+    Native,
+    Browser,
+}
+
+/// 允许省略 renderer，显式传值时只接受枚举中的字符串。
+fn deserialize_renderer<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<HtmlRendererKind>, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    HtmlRendererKind::deserialize(serde::de::value::StringDeserializer::new(value)).map(Some)
+}
+
 /// 浏览器侧打印任务可提交的文件格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -111,6 +128,8 @@ pub enum JobValidationError {
     NonHtmlHtmlNotAllowed,
     #[error("non-html job does not accept wait_ms")]
     NonHtmlWaitNotAllowed,
+    #[error("non-html job does not accept renderer")]
+    NonHtmlRendererNotAllowed,
     #[error("html wait_ms must be between 0 and 30000")]
     HtmlWaitOutOfRange,
 }
@@ -146,6 +165,12 @@ pub struct PrintJobInput {
     pub data_base64: Option<String>,
     #[serde(default)]
     pub html: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_renderer",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub renderer: Option<HtmlRendererKind>,
     #[serde(default)]
     pub wait_ms: Option<u64>,
     #[serde(default)]
@@ -224,6 +249,9 @@ impl PrintJobInput {
         }
         if self.wait_ms.is_some() {
             return Err(JobValidationError::NonHtmlWaitNotAllowed);
+        }
+        if self.renderer.is_some() {
+            return Err(JobValidationError::NonHtmlRendererNotAllowed);
         }
 
         Ok(())
@@ -560,6 +588,7 @@ mod tests {
             file_url: Some("https://example.com/raw.bin".to_string()),
             data_base64: Some("XlhB".to_string()),
             html: None,
+            renderer: None,
             wait_ms: None,
             copies: None,
             paper: None,

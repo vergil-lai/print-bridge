@@ -1,6 +1,6 @@
 use crate::{
     config::AgentConfig,
-    html::{browser::BrowserHtmlRenderer, resource_policy::ResourcePolicy, HtmlRenderer},
+    html::{default_html_renderer, HtmlRenderer},
     printing::{self, PrintBackend},
     remote_store::RemoteStore,
     state::AgentState,
@@ -79,9 +79,7 @@ impl RuntimeBuilder {
         let remote_store = RemoteStore::open(&self.paths.remote_store_path())?;
         let task_history = TaskHistoryStore::open(&self.paths.task_history_path())?;
         let printing = self.printing.unwrap_or_else(printing::default_backend);
-        let html_renderer = self.html_renderer.unwrap_or_else(|| {
-            Arc::new(BrowserHtmlRenderer::new(ResourcePolicy::system())) as Arc<dyn HtmlRenderer>
-        });
+        let html_renderer = self.html_renderer.unwrap_or_else(default_html_renderer);
         let state = AgentState::with_config_path_printing_and_html_renderer(
             config,
             self.paths.config_path.clone(),

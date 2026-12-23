@@ -98,6 +98,7 @@ fn input(id: &str, printer: &str) -> QueuedJob {
             data_base64: Some("c2VjcmV0".into()),
             file_url: None,
             html: None,
+            renderer: None,
             wait_ms: None,
             copies: None,
             paper: None,

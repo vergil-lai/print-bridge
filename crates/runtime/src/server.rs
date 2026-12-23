@@ -615,6 +615,7 @@ fn job_validation_error_response(
         | JobValidationError::HtmlDataBase64NotAllowed
         | JobValidationError::NonHtmlHtmlNotAllowed
         | JobValidationError::NonHtmlWaitNotAllowed
+        | JobValidationError::NonHtmlRendererNotAllowed
         | JobValidationError::HtmlWaitOutOfRange => ErrorCode::InvalidMessage,
     };
 
@@ -951,6 +952,7 @@ mod tests {
                     file_url: Some("https://example.com/label.pdf".to_string()),
                     data_base64: None,
                     html: None,
+                    renderer: None,
                     wait_ms: None,
                     copies: Some(1),
                     paper: None,
