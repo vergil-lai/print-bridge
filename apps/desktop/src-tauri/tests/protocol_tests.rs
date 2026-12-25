@@ -90,6 +90,7 @@ fn websocket_pong_contract_stays_stable() {
     let message = ServerMessage::Pong {
         time: 42,
         agent_status: "ready".to_string(),
+        agent_version: None,
     };
 
     assert_eq!(

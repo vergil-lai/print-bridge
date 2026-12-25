@@ -410,9 +410,13 @@ Response:
 ```json
 {
   "type": "pong",
-  "time": 1780000000000
+  "time": 1780000000000,
+  "agent_status": "ready",
+  "agent_version": "0.3.0"
 }
 ```
+
+`agent_version` identifies the running Agent. Older Agents may omit this field.
 
 ### Single Print Task
 

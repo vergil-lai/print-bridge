@@ -360,7 +360,12 @@ pub enum ServerMessage {
         event: Box<crate::tracking::JobEvent>,
     },
     #[serde(rename = "pong")]
-    Pong { time: i64, agent_status: String },
+    Pong {
+        time: i64,
+        agent_status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_version: Option<String>,
+    },
     #[serde(rename = "printers_list")]
     PrintersList {
         request_id: String,

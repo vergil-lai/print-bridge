@@ -12,6 +12,7 @@ fn core_exports_protocol_and_config_types() {
     let response = ServerMessage::Pong {
         time: 1,
         agent_status: "ready".to_string(),
+        agent_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
     };
     assert_eq!(serde_json::to_value(response).unwrap()["type"], "pong");
 }

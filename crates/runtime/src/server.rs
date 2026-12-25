@@ -296,6 +296,7 @@ async fn handle_client_text(
         ClientMessage::Ping { time } => ClientTextOutcome::response(ServerMessage::Pong {
             time,
             agent_status: "ready".to_string(),
+            agent_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         }),
         ClientMessage::GetPrintersList { request_id } => match state.printing.list_printers() {
             Ok(mut printers) => {
@@ -864,6 +865,19 @@ mod tests {
                     },
                 ],
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn pong_reports_the_running_agent_version() {
+        let state = AgentState::new(AgentConfig::default());
+        let reply = super::handle_client_text(&state, r#"{"type":"ping","time":42}"#, None).await;
+        assert_eq!(
+            serde_json::to_value(reply.response).unwrap(),
+            serde_json::json!({
+                "type": "pong", "time": 42, "agent_status": "ready",
+                "agent_version": env!("CARGO_PKG_VERSION")
+            })
         );
     }
 

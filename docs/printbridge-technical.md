@@ -410,9 +410,13 @@ ws://127.0.0.1:17890/ws
 ```json
 {
   "type": "pong",
-  "time": 1780000000000
+  "time": 1780000000000,
+  "agent_status": "ready",
+  "agent_version": "0.3.0"
 }
 ```
+
+`agent_version` 是运行中的 Agent 版本，旧版响应可能省略此字段。
 
 ### 单个打印任务
 
