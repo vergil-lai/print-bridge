@@ -1,5 +1,5 @@
 use crate::{product_cli::desktop_executable_path, AUTOSTART_ARG};
-use auto_launch::{AutoLaunch, AutoLaunchBuilder};
+use auto_launch::{AutoLaunch, AutoLaunchBuilder, MacOSLaunchMode};
 use std::io;
 
 /// 与桌面插件使用相同的名称、程序路径及启动参数。
@@ -8,7 +8,7 @@ pub(crate) fn registration() -> io::Result<AutoLaunch> {
         .set_app_name("PrintBridge")
         .set_app_path(&desktop_executable_path()?.to_string_lossy())
         .set_args(&[AUTOSTART_ARG])
-        .set_use_launch_agent(true)
+        .set_macos_launch_mode(MacOSLaunchMode::LaunchAgent)
         .build()
         .map_err(io::Error::other)
 }
@@ -113,8 +113,10 @@ fn migrate_login_item(launch: &AutoLaunch) -> io::Result<()> {
     let legacy = AutoLaunch::new(
         launch.get_app_name(),
         &format!("{bundle}.app"),
-        false,
+        MacOSLaunchMode::AppleScript,
         &[] as &[&str],
+        &[] as &[&str],
+        "",
     );
     // auto-launch 的登录项查询只比对名称，避免误删其他目录下的同名应用。
     let result = std::process::Command::new("/usr/bin/osascript")

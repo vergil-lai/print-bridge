@@ -7,3 +7,7 @@ version = "0.3.0-beta.1"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Vergil Lai"]
+
+# 缩小 macOS 调试和测试二进制的 __eh_frame，避免超过紧凑展开表的 16 MiB 上限。
+[profile.dev.package."*"]
+opt-level = 1

@@ -12,8 +12,9 @@ pub(super) fn check_formula_cache(data: &[u8]) -> Result<(), NativeError> {
         let entry = archive
             .by_index(index)
             .map_err(|_| NativeError::Conversion)?;
-        if entry.name().starts_with("xl/worksheets/")
-            && entry.name().ends_with(".xml")
+        let name = entry.name().map_err(|_| NativeError::Conversion)?;
+        if name.starts_with("xl/worksheets/")
+            && name.ends_with(".xml")
             && missing_cache(BufReader::new(entry)).map_err(|_| NativeError::Conversion)?
         {
             return Err(NativeError::MissingFormula);
@@ -31,15 +32,15 @@ fn missing_cache(source: impl BufRead) -> Result<bool, quick_xml::Error> {
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(tag) => match tag.local_name().as_ref() {
-                b"c" => {
+                "c" => {
                     formula = false;
                     cached = false;
                     string = tag
                         .try_get_attribute("t")?
-                        .is_some_and(|a| a.value.as_ref() == b"str");
+                        .is_some_and(|a| a.value.as_ref() == "str");
                 }
-                b"f" => formula = true,
-                b"v" => {
+                "f" => formula = true,
+                "v" => {
                     in_value = true;
                     cached = string;
                 }
@@ -48,8 +49,8 @@ fn missing_cache(source: impl BufRead) -> Result<bool, quick_xml::Error> {
             Event::Text(text) if in_value => cached |= !text.trim_ascii().is_empty(),
             Event::CData(text) if in_value => cached |= !text.trim_ascii().is_empty(),
             Event::End(tag) => match tag.local_name().as_ref() {
-                b"v" => in_value = false,
-                b"c" if formula && !cached => return Ok(true),
+                "v" => in_value = false,
+                "c" if formula && !cached => return Ok(true),
                 _ => {}
             },
             Event::Eof => return Ok(false),

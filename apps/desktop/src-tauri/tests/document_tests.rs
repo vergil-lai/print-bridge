@@ -97,7 +97,7 @@ fn image_to_pdf_embeds_image_xobject_on_requested_page() {
     let pdf = fs::read(&pdf_path).unwrap();
     assert!(pdf.starts_with(b"%PDF-"));
     assert!(contains_bytes(&pdf, b"/XObject"));
-    assert!(contains_bytes(&pdf, b" Do"));
+    assert!(contains_bytes(&first_page_content(&pdf), b" Do"));
     let (media_width, media_height) = media_box_size(&pdf).unwrap();
     assert_close(media_width, 144.0);
     assert_close(media_height, 72.0);
@@ -122,10 +122,11 @@ fn calibration_page_to_pdf_uses_requested_page_size_and_vector_marks() {
 
     let pdf = fs::read(&pdf_path).unwrap();
     assert!(pdf.starts_with(b"%PDF-"));
-    assert!(contains_bytes(&pdf, b"PrintBridge Test"));
-    assert!(contains_bytes(&pdf, b"60 x 40 mm"));
-    assert!(contains_bytes(&pdf, b" m"));
-    assert!(contains_bytes(&pdf, b" l"));
+    let content = first_page_content(&pdf);
+    assert!(contains_bytes(&content, b"PrintBridge Test"));
+    assert!(contains_bytes(&content, b"60 x 40 mm"));
+    assert!(contains_bytes(&content, b" m"));
+    assert!(contains_bytes(&content, b" l"));
     let (media_width, media_height) = media_box_size(&pdf).unwrap();
     assert_close_with_tolerance(media_width, 170.08, 0.5);
     assert_close_with_tolerance(media_height, 113.39, 0.5);
@@ -138,6 +139,11 @@ fn temp_path(file_name: &str) -> std::path::PathBuf {
         "print-bridge-document-test-{}-{file_name}",
         std::process::id()
     ))
+}
+
+fn first_page_content(pdf: &[u8]) -> Vec<u8> {
+    let doc = lopdf::Document::load_mem(pdf).unwrap();
+    doc.get_page_content(doc.get_pages()[&1])
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {

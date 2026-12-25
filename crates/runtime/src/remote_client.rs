@@ -291,10 +291,10 @@ fn headers(
         request = request.bearer_auth(token);
     }
     if let Some(device_id) = id {
-        request = request.header("X-PrintBridge-Device-Id", device_id);
+        request = request.header("X-PrintBridge-Device-Id", device_id.as_bytes());
     }
     if let Some(device_name) = name {
-        request = request.header("X-PrintBridge-Device-Name", device_name);
+        request = request.header("X-PrintBridge-Device-Name", device_name.as_bytes());
     }
     if is_test {
         request = request.header("X-PrintBridge-Test", "true");

@@ -3,8 +3,8 @@ use super::{
     HtmlRenderFuture, HtmlRenderRequest, HtmlRenderResult, HtmlSource,
 };
 use crate::fonts;
-use cssparser::{Delimiter, ParseErrorKind, Parser, ParserInput, Token};
-use sha2::{Digest, Sha256};
+use cssparser::{Delimiter, ParseError, ParseErrorKind, Parser, Token};
+use print_bridge_cli::config_transfer::sha256_hex;
 use std::{collections::HashMap, sync::LazyLock, time::Duration};
 use turbo_html2pdf_core::{
     emit_pdf_with_images,
@@ -188,7 +188,7 @@ const IMAGE_LIMIT: HtmlRenderError =
     HtmlRenderError::Unsupported("native HTML image pixel limit exceeded");
 
 /// 底层固定按屏幕匹配媒体类型，在排版前选择打印样式。
-fn matches_print(input: &mut Parser<'_, '_>) -> Result<bool, HtmlRenderError> {
+fn matches_print(input: &mut Parser<'_>) -> Result<bool, HtmlRenderError> {
     if input.is_exhausted() {
         return Ok(true);
     }
@@ -269,15 +269,11 @@ impl Images {
     /// 按源码顺序移除非打印规则和已匹配的媒体外壳，保留其余 CSS 原文。
     fn print_css(&mut self, css: &str) -> Result<Option<String>, HtmlRenderError> {
         let mut removed = Vec::new();
-        self.css(
-            &mut Parser::new(&mut ParserInput::new(css)),
-            0,
-            &mut removed,
-        )
-        .map_err(|err| match err.kind {
-            ParseErrorKind::Custom(reason) => reason,
-            ParseErrorKind::Basic(_) => INVALID_CSS,
-        })?;
+        self.css(&mut Parser::new(css), 0, &mut removed)
+            .map_err(|err| match err.kind {
+                ParseErrorKind::Custom(reason) => reason,
+                ParseErrorKind::Basic(_) => INVALID_CSS,
+            })?;
         if removed.is_empty() {
             return Ok(None);
         }
@@ -293,18 +289,18 @@ impl Images {
     }
 
     /// 解析媒体规则及资源，只校验打印时会使用的图片。
-    fn css<'i>(
+    fn css(
         &mut self,
-        input: &mut Parser<'i, '_>,
+        input: &mut Parser<'_>,
         depth: u8,
         removed: &mut Vec<std::ops::Range<usize>>,
-    ) -> Result<(), cssparser::ParseError<'i, HtmlRenderError>> {
+    ) -> Result<(), ParseError<HtmlRenderError>> {
         if depth > 64 {
-            return Err(input.new_custom_error(INVALID_CSS));
+            return Err(ParseError::custom(INVALID_CSS));
         }
         while !input.is_exhausted() {
             if let Ok(url) = input.try_parse(Parser::expect_url) {
-                self.add(&url).map_err(|err| input.new_custom_error(err))?;
+                self.add(&url).map_err(ParseError::custom)?;
                 continue;
             }
             let start = input.position().byte_index();
@@ -312,7 +308,7 @@ impl Images {
                 Token::AtKeyword(name) if name.eq_ignore_ascii_case("media") => {
                     let applies = input
                         .parse_until_before(Delimiter::CurlyBracketBlock, |query| {
-                            matches_print(query).map_err(|err| query.new_custom_error(err))
+                            matches_print(query).map_err(ParseError::custom)
                         })?;
                     input.expect_curly_bracket_block()?;
                     let end = input.parse_nested_block(|inner| {
@@ -327,9 +323,9 @@ impl Images {
                     removed.push(end..input.position().byte_index());
                 }
                 Token::AtKeyword(name) if name.eq_ignore_ascii_case("import") => {
-                    return Err(input.new_custom_error(INVALID_CSS))
+                    return Err(ParseError::custom(INVALID_CSS))
                 }
-                Token::BadUrl(_) => return Err(input.new_custom_error(INVALID_CSS)),
+                Token::BadUrl(_) => return Err(ParseError::custom(INVALID_CSS)),
                 Token::Function(_)
                 | Token::CurlyBracketBlock
                 | Token::SquareBracketBlock
@@ -395,7 +391,7 @@ fn prepare(html: &str) -> Result<(Tree, Images), HtmlRenderError> {
         }
         if tag == "style" {
             let media = tree.get_attribute(node, "media").unwrap_or_default();
-            if !matches_print(&mut Parser::new(&mut ParserInput::new(media)))? {
+            if !matches_print(&mut Parser::new(media))? {
                 tree.set_text_content(node, "");
                 continue;
             }
@@ -414,7 +410,7 @@ fn prepare(html: &str) -> Result<(Tree, Images), HtmlRenderError> {
     for &svg in svgs.iter() {
         tree.set_attribute(svg, "xmlns", "http://www.w3.org/2000/svg");
         let bytes = serialize_outer(&tree, svg).into_bytes();
-        let name = format!("inline-svg-{:x}", Sha256::digest(&bytes));
+        let name = format!("inline-svg-{}", sha256_hex(&bytes));
         if !images.data.contains_key(&name) {
             images.insert(name.clone(), bytes)?;
         }

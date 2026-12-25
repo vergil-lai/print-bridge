@@ -8,7 +8,7 @@ use print_bridge_core::{
     config::{AgentConfig, MIN_REMOTE_POLL_INTERVAL_SECONDS},
     ip_whitelist::validate_allowed_ip_entry,
 };
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::Path};
@@ -226,7 +226,8 @@ pub fn read_encrypted_file_with_hash(
     Ok((file, hash))
 }
 
-fn sha256_hex(content: &[u8]) -> String {
+/// 生成固定 64 位的小写十六进制 SHA-256 摘要。
+pub fn sha256_hex(content: &[u8]) -> String {
     let digest = Sha256::digest(content);
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -344,14 +345,16 @@ pub fn encrypt_payload(
 ) -> Result<EncryptedConfigFile, ConfigTransferError> {
     let mut salt = [0u8; SALT_LEN];
     let mut nonce = [0u8; NONCE_LEN];
-    OsRng.fill_bytes(&mut salt);
-    OsRng.fill_bytes(&mut nonce);
+    SysRng
+        .try_fill_bytes(&mut salt)
+        .and_then(|_| SysRng.try_fill_bytes(&mut nonce))
+        .map_err(|_| ConfigTransferError::Serialize)?;
 
     let mut key = derive_key(password, &salt)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| ConfigTransferError::Serialize)?;
     let plaintext = serde_json::to_vec(payload).map_err(|_| ConfigTransferError::Serialize)?;
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
+        .encrypt(&Nonce::from(nonce), plaintext.as_ref())
         .map_err(|_| ConfigTransferError::Serialize)?;
     key.zeroize();
 
@@ -388,7 +391,7 @@ pub fn decrypt_payload(
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|_| ConfigTransferError::InvalidPasswordOrPayload)?;
     let plaintext = cipher
-        .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
+        .decrypt(&Nonce::from(nonce), ciphertext.as_ref())
         .map_err(|_| ConfigTransferError::InvalidPasswordOrPayload)?;
     key.zeroize();
 

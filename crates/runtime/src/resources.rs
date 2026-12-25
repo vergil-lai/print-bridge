@@ -11,7 +11,9 @@ const BYTES_PER_CONVERSION: u64 = 1024 * 1024 * 1024;
 
 /// 只读取物理内存，Linux 容器还受所在 cgroup 限制。
 fn memory() -> (u64, u64) {
-    let mut system = System::new();
+    let Ok(mut system) = System::new() else {
+        return (0, 0);
+    };
     system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
     let total = system.total_memory();
     let available = system.available_memory();

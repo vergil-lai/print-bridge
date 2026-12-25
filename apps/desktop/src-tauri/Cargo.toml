@@ -36,32 +36,35 @@ async-trait = "0.1"
 print-bridge-core = { path = "../../../crates/core" }
 print-bridge-cli = { path = "../../../crates/cli" }
 print-bridge-runtime = { path = "../../../crates/runtime" }
-tauri = { version = "=2.11.5", features = ["tray-icon", "image-png"] }
+tauri = { version = "=2.13.1", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net", "io-util"] }
-uuid = { version = "1.23.4", features = ["v7", "serde"] }
+sha2 = "0.11"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net", "io-util"] }
+uuid = { version = "1.30.0", features = ["v7", "serde"] }
 image = "0.25.10"
 tauri-plugin-process = "2"
 tauri-plugin-log = "2"
 tempfile = "3"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-auto-launch = "0.5"
+auto-launch = "0.6"
 tauri-plugin-autostart = "2"
 tauri-plugin-updater = "2"
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.10"
+winreg = "0.56"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
-version = "0.61"
+version = "0.101"
 features = [
   "Win32_Foundation",
   "Win32_Graphics_Printing",
   "Win32_System_Registry",
   "Win32_UI_WindowsAndMessaging",
 ]
+
+[dev-dependencies]
+lopdf = { version = "0.48", default-features = false }

@@ -52,14 +52,13 @@ pub(crate) struct Attempt {
 
 /// Do not persist credentials, query parameters or endpoint URLs in task history.
 pub fn destination(config: &crate::config::RemoteConfig) -> String {
-    use sha2::{Digest, Sha256};
-    format!(
-        "{:x}",
-        Sha256::digest(format!(
+    print_bridge_cli::config_transfer::sha256_hex(
+        format!(
             "{}\n{}",
             config.endpoint_url.as_deref().unwrap_or_default().trim(),
             config.effective_device_id().unwrap_or_default()
-        ))
+        )
+        .as_bytes(),
     )
 }
 /// Seconds since epoch for recovery and outbox scheduling.

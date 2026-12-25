@@ -10,46 +10,45 @@ async-trait = "0.1"
 print-bridge-cli = { path = "../cli" }
 print-bridge-core = { path = "../core" }
 axum = { version = "0.8.9", features = ["ws", "json"] }
-base64 = "0.22.1"
+base64 = "0.23.1"
 bytes = "1"
-cssparser = "0.37"
-futures-util = "0.3.32"
+cssparser = "0.38"
+futures-util = "0.3.34"
 headless_chrome = { version = "1.0.22", default-features = false, features = ["offline"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 image = "0.25.10"
 ipnet = "2"
-libloading = "0.7.4"
+libloading = "0.9.1"
 office2pdf = { version = "=0.12.1", default-features = false }
 log = "0.4"
-mime_guess = "2.0.5"
-printpdf = { version = "0.9.1", features = ["images"] }
-quick-xml = "0.39.4"
-reqwest = { version = "0.13.4", features = ["rustls", "stream", "json"] }
-roxmltree = "0.20"
-rusqlite = { version = "0.40.1", features = ["bundled"] }
+printpdf = { version = "0.14.0", features = ["images"] }
+quick-xml = "0.43.0"
+reqwest = { version = "0.13.5", features = ["rustls", "stream", "json"] }
+roxmltree = "0.21"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-thiserror = "2.0.18"
+thiserror = "2.0.24"
 snmp2 = { version = "0.5.3", default-features = false }
-sha2 = "0.10"
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
-time = { version = "0.3.53", features = ["formatting", "macros", "parsing"] }
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net", "io-util", "io-std"] }
-tokio-util = { version = "0.7.18", features = ["rt"] }
+sha2 = "0.11"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+time = { version = "0.3.55", features = ["formatting", "macros", "parsing"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net", "io-util", "io-std"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
 turbo-html2pdf-core = { version = "=0.8.11", default-features = false, features = ["svg"] }
-url = "2.5.8"
-uuid = { version = "1.23.4", features = ["v7", "serde"] }
+url = "2.5.9"
+uuid = { version = "1.30.0", features = ["v7", "serde"] }
 zeroize = "1"
-zip = "4.6.1"
+zip = "9.10.1"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
-version = "0.61"
+version = "0.101"
 features = ["Win32_Security", "Win32_System_Threading",  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Storage_Xps"]
 
 [dev-dependencies]
-lopdf = { version = "0.39", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

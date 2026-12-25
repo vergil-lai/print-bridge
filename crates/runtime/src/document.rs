@@ -143,6 +143,7 @@ pub fn image_to_pdf(
                 scale_x: Some((fit.width / natural_width_mm) as f32),
                 scale_y: Some((fit.height / natural_height_mm) as f32),
                 dpi: Some(DEFAULT_DPI),
+                no_auto_scale: false,
             },
         }],
     );
