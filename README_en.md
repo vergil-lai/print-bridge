@@ -22,7 +22,7 @@ PrintBridge does not replace printer drivers and does not bypass the operating s
 
 ## Features
 
-- Desktop runs in the system tray and hides the main window by default
+- Desktop opens the main window on manual launch and stays in the system tray at login or after you close the window
 - Supports Windows, macOS, and Linux, including Linux headless
 - Local WebSocket service and process-local management IPC
 - Website allowlist (Origin allowlist) to control which web pages may connect, for example `https://example.com`

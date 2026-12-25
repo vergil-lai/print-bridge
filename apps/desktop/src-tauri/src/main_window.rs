@@ -42,6 +42,15 @@ enum Open {
 }
 
 impl Lifecycle {
+    fn start(&mut self, autostart: bool) -> Option<Open> {
+        if self.phase != Phase::Starting {
+            return None;
+        }
+        self.phase = Phase::Absent;
+        self.pending |= !autostart;
+        self.take_pending()
+    }
+
     /// 合并加载、确认或销毁期间的打开请求，普通聚焦不覆盖菜单目标。
     fn queue(&mut self, tab: Option<&'static str>) -> Option<Open> {
         if self.phase == Phase::Exiting {
@@ -112,15 +121,10 @@ impl Lifecycle {
     }
 }
 
-/// 后台已就绪，处理启动期间排队的打开请求。
-pub(crate) fn started(app: &AppHandle) {
-    let controller = app.state::<Controller>();
-    let mut state = controller.lock().unwrap();
-    if state.phase == Phase::Starting {
-        state.phase = Phase::Absent;
-    }
-    drop(state);
-    flush(app);
+/// 后台就绪后显示主窗口，开机自启时只响应已排队的打开请求。
+pub(crate) fn started(app: &AppHandle, autostart: bool) {
+    let action = app.state::<Controller>().lock().unwrap().start(autostart);
+    perform(app, action);
 }
 
 /// 显式退出和重启禁止再创建窗口。
@@ -333,11 +337,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manual_start_opens_once_and_focuses_after_ready() {
+        let mut state = Lifecycle::default();
+        assert!(matches!(state.start(false), Some(Open::Create(1))));
+        assert!(state.start(false).is_none());
+        state.phase = Phase::Ready;
+        assert!(matches!(state.take_pending(), Some(Open::Focus(None))));
+        assert!(state.take_pending().is_none());
+    }
+
+    #[test]
+    fn autostart_stays_in_tray_unless_open_was_requested() {
+        let mut state = Lifecycle::default();
+        assert!(state.start(true).is_none());
+        assert!(matches!(state.queue(None), Some(Open::Create(1))));
+
+        let mut state = Lifecycle::default();
+        assert!(state.queue(Some("logs")).is_none());
+        assert!(matches!(state.start(true), Some(Open::Create(1))));
+        state.phase = Phase::Ready;
+        assert!(matches!(
+            state.take_pending(),
+            Some(Open::Focus(Some("logs")))
+        ));
+    }
+
+    #[test]
     fn opens_coalesce_across_startup_build_failure_and_retry() {
         let mut state = Lifecycle::default();
         assert!(state.queue(Some("settings")).is_none());
-        state.phase = Phase::Absent;
-        assert!(matches!(state.take_pending(), Some(Open::Create(1))));
+        assert!(matches!(state.start(false), Some(Open::Create(1))));
         assert!(state.queue(None).is_none());
         state.failed(1);
         assert!(matches!(state.queue(None), Some(Open::Create(2))));

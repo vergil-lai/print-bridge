@@ -1,7 +1,7 @@
 use std::{env, path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
-use auto_launch::{AutoLaunch, AutoLaunchBuilder};
+use auto_launch::AutoLaunch;
 use print_bridge_cli::{
     Command, CommandError, CommandErrorKind, CommandResult, CommandService, ProductCommandAdapter,
 };
@@ -16,14 +16,7 @@ pub struct DesktopProductCommandAdapter {
 impl DesktopProductCommandAdapter {
     /// 使用当前桌面可执行文件创建产品适配器。
     pub fn new(service: Arc<CommandService>) -> Result<Self, CommandError> {
-        let executable = desktop_executable_path().map_err(runtime_error)?;
-        let mut builder = AutoLaunchBuilder::new();
-        builder
-            .set_app_name("PrintBridge")
-            .set_app_path(&executable.to_string_lossy());
-        #[cfg(target_os = "macos")]
-        builder.set_use_launch_agent(false);
-        let autostart = builder.build().map_err(runtime_error)?;
+        let autostart = crate::autostart::registration().map_err(runtime_error)?;
         Ok(Self { service, autostart })
     }
 
@@ -57,6 +50,10 @@ impl ProductCommandAdapter for DesktopProductCommandAdapter {
 
     async fn set_autostart(&self, enabled: bool) -> Result<(), CommandError> {
         let expected = self.config().await?;
+        #[cfg(target_os = "macos")]
+        if expected.app.autostart {
+            crate::autostart::migrate().map_err(runtime_error)?;
+        }
         if enabled {
             self.autostart.enable()
         } else {
@@ -96,7 +93,8 @@ impl ProductCommandAdapter for DesktopProductCommandAdapter {
     }
 }
 
-fn desktop_executable_path() -> Result<PathBuf, std::io::Error> {
+/// 从桌面端或配套 CLI 定位自启动使用的 GUI 程序。
+pub(crate) fn desktop_executable_path() -> Result<PathBuf, std::io::Error> {
     #[cfg(target_os = "linux")]
     if let Some(path) = env::var_os("APPIMAGE") {
         return Ok(PathBuf::from(path));
@@ -105,14 +103,7 @@ fn desktop_executable_path() -> Result<PathBuf, std::io::Error> {
     #[cfg(target_os = "windows")]
     return Ok(windows_gui_executable_path(&executable));
     #[cfg(target_os = "macos")]
-    {
-        let executable = executable.canonicalize()?;
-        let value = executable.to_string_lossy();
-        if let Some((bundle, _)) = value.split_once(".app/") {
-            return Ok(PathBuf::from(format!("{bundle}.app")));
-        }
-        Ok(executable)
-    }
+    return executable.canonicalize();
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     Ok(executable)
 }

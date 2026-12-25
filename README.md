@@ -22,7 +22,7 @@ PrintBridge 是一个运行在用户电脑上的本地打印代理程序。它�
 
 ## 核心能力
 
-- 桌面端系统托盘常驻，默认隐藏主窗口
+- 手动打开桌面端时显示主窗口，开机自启和关闭窗口后在系统托盘常驻
 - 支持 Windows、macOS、Linux。Linux headless
 - 本地 WebSocket 服务与进程内管理 IPC
 - 网站白名单（Origin 白名单），用于限制哪些 Web 页面可以连接本机服务，例如 `https://example.com`

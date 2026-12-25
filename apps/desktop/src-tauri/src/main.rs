@@ -32,6 +32,9 @@ fn is_cli_command(command: Option<&str>) -> bool {
 /// 根据调用名和首个参数判断是否应进入 CLI。
 #[cfg(not(target_os = "windows"))]
 fn should_run_cli(program: Option<&str>, command: Option<&str>) -> bool {
+    if command == Some(print_bridge_lib::AUTOSTART_ARG) {
+        return false;
+    }
     is_cli_command(command)
         || (program
             .and_then(|value| std::path::Path::new(value).file_name())
@@ -66,6 +69,18 @@ mod tests {
     #[test]
     fn print_bridge_command_without_arguments_is_routed_to_cli_help() {
         assert!(should_run_cli(Some("/usr/local/bin/print-bridge"), None));
+    }
+
+    #[test]
+    fn autostart_reaches_the_desktop_even_with_the_cli_binary_name() {
+        assert!(!should_run_cli(
+            Some("/usr/bin/print-bridge"),
+            Some("--autostart")
+        ));
+        assert!(should_run_cli(
+            Some("/usr/bin/print-bridge"),
+            Some("autostart")
+        ));
     }
 
     #[test]

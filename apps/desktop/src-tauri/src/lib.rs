@@ -2,6 +2,7 @@ pub use print_bridge_runtime::{
     agent_guard, document, download, html, logs, office, printing, queue, remote_client,
     remote_store, remote_worker, server, state, task_history, test_print,
 };
+mod autostart;
 pub mod cli;
 pub mod cli_integration;
 pub mod commands;
@@ -18,6 +19,9 @@ use state::AgentState;
 use std::io;
 use std::sync::Arc;
 use tauri::Manager;
+
+/// 只由开机自启项传入，手动启动时即使启用了自启也应显示主窗口。
+pub const AUTOSTART_ARG: &str = "--autostart";
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,13 +75,22 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .arg(AUTOSTART_ARG)
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let app_config_dir = app.path().app_config_dir()?;
             std::fs::create_dir_all(&app_config_dir)?;
             let config_path = app_config_dir.join("config.json");
             let config = AgentConfig::load(&config_path)?;
+            if config.app.autostart {
+                if let Err(error) = autostart::migrate() {
+                    tauri_plugin_log::log::warn!("failed to migrate autostart: {error}");
+                }
+            }
             tray::setup_tray(app, config.app.language)?;
             #[cfg(target_os = "macos")]
             app.set_dock_visibility(false);
@@ -104,7 +117,10 @@ pub fn run() {
             )));
             app.manage(state);
             app.manage(handle);
-            main_window::started(app.handle());
+            let autostart = std::env::args_os()
+                .nth(1)
+                .is_some_and(|arg| arg == AUTOSTART_ARG);
+            main_window::started(app.handle(), autostart);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
