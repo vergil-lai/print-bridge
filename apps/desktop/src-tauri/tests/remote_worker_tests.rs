@@ -38,6 +38,36 @@ async fn poll_once_enqueues_new_remote_jobs() {
 }
 
 #[tokio::test]
+async fn full_queue_rolls_back_remote_single_and_batch_deduplication() {
+    use print_bridge_lib::queue::{QueueError, QueueState};
+    use print_bridge_lib::remote_worker::RemoteWorkerError;
+    let single =
+        r#"{"type":"print","request_id":"s","job_id":"A","format":"raw","data_base64":"QQ=="}"#;
+    let batch = r#"{"type":"print_batch","request_id":"r","batch_id":"batch","jobs":[
+        {"job_id":"A","format":"raw","data_base64":"QQ=="},
+        {"job_id":"B","format":"raw-html","html":"<p>B</p>"},
+        {"job_id":"C","format":"pdf","file_url":"https://example.com/c.pdf"}]}"#;
+    let server = TestServer::with_responses(
+        [single, single, batch, batch, batch].map(|body| response("200 OK", body)),
+    );
+    let state = state(server.url());
+    let client = RemoteClient::default();
+    for (count, duplicates) in [(1, 0), (2, 1)] {
+        *state.queue.lock().await = QueueState::with_byte_limit(1);
+        assert!(matches!(
+            poll_once(&state, &client).await,
+            Err(RemoteWorkerError::Queue(QueueError::Full))
+        ));
+        assert!(state.queue.lock().await.snapshot().is_empty());
+        *state.queue.lock().await = QueueState::default();
+        let retry = poll_once(&state, &client).await.unwrap();
+        assert_eq!((retry.enqueued, retry.duplicated), (count, duplicates));
+    }
+    let repeated = poll_once(&state, &client).await.unwrap();
+    assert_eq!((repeated.enqueued, repeated.duplicated), (0, 3));
+}
+
+#[tokio::test]
 async fn invalid_batch_does_not_consume_job_ids_before_retry() {
     let batch = r#"{
         "type":"print_batch","request_id":"REQ","batch_id":"B",

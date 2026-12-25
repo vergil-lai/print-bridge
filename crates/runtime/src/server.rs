@@ -5,8 +5,7 @@ use crate::{
     printing::PrintError,
     protocol::{
         is_allowed_origin, validate_html_file_url, ClientMessage, ErrorCode, JobStatus,
-        JobValidationError, PrintJobInput, PrintQueueJobInfo, PrinterDetails, ServerMessage,
-        SupportedFormat,
+        JobValidationError, PrintJobInput, PrinterDetails, ServerMessage, SupportedFormat,
     },
     queue::QueueError,
     state::AgentState,
@@ -385,20 +384,7 @@ async fn handle_client_text(
             })
         }
         ClientMessage::GetPrintQueue { request_id } => {
-            let jobs = state
-                .queue
-                .lock()
-                .await
-                .pending_jobs()
-                .into_iter()
-                .map(|queued| PrintQueueJobInfo {
-                    request_id: queued.request_id,
-                    batch_id: queued.batch_id,
-                    job_id: queued.job.job_id,
-                    status: JobStatus::Queued,
-                    message: Some("queued".to_string()),
-                })
-                .collect();
+            let jobs = state.queue.lock().await.snapshot();
 
             ClientTextOutcome::response(ServerMessage::PrintQueue { request_id, jobs })
         }
@@ -576,6 +562,7 @@ fn queue_error_response(request_id: Option<String>, error: QueueError) -> Server
         QueueError::DuplicateJobId => ErrorCode::JobDuplicated,
         QueueError::DuplicateBatchId => ErrorCode::BatchDuplicated,
         QueueError::InvalidMessage => ErrorCode::InvalidMessage,
+        QueueError::Full => ErrorCode::QueueFull,
     };
 
     ServerMessage::Error {
@@ -669,6 +656,61 @@ mod tests {
         path::Path,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn queue_full_rejects_whole_batch_and_preserves_ids_for_retry() {
+        let s = AgentState::new(AgentConfig::default());
+        let batch = r#"{"type":"print_batch","request_id":"r","batch_id":"b","jobs":[{"job_id":"one","format":"raw","data_base64":"QQ=="},{"job_id":"two","format":"raw-html","html":"<p>B</p>"}]}"#;
+        let single = r#"{"type":"print","request_id":"s","job_id":"pdf","format":"pdf","file_url":"data:application/pdf;base64,JVBERi0xLjcKJSVFT0Y="}"#;
+        // 两个任务及其实际字符串长度恰好装满队列。
+        let limit = 2 * (std::mem::size_of::<crate::queue::QueuedJob>() + 1 + 1 + 3) + 4 + 8;
+        *s.queue.lock().await = crate::queue::QueueState::with_byte_limit(limit);
+        assert_eq!(
+            super::handle_client_text(&s, single, None)
+                .await
+                .attempts
+                .len(),
+            1
+        );
+        let active = s.queue.lock().await.dispatch_next(|_| true).unwrap();
+        let rejected = super::handle_client_text(&s, batch, None).await;
+        assert!(rejected.attempts.is_empty());
+        assert!(matches!(
+            rejected.response,
+            ServerMessage::Error {
+                error_code: ErrorCode::QueueFull,
+                ..
+            }
+        ));
+        {
+            let mut queue = s.queue.lock().await;
+            assert!(queue.pop_next().is_none());
+            queue.finish(&active.attempt_id);
+            queue.finish(&active.attempt_id);
+        }
+        assert_eq!(
+            super::handle_client_text(&s, batch, None)
+                .await
+                .attempts
+                .len(),
+            2
+        );
+        let second = single.replacen(r#""pdf""#, r#""new""#, 1);
+        let rejected = super::handle_client_text(&s, &second, None).await;
+        assert_eq!(
+            serde_json::to_value(rejected.response).unwrap()["error_code"],
+            "QUEUE_FULL"
+        );
+        s.queue.lock().await.pop_next().unwrap();
+        s.queue.lock().await.pop_next().unwrap();
+        assert_eq!(
+            super::handle_client_text(&s, &second, None)
+                .await
+                .attempts
+                .len(),
+            1
+        );
+    }
 
     #[tokio::test]
     async fn tracking_requires_subscription_and_exact_accepted_attempts() {
@@ -801,6 +843,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pong_reports_the_running_agent_version() {
+        let state = AgentState::new(AgentConfig::default());
+        let reply = super::handle_client_text(&state, r#"{"type":"ping","time":42}"#, None).await;
+        assert_eq!(
+            serde_json::to_value(reply.response).unwrap(),
+            serde_json::json!({
+                "type": "pong", "time": 42, "agent_status": "ready",
+                "agent_version": env!("CARGO_PKG_VERSION")
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn websocket_get_printers_list_marks_configured_default_printer() {
         let mut config = AgentConfig::default();
         config.printing.default_printer = Some("Zebra ZD421".to_string());
@@ -865,19 +920,6 @@ mod tests {
                     },
                 ],
             }
-        );
-    }
-
-    #[tokio::test]
-    async fn pong_reports_the_running_agent_version() {
-        let state = AgentState::new(AgentConfig::default());
-        let reply = super::handle_client_text(&state, r#"{"type":"ping","time":42}"#, None).await;
-        assert_eq!(
-            serde_json::to_value(reply.response).unwrap(),
-            serde_json::json!({
-                "type": "pong", "time": 42, "agent_status": "ready",
-                "agent_version": env!("CARGO_PKG_VERSION")
-            })
         );
     }
 
@@ -985,7 +1027,7 @@ mod tests {
             outcome.response,
             ServerMessage::PrintQueue {
                 request_id: "REQ-QUEUE".to_string(),
-                jobs: vec![super::PrintQueueJobInfo {
+                jobs: vec![crate::protocol::PrintQueueJobInfo {
                     request_id: "REQ-QUEUE-ITEM".to_string(),
                     batch_id: None,
                     job_id: "JOB-QUEUE-ITEM".to_string(),
@@ -994,6 +1036,27 @@ mod tests {
                 }],
             }
         );
+
+        let job = state.queue.lock().await.dispatch_next(|_| true).unwrap();
+        state.queue.lock().await.update_progress(
+            &job.attempt_id,
+            JobStatus::Downloading,
+            "downloading",
+        );
+        let result = super::handle_client_text(
+            &state,
+            r#"{"type":"get_print_queue","request_id":"REQ-ACTIVE"}"#,
+            None,
+        )
+        .await;
+        let ServerMessage::PrintQueue { jobs, .. } = result.response else {
+            panic!()
+        };
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, "JOB-QUEUE-ITEM");
+        assert_eq!(jobs[0].status, JobStatus::Downloading);
+        state.queue.lock().await.finish(&job.attempt_id);
+        assert!(state.queue.lock().await.snapshot().is_empty());
     }
 
     #[tokio::test]

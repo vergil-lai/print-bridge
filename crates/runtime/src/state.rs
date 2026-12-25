@@ -8,10 +8,11 @@ use crate::{
     protocol::validate_origin,
     queue::QueueState,
     remote_store::RemoteStore,
+    resources::Resources,
     task_history::TaskHistoryStore,
 };
 use std::{io, path::PathBuf, sync::Arc};
-use tokio::sync::{broadcast, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, Mutex, Notify, RwLock, Semaphore};
 
 const STATUS_EVENT_CAPACITY: usize = 128;
 
@@ -28,7 +29,12 @@ pub struct AgentState {
     pub queue: Arc<Mutex<QueueState>>,
     pub queue_notify: Arc<Notify>,
     pub remote_notify: tokio::sync::watch::Sender<()>,
-    pub print_lock: Arc<Mutex<()>>,
+    pub print_lock: Arc<RwLock<()>>,
+    pub(crate) download_slots: Arc<Semaphore>,
+    pub(crate) conversion_downloads: Arc<Semaphore>,
+    pub(crate) pdf_submissions: Arc<Semaphore>,
+    pub(crate) resources: Arc<Resources>,
+    pub(crate) office_lock: Arc<Mutex<()>>,
     pub printing: Arc<dyn PrintBackend + Send + Sync>,
     pub html_renderer: Arc<dyn HtmlRenderer>,
     pub(crate) office_worker: Arc<crate::office::NativeWorker>,
@@ -75,7 +81,13 @@ impl AgentState {
         printing: Box<dyn PrintBackend + Send + Sync>,
         html_renderer: Arc<dyn HtmlRenderer>,
     ) -> Self {
-        Self::with_printing_and_config_path(config, printing, html_renderer, None)
+        Self::with_printing_and_config_path(
+            config,
+            printing,
+            html_renderer,
+            None,
+            Resources::detect(),
+        )
     }
 
     /// 使用注入的打印和 HTML 渲染后端创建可持久化的应用状态。
@@ -85,15 +97,22 @@ impl AgentState {
         printing: Box<dyn PrintBackend + Send + Sync>,
         html_renderer: Arc<dyn HtmlRenderer>,
     ) -> Self {
-        Self::with_printing_and_config_path(config, printing, html_renderer, Some(config_path))
+        Self::with_printing_and_config_path(
+            config,
+            printing,
+            html_renderer,
+            Some(config_path),
+            Resources::detect(),
+        )
     }
 
     /// 构造所有公开构造函数共用的状态容器。
-    fn with_printing_and_config_path(
+    pub(crate) fn with_printing_and_config_path(
         config: AgentConfig,
         printing: Box<dyn PrintBackend + Send + Sync>,
         html_renderer: Arc<dyn HtmlRenderer>,
         config_path: Option<PathBuf>,
+        resources: Resources,
     ) -> Self {
         let (status_events, _) = broadcast::channel(STATUS_EVENT_CAPACITY);
         Self {
@@ -104,10 +123,18 @@ impl AgentState {
             config_path,
             logs: Arc::new(Mutex::new(LogStore::default())),
             status_events,
-            queue: Arc::new(Mutex::new(QueueState::default())),
+            queue: Arc::new(Mutex::new(QueueState::with_byte_limit(
+                resources.queue_bytes,
+            ))),
             queue_notify: Arc::new(Notify::new()),
             remote_notify: tokio::sync::watch::channel(()).0,
-            print_lock: Arc::new(Mutex::new(())),
+            // 普通提交各占一个读名额，校准页和关机仍可独占。
+            print_lock: Arc::new(RwLock::with_max_readers((), resources.submissions as u32)),
+            download_slots: Arc::new(Semaphore::new(resources.downloads)),
+            conversion_downloads: Arc::new(Semaphore::new(resources.downloads - 1)),
+            pdf_submissions: Arc::new(Semaphore::new(resources.submissions - 1)),
+            resources: Arc::new(resources),
+            office_lock: Arc::default(),
             printing: Arc::from(printing),
             html_renderer,
             office_worker: Arc::default(),

@@ -10,17 +10,21 @@ use crate::{
     },
     printing::{paper_name, PaperInfo, PrintError, PrintOptions, RawPrintOptions},
     protocol::{
-        validate_html_file_url, EffectivePaper, JobStatus, PrintJobInput, SupportedFormat,
-        DEFAULT_HTML_WAIT_MS,
+        validate_html_file_url, EffectivePaper, JobStatus, SupportedFormat, DEFAULT_HTML_WAIT_MS,
     },
     remote_store::{NewRemoteStatusEvent, RemoteReportStatus},
+    resources::Resources,
     state::AgentState,
     task_history::{NewTaskHistoryEvent, TaskHistorySource, TaskHistoryStatus},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 use thiserror::Error;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -128,32 +132,126 @@ pub async fn run_worker(state: AgentState) {
     run_worker_until(state, CancellationToken::new()).await;
 }
 
-/// 运行后台 worker，取消后不再接受新任务，并让当前任务完成。
+struct Dispatched {
+    printer: String,
+    attempt_id: String,
+    format: SupportedFormat,
+}
+
+/// 转换任务只多预取下一份，RAW 和直接打印的 PDF 使用独立容量。
+fn dispatch_next(
+    queue: &mut QueueState,
+    config: &AgentConfig,
+    active: &HashMap<tokio::task::Id, Dispatched>,
+    resources: &Resources,
+) -> Option<QueuedJob> {
+    let mut raw = resources.submissions;
+    let mut pdf = resources.downloads + resources.submissions;
+    let mut conversions = 0;
+    let mut office = 0;
+    let mut busy = HashSet::new();
+    for task in active.values() {
+        busy.insert(task.printer.clone());
+        match task.format {
+            SupportedFormat::Raw => raw -= 1,
+            SupportedFormat::Pdf => pdf -= 1,
+            format => {
+                conversions += 1;
+                office += usize::from(office_format_from_supported(format).is_some());
+            }
+        }
+    }
+    queue.dispatch_next(|job| {
+        let name = resolve_printer_name(job, config)
+            .unwrap_or_default()
+            .to_lowercase();
+        // 即使首个任务没有预取名额，后面同打印机的任务也不能越过它。
+        busy.insert(name)
+            && match job.job.format {
+                SupportedFormat::Raw => raw > 0,
+                SupportedFormat::Pdf => pdf > 0,
+                format => {
+                    conversions <= resources.conversion_limit()
+                        && (office_format_from_supported(format).is_none() || office <= 1)
+                }
+            }
+    })
+}
+
+/// 每台打印机只派发最早的任务，关闭时等待已派发的任务完成。
 pub async fn run_worker_until(state: AgentState, shutdown: CancellationToken) {
+    let mut tasks = JoinSet::new();
+    let mut active = HashMap::new();
     loop {
-        if shutdown.is_cancelled() {
+        let stopping = shutdown.is_cancelled();
+        if stopping && tasks.is_empty() {
             break;
         }
-        let next_job = state.queue.lock().await.pop_next();
-
-        if let Some(queued_job) = next_job {
-            process_job(&state, queued_job).await;
-            continue;
+        if !stopping {
+            let config = state.config.read().await;
+            let mut queue = state.queue.lock().await;
+            if shutdown.is_cancelled() {
+                continue;
+            }
+            if let Some(job) = dispatch_next(&mut queue, &config, &active, &state.resources) {
+                let info = Dispatched {
+                    printer: resolve_printer_name(&job, &config)
+                        .unwrap_or_default()
+                        .to_lowercase(),
+                    attempt_id: job.attempt_id.clone(),
+                    format: job.job.format,
+                };
+                let config = config.clone();
+                let state = state.clone();
+                let task = tasks.spawn(async move {
+                    process_job_with_config(&state, job, config).await;
+                });
+                active.insert(task.id(), info);
+                continue;
+            }
         }
 
         tokio::select! {
-            _ = shutdown.cancelled() => break,
-            _ = state.queue_notify.notified() => {}
+            _ = shutdown.cancelled(), if !stopping => {}
+            _ = state.queue_notify.notified(), if !stopping => {}
+            Some(result) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                let id = match result {
+                    Ok((id, ())) => id,
+                    Err(error) => {
+                        log::error!("print worker failed: {error}");
+                        error.id()
+                    }
+                };
+                if let Some(task) = active.remove(&id) {
+                    state.queue.lock().await.finish(&task.attempt_id);
+                }
+            }
         }
     }
 }
 
 /// 处理一个队列任务，并在任务日志中记录成功或失败。
 pub async fn process_job(state: &AgentState, queued_job: QueuedJob) {
+    let config = state.config.read().await.clone();
+    process_job_with_config(state, queued_job, config).await;
+}
+
+/// 使用派发时的配置，避免默认打印机在排队和提交之间改变。
+async fn process_job_with_config(
+    state: &AgentState,
+    mut queued_job: QueuedJob,
+    config: AgentConfig,
+) {
+    if queued_job.job.printer_name.is_none() {
+        queued_job
+            .job
+            .printer_name
+            .clone_from(&config.printing.default_printer);
+    }
     push_log(state, &queued_job, JobStatus::Queued, "queued").await;
 
     crate::tracking::queued(state, &queued_job).await;
-    if let Err(error) = process_job_inner(state, &queued_job).await {
+    if let Err(error) = process_job_inner(state, &queued_job, config).await {
         crate::tracking::rejected(state, &queued_job);
         if matches!(error, ProcessJobError::Print(PrintError::Uncertain { .. })) {
             push_log(
@@ -173,8 +271,8 @@ pub async fn process_job(state: &AgentState, queued_job: QueuedJob) {
 async fn process_job_inner(
     state: &AgentState,
     queued_job: &QueuedJob,
+    config: AgentConfig,
 ) -> Result<(), ProcessJobError> {
-    let config = state.config.read().await.clone();
     if matches!(
         queued_job.job.format,
         SupportedFormat::Html | SupportedFormat::RawHtml
@@ -188,13 +286,32 @@ async fn process_job_inner(
         return print_raw_job(state, queued_job, &options, &config).await;
     }
 
-    push_log(state, queued_job, JobStatus::Downloading, "downloading").await;
     let file_url =
         queued_job.job.file_url.as_deref().ok_or_else(|| {
             ProcessJobError::InvalidMessage("file job requires file_url".to_string())
         })?;
     let options = resolve_print_options(queued_job, &config)?;
-    let downloaded_path = download_to_temp(file_url, &config.limits).await?;
+    let downloaded_path = {
+        // 先取分类名额，再取共享名额，避免等待预取时占用 PDF 的下载容量。
+        let _prefetch = if queued_job.job.format != SupportedFormat::Pdf {
+            Some(
+                state
+                    .conversion_downloads
+                    .acquire()
+                    .await
+                    .expect("conversion download slots never close"),
+            )
+        } else {
+            None
+        };
+        let _slot = state
+            .download_slots
+            .acquire()
+            .await
+            .expect("download slots never close");
+        push_log(state, queued_job, JobStatus::Downloading, "downloading").await;
+        download_to_temp(file_url, &config.limits).await?
+    };
     let result = print_downloaded_file(state, queued_job, &options, &downloaded_path).await;
     cleanup_file(&downloaded_path).await;
     result
@@ -210,6 +327,8 @@ async fn print_raw_job(
     let data_base64 = queued_job.job.data_base64.as_deref().ok_or_else(|| {
         ProcessJobError::InvalidMessage("raw job requires data_base64".to_string())
     })?;
+    // 排队等待系统提交时不提前展开大块 RAW 数据。
+    let guard = state.print_lock.clone().read_owned().await;
     let data = STANDARD
         .decode(data_base64)
         .map_err(|_| ProcessJobError::InvalidMessage("invalid raw data_base64".to_string()))?;
@@ -230,6 +349,7 @@ async fn print_raw_job(
         state,
         queued_job,
         crate::tracking::Input::Raw(data, options.clone()),
+        guard,
     )
     .await?;
     push_log_with_raw_metadata(
@@ -285,7 +405,10 @@ async fn print_html_job(
         output_path: output_path.clone(),
     };
 
-    let render_result = state.html_renderer.render(request).await;
+    let render_result = {
+        let _conversion = acquire_conversion(state, queued_job).await;
+        state.html_renderer.render(request).await
+    };
     let rendered = match render_result {
         Ok(rendered) => rendered,
         Err(error) => {
@@ -316,13 +439,8 @@ async fn print_downloaded_file(
     options: &PrintOptions,
     downloaded_path: &Path,
 ) -> Result<(), ProcessJobError> {
-    let printable = prepare_printable_pdf(
-        &state.office_worker,
-        downloaded_path,
-        &queued_job.job,
-        &options.paper,
-    )
-    .await?;
+    let printable =
+        prepare_printable_pdf(state, downloaded_path, queued_job, &options.paper).await?;
 
     if let Some(converter) = printable.office_converter {
         push_log_with_metadata(
@@ -345,13 +463,13 @@ async fn print_downloaded_file(
     result
 }
 
-/// 普通任务和校准页共用串行锁。等待方取消后，阻塞作业仍持锁直到子进程退出。
+/// 校准页独占提交锁，等待方取消后阻塞作业仍持锁直到子进程退出。
 pub(crate) async fn submit_pdf(
     state: &AgentState,
     path: &Path,
     options: &PrintOptions,
 ) -> Result<crate::printing::PrintSubmission, PrintError> {
-    let guard = state.print_lock.clone().lock_owned().await;
+    let guard = state.print_lock.clone().write_owned().await;
     if state.monitor.stop.is_cancelled() {
         return Err(PrintError::CommandFailed {
             command: "calibration".into(),
@@ -387,6 +505,13 @@ async fn submit_pdf_and_track(
     options: &PrintOptions,
     pdf_path: &Path,
 ) -> Result<(), ProcessJobError> {
+    // 直接打印与转换后的 PDF 共用此限制，为 RAW 留一个提交名额。
+    let permit = state
+        .pdf_submissions
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("PDF slots never close");
     push_log_with_metadata(
         state,
         queued_job,
@@ -398,7 +523,8 @@ async fn submit_pdf_and_track(
     crate::tracking::submit(
         state,
         queued_job,
-        crate::tracking::Input::Pdf(pdf_path.to_owned(), options.clone()),
+        crate::tracking::Input::Pdf(pdf_path.to_owned(), options.clone(), permit),
+        state.print_lock.clone().read_owned().await,
     )
     .await?;
     push_log_with_metadata(
@@ -418,7 +544,7 @@ fn resolve_print_options(
     queued_job: &QueuedJob,
     config: &AgentConfig,
 ) -> Result<PrintOptions, ProcessJobError> {
-    let printer_name = resolve_printer_name(queued_job, config)?;
+    let printer_name = resolve_printer_name(queued_job, config)?.to_owned();
     let paper = queued_job
         .job
         .paper
@@ -446,31 +572,64 @@ fn resolve_raw_print_options(
     config: &AgentConfig,
 ) -> Result<RawPrintOptions, ProcessJobError> {
     Ok(RawPrintOptions {
-        printer_name: resolve_printer_name(queued_job, config)?,
+        printer_name: resolve_printer_name(queued_job, config)?.to_owned(),
     })
 }
 
-fn resolve_printer_name(
-    queued_job: &QueuedJob,
-    config: &AgentConfig,
-) -> Result<String, ProcessJobError> {
+/// 调度与提交共用同一打印机选择规则。
+fn resolve_printer_name<'a>(
+    queued_job: &'a QueuedJob,
+    config: &'a AgentConfig,
+) -> Result<&'a str, ProcessJobError> {
     queued_job
         .job
         .printer_name
-        .clone()
-        .or_else(|| config.printing.default_printer.clone())
+        .as_deref()
+        .or(config.printing.default_printer.as_deref())
         .ok_or(ProcessJobError::PrinterNotConfigured)
+}
+
+/// 只更新查询快照，不为转换阶段重复发送排队事件。
+async fn acquire_conversion(
+    state: &AgentState,
+    job: &QueuedJob,
+) -> (
+    crate::resources::ConversionPermit,
+    Option<tokio::sync::OwnedMutexGuard<()>>,
+) {
+    state.queue.lock().await.update_progress(
+        &job.attempt_id,
+        JobStatus::Queued,
+        "awaiting conversion",
+    );
+    // Office 共用一个原生子进程，系统自动化也需串行。先排队，避免占用其他转换名额。
+    let office = if office_format_from_supported(job.job.format).is_some() {
+        Some(state.office_lock.clone().lock_owned().await)
+    } else {
+        None
+    };
+    let guard = state.resources.acquire_conversion().await;
+    // 等待期间预算可能先降后升，唤醒调度器补充新的可并行任务。
+    state.queue_notify.notify_one();
+    state
+        .queue
+        .lock()
+        .await
+        .update_progress(&job.attempt_id, JobStatus::Queued, "converting");
+    (guard, office)
 }
 
 /// 确保下载文档是可打印 PDF，并与请求格式一致。
 async fn prepare_printable_pdf(
-    worker: &crate::office::NativeWorker,
+    state: &AgentState,
     downloaded_path: &Path,
-    job: &PrintJobInput,
+    queued_job: &QueuedJob,
     paper: &PaperInfo,
 ) -> Result<PreparedPdf, ProcessJobError> {
+    let job = &queued_job.job;
     let expected_format = job.format;
     if let Some(expected_office_format) = office_format_from_supported(expected_format) {
+        let _conversion = acquire_conversion(state, queued_job).await;
         let actual_office_format = detect_office_format(downloaded_path)?;
         if actual_office_format != Some(expected_office_format) {
             return Err(ProcessJobError::FormatMismatch {
@@ -481,7 +640,7 @@ async fn prepare_printable_pdf(
 
         let output_path = downloaded_path.with_extension("pdf");
         let converter = office_to_pdf(
-            worker,
+            &state.office_worker,
             downloaded_path,
             expected_office_format,
             &output_path,
@@ -509,19 +668,23 @@ async fn prepare_printable_pdf(
             office_converter: None,
         }),
         DocumentFormat::Png | DocumentFormat::Jpeg => {
-            let output_path = downloaded_path.with_extension("pdf");
-            image_to_pdf(
-                downloaded_path,
-                &EffectivePaper {
-                    width_mm: paper.width_mm,
-                    height_mm: paper.height_mm,
-                },
-                &output_path,
-            )?;
-            Ok(PreparedPdf {
-                path: output_path,
-                office_converter: None,
+            let guard = acquire_conversion(state, queued_job).await;
+            let input = downloaded_path.to_owned();
+            let paper = EffectivePaper {
+                width_mm: paper.width_mm,
+                height_mm: paper.height_mm,
+            };
+            tokio::task::spawn_blocking(move || {
+                let _conversion = guard;
+                let path = input.with_extension("pdf");
+                image_to_pdf(&input, &paper, &path)?;
+                Ok(PreparedPdf {
+                    path,
+                    office_converter: None,
+                })
             })
+            .await
+            .map_err(std::io::Error::other)?
         }
     }
 }
@@ -707,6 +870,15 @@ async fn push_log_with_print_metadata_and_remote(
         message: message.to_string(),
     };
     let occurred_at = entry.timestamp.clone();
+    {
+        let mut queue = state.queue.lock().await;
+        match status {
+            JobStatus::Queued | JobStatus::Downloading | JobStatus::Printing => {
+                queue.update_progress(&queued_job.attempt_id, status, message);
+            }
+            _ => queue.finish(&queued_job.attempt_id),
+        }
+    }
     state.logs.lock().await.push(entry.clone());
     if !queued_job.remote {
         state.broadcast_status(entry);
@@ -927,6 +1099,414 @@ mod worker_tests {
     }
 
     #[tokio::test]
+    async fn failed_job_keeps_the_printer_from_the_dispatch_snapshot() {
+        let state = AgentState::with_printing(
+            config_with_defaults(Some(default_paper())),
+            Box::new(MockPrintBackend::default()),
+        );
+        let snapshot = state.config.read().await.clone();
+        state.config.write().await.printing.default_printer = Some("Printer B".into());
+        let mut events = state.monitor.events.subscribe();
+        let job = queued_job(raw_job_with("bad", "!"));
+        super::process_job_with_config(&state, job, snapshot).await;
+        assert_eq!(events.try_recv().unwrap().printer_id, "Printer A");
+        assert_eq!(events.try_recv().unwrap().printer_id, "Printer A");
+    }
+
+    #[tokio::test]
+    async fn busy_printer_keeps_fifo_while_other_printers_submit() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let backend = MockPrintBackend {
+            hold_first_raw: Mutex::new(Some(wait)),
+            ..Default::default()
+        };
+        let calls = backend.raw_calls.clone();
+        let state = AgentState::with_printing(
+            config_with_defaults(Some(default_paper())),
+            Box::new(backend),
+        );
+        let mut events = state.subscribe_status_events();
+        state.config.write().await.printing.default_printer = Some("Épson".into());
+        state
+            .queue
+            .lock()
+            .await
+            .accept_job("first".into(), raw_job_with("first", "QQ=="))
+            .unwrap();
+        let worker = tokio::spawn(super::run_worker_until(
+            state.clone(),
+            state.monitor.stop.child_token(),
+        ));
+        let timeout = std::time::Duration::from_secs(3);
+        tokio::time::timeout(timeout, async {
+            while calls.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let jobs =
+                [("second", "épson"), ("label", "B"), ("receipt", "C")].map(|(id, printer)| {
+                    let mut job = raw_job_with(id, "Qg==");
+                    job.printer_name = Some(printer.into());
+                    job
+                });
+            state
+                .queue
+                .lock()
+                .await
+                .accept_batch("req".into(), "batch".into(), jobs.into())
+                .unwrap();
+            state.queue_notify.notify_one();
+            let mut submitted = Vec::new();
+            while submitted.len() < 2 {
+                let event = events.recv().await.unwrap();
+                assert_ne!(event.job_id.as_deref(), Some("second"));
+                if event.status == JobStatus::Submitted {
+                    submitted.push(event.job_id.unwrap());
+                }
+            }
+            submitted.sort();
+            assert_eq!(submitted, ["label", "receipt"]);
+            release.send(()).unwrap();
+            for id in ["first", "second"] {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if event.status == JobStatus::Submitted {
+                        assert_eq!(event.job_id.as_deref(), Some(id));
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        state.monitor.stop.cancel();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_snapshot_distinguishes_waiting_from_active_conversion() {
+        let state = AgentState::with_printing(
+            config_with_defaults(Some(default_paper())),
+            Box::new(MockPrintBackend::default()),
+        );
+        let job = {
+            let mut queue = state.queue.lock().await;
+            queue
+                .accept_job(
+                    "req".into(),
+                    job_with(
+                        "report",
+                        SupportedFormat::Xlsx,
+                        "http://example.test/a.xlsx",
+                        1,
+                        None,
+                    ),
+                )
+                .unwrap();
+            queue.dispatch_next(|_| true).unwrap()
+        };
+        let busy = state.office_lock.lock().await;
+        let task = super::acquire_conversion(&state, &job);
+        tokio::pin!(task);
+        assert!(futures_util::poll!(&mut task).is_pending());
+        assert_eq!(
+            state.queue.lock().await.snapshot()[0].message.as_deref(),
+            Some("awaiting conversion")
+        );
+        drop(busy);
+        let _guard = task.await;
+        assert_eq!(
+            state.queue.lock().await.snapshot()[0].message.as_deref(),
+            Some("converting")
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_office_job_leaves_other_conversion_slots_available() {
+        let state = AgentState::with_printing_and_config_path(
+            config_with_defaults(Some(default_paper())),
+            Box::new(MockPrintBackend::default()),
+            Arc::new(FakeHtmlRenderer::default()),
+            None,
+            super::Resources::new(4, 8 << 30, 4 << 30, || 4 << 30),
+        );
+        let office = queued_job(job_with("report", SupportedFormat::Xlsx, "", 1, None));
+        let html = queued_job(job_with("label", SupportedFormat::RawHtml, "", 1, None));
+        let image = queued_job(job_with("poster", SupportedFormat::Png, "", 1, None));
+        let first = super::acquire_conversion(&state, &office).await;
+        let next = super::acquire_conversion(&state, &office);
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        let html_slot = super::acquire_conversion(&state, &html);
+        tokio::pin!(html_slot);
+        let std::task::Poll::Ready(html_guard) = futures_util::poll!(&mut html_slot) else {
+            panic!("waiting Office job took the second conversion slot");
+        };
+        let image_slot = super::acquire_conversion(&state, &image);
+        tokio::pin!(image_slot);
+        assert!(futures_util::poll!(&mut image_slot).is_pending());
+        drop(html_guard);
+        let _image_guard = image_slot.await;
+        drop(first);
+        let _office_guard = next.await;
+    }
+
+    #[tokio::test]
+    async fn conversion_backlog_does_not_block_raw_or_pdf_on_other_printers() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let renderer = FakeHtmlRenderer {
+            release: Some(release.clone()),
+            fail_after_write: true,
+            ..Default::default()
+        };
+        let calls = renderer.calls.clone();
+        let state = AgentState::with_printing_and_config_path(
+            config_with_defaults(Some(default_paper())),
+            Box::new(MockPrintBackend::default()),
+            Arc::new(renderer),
+            None,
+            super::Resources::new(8, 16 << 30, 8 << 30, || 512 << 20),
+        );
+        let mut events = state.subscribe_status_events();
+        let mut jobs = Vec::new();
+        for name in ["A", "B", "C", "D", "E", "F", "G", "H"] {
+            let mut job = job_with(name, SupportedFormat::RawHtml, "", 1, None);
+            job.printer_name = Some(name.into());
+            job.file_url = None;
+            job.html = Some("<p>test</p>".into());
+            jobs.push(job);
+        }
+        jobs.push(raw_job_with("raw", "QQ=="));
+        jobs.push(pdf_job());
+        state
+            .queue
+            .lock()
+            .await
+            .accept_batch("req".into(), "batch".into(), jobs)
+            .unwrap();
+        let worker = tokio::spawn(super::run_worker_until(
+            state.clone(),
+            state.monitor.stop.child_token(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut printed = Vec::new();
+            while printed.len() < 2 {
+                let event = events.recv().await.unwrap();
+                if event.status == JobStatus::Submitted {
+                    printed.push(event.job_id.unwrap());
+                }
+            }
+            printed.sort();
+            assert_eq!(printed, ["pdf", "raw"]);
+            assert_eq!(state.resources.conversion_limit(), 1);
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            assert_eq!(state.queue.lock().await.snapshot().len(), 8);
+            for _ in 0..8 {
+                release.notify_one();
+                while events.recv().await.unwrap().status != JobStatus::Failed {}
+            }
+            state.monitor.stop.cancel();
+            worker.await.unwrap();
+            assert_eq!(calls.lock().unwrap().len(), 8);
+            assert!(state.queue.lock().await.snapshot().is_empty());
+            drop(state.resources.acquire_conversion().await);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn office_jobs_release_download_slots_before_waiting_for_conversion() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/report.xlsx", listener.local_addr().unwrap());
+        let responses = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate = responses.clone();
+        let app = axum::Router::new().route(
+            "/report.xlsx",
+            axum::routing::get(move || async move {
+                let _permit = gate.acquire().await.unwrap();
+                // 放行转换后触发格式校验失败，避免启动真实 Office。
+                "invalid workbook"
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = AgentState::with_printing_and_config_path(
+            config_with_defaults(Some(default_paper())),
+            Box::new(MockPrintBackend::default()),
+            Arc::new(FakeHtmlRenderer::default()),
+            None,
+            super::Resources::new(2, 4 << 30, 2 << 30, || 2 << 30),
+        );
+        let conversion = state.office_lock.lock().await;
+        let mut events = state.subscribe_status_events();
+        let mut jobs = Vec::new();
+        for id in 0..8 {
+            let mut job = job_with(&id.to_string(), SupportedFormat::Xlsx, &url, 1, None);
+            job.printer_name = Some(format!("office-{id}"));
+            jobs.push(job);
+        }
+        let mut later = raw_job_with("same-printer", "QQ==");
+        later.printer_name = Some("office-4".into());
+        jobs.push(later);
+        jobs.push(raw_job_with("raw", "QQ=="));
+        state
+            .queue
+            .lock()
+            .await
+            .accept_batch("req".into(), "batch".into(), jobs)
+            .unwrap();
+        let worker = tokio::spawn(super::run_worker_until(
+            state.clone(),
+            state.monitor.stop.child_token(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut downloading = 0;
+            let mut raw_done = false;
+            // 低配机器的第二份 Office 预取不能抢占最后一个下载名额。
+            while downloading < 1 || !raw_done {
+                let event = events.recv().await.unwrap();
+                match event.status {
+                    JobStatus::Downloading => downloading += 1,
+                    JobStatus::Submitted => {
+                        assert_eq!(event.job_id.as_deref(), Some("raw"));
+                        raw_done = true;
+                    }
+                    JobStatus::Failed => panic!("{event:?}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(state.download_slots.available_permits(), 1);
+            {
+                let queue = state.queue.lock().await;
+                let jobs = queue.snapshot();
+                assert_eq!(jobs.len(), 9);
+                assert_eq!(
+                    jobs.iter()
+                        .filter(|j| j.status == JobStatus::Downloading)
+                        .count(),
+                    1
+                );
+                assert_eq!(queue.pending_jobs().len(), 7);
+            }
+            state
+                .queue
+                .lock()
+                .await
+                .accept_job("pdf".into(), pdf_job())
+                .unwrap();
+            state.queue_notify.notify_one();
+            loop {
+                let event = events.recv().await.unwrap();
+                assert_ne!(event.status, JobStatus::Failed);
+                if event.status == JobStatus::Submitted {
+                    assert_eq!(event.job_id.as_deref(), Some("pdf"));
+                    break;
+                }
+            }
+            responses.add_permits(1);
+            while downloading < 2 {
+                if events.recv().await.unwrap().status == JobStatus::Downloading {
+                    downloading += 1;
+                }
+            }
+            drop(
+                state
+                    .download_slots
+                    .acquire_many(state.resources.downloads as u32)
+                    .await
+                    .unwrap(),
+            );
+            drop(conversion);
+            let mut failed = 0;
+            let mut first_finished = false;
+            let mut later_finished = false;
+            while failed < 8 || !later_finished {
+                let event = events.recv().await.unwrap();
+                match event.status {
+                    JobStatus::Failed => {
+                        failed += 1;
+                        first_finished |= event.job_id.as_deref() == Some("4");
+                    }
+                    JobStatus::Downloading => downloading += 1,
+                    JobStatus::Submitted => {
+                        assert!(first_finished);
+                        assert_eq!(event.job_id.as_deref(), Some("same-printer"));
+                        later_finished = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(downloading, 8);
+            state.monitor.stop.cancel();
+            worker.await.unwrap();
+            assert!(state.queue.lock().await.snapshot().is_empty());
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pdf_backlog_keeps_one_submission_for_raw() {
+        let backend = MockPrintBackend::default();
+        let calls = backend.raw_calls.clone();
+        let state = AgentState::with_printing_and_config_path(
+            config_with_defaults(Some(default_paper())),
+            Box::new(backend),
+            Arc::new(FakeHtmlRenderer::default()),
+            None,
+            super::Resources::new(2, 4 << 30, 2 << 30, || 2 << 30),
+        );
+        let first = state.pdf_submissions.acquire().await.unwrap();
+        let _printing = state.print_lock.read().await;
+        let job = queued_job(pdf_job());
+        let options = resolve_print_options(&job, &*state.config.read().await).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let second = super::submit_pdf_and_track(&state, &job, &options, file.path());
+        tokio::pin!(second);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            process_job(&state, queued_job(raw_job_with("raw", "QQ=="))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        drop(first);
+        second.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_waits_only_for_a_free_submission_slot() {
+        let backend = MockPrintBackend::default();
+        let calls = backend.raw_calls.clone();
+        let state = AgentState::with_printing_and_config_path(
+            config_with_defaults(Some(default_paper())),
+            Box::new(backend),
+            Arc::new(FakeHtmlRenderer::default()),
+            None,
+            super::Resources::new(2, 4 << 30, 2 << 30, || 2 << 30),
+        );
+        let _downloads = state
+            .download_slots
+            .try_acquire_many(state.resources.downloads as u32)
+            .unwrap();
+        let _conversion = state.resources.acquire_conversion().await;
+        let mut submissions: Vec<_> = (0..state.resources.submissions)
+            .map(|_| state.print_lock.try_read().unwrap())
+            .collect();
+        assert!(state.print_lock.try_read().is_err());
+        let task = process_job(&state, queued_job(raw_job_with("raw", "QQ==")));
+        tokio::pin!(task);
+        assert!(futures_util::poll!(&mut task).is_pending());
+        assert!(calls.lock().unwrap().is_empty());
+        submissions.pop();
+        tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn shutdown_finishes_the_current_job_before_stopping_the_queue() {
         let backend = MockPrintBackend::default();
         let calls = backend.raw_calls.clone();
@@ -935,7 +1515,7 @@ mod worker_tests {
             Box::new(backend),
         );
         let mut events = state.subscribe_status_events();
-        let guard = state.print_lock.lock().await;
+        let guard = state.print_lock.write().await;
         for id in ["current", "next"] {
             state
                 .queue
@@ -949,10 +1529,10 @@ mod worker_tests {
             state.monitor.stop.child_token(),
         ));
         assert_eq!(events.recv().await.unwrap().status, JobStatus::Queued);
-        assert_eq!(events.recv().await.unwrap().status, JobStatus::Printing);
         state.monitor.stop.cancel();
         drop(guard);
         worker.await.unwrap();
+        assert_eq!(events.try_recv().unwrap().status, JobStatus::Printing);
         assert_eq!(events.try_recv().unwrap().status, JobStatus::Submitted);
         assert_eq!(calls.lock().unwrap().len(), 1);
         assert_eq!(
@@ -1648,6 +2228,7 @@ mod worker_tests {
 
     #[derive(Default)]
     struct MockPrintBackend {
+        hold_first_raw: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         calls: Arc<Mutex<Vec<PrintCall>>>,
         raw_calls: Arc<Mutex<Vec<RawPrintCall>>>,
         tracking_outcome: Option<PrintTrackingOutcome>,
@@ -1698,6 +2279,10 @@ mod worker_tests {
                 data: data.to_vec(),
                 options: options.clone(),
             });
+            let wait = self.hold_first_raw.lock().unwrap().take();
+            if let Some(wait) = wait {
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+            }
             Ok(mock_submission())
         }
 
@@ -1757,6 +2342,18 @@ mod worker_tests {
         }
     }
 
+    fn pdf_job() -> PrintJobInput {
+        let mut pdf = job_with(
+            "pdf",
+            SupportedFormat::Pdf,
+            "data:application/pdf;base64,JVBERi0xLjcKJSVFT0Y=",
+            1,
+            None,
+        );
+        pdf.printer_name = Some("PDF printer".into());
+        pdf
+    }
+
     fn raw_job_with(job_id: &str, data_base64: &str) -> PrintJobInput {
         PrintJobInput {
             job_id: job_id.to_string(),
@@ -1774,6 +2371,7 @@ mod worker_tests {
 
     #[derive(Default)]
     struct FakeHtmlRenderer {
+        release: Option<Arc<tokio::sync::Notify>>,
         calls: Arc<Mutex<Vec<HtmlRenderRequest>>>,
         fail_after_write: bool,
     }
@@ -1782,8 +2380,12 @@ mod worker_tests {
         fn render(&self, request: HtmlRenderRequest) -> HtmlRenderFuture {
             let calls = self.calls.clone();
             let fail_after_write = self.fail_after_write;
+            let release = self.release.clone();
             Box::pin(async move {
                 calls.lock().unwrap().push(request.clone());
+                if let Some(release) = release {
+                    release.notified().await;
+                }
                 fs::write(&request.output_path, b"%PDF-1.7\n%%EOF")?;
                 if fail_after_write {
                     return Err(HtmlRenderError::Navigation {

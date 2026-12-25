@@ -144,7 +144,7 @@ impl AgentHandle {
         };
         let queue_result = queue_task.await;
         // 校准打印独立于队列，阻塞 worker 会持锁到子进程回收后。
-        drop(self.state.print_lock.lock().await);
+        drop(self.state.print_lock.write().await);
         queue_result?;
         tracking_task.await?;
         remote_task.await?;

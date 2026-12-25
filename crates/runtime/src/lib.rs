@@ -19,6 +19,7 @@ pub mod queue;
 pub mod remote_client;
 pub mod remote_store;
 pub mod remote_worker;
+mod resources;
 pub mod server;
 pub mod state;
 pub mod task_history;

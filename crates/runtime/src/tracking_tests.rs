@@ -464,6 +464,7 @@ async fn clear_keeps_live_subscribers_outbox_and_receipt_recovery() {
                     printer_name: "B".into(),
                 },
             ),
+            s.print_lock.clone().read_owned().await,
         )
         .await
         .unwrap();

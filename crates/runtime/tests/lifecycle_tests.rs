@@ -55,7 +55,7 @@ async fn shutdown_stops_listener_and_workers() {
     assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
     // A calibration worker can still hold the print lock outside the queue task.
     let state = handle.state();
-    let printing = state.print_lock.lock().await;
+    let printing = state.print_lock.write().await;
     let shutdown = handle.shutdown();
     tokio::pin!(shutdown);
     assert!(

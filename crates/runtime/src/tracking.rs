@@ -77,12 +77,7 @@ impl Attempt {
         } else {
             None
         };
-        let printer_id = j
-            .job
-            .printer_name
-            .clone()
-            .or_else(|| cfg.printing.default_printer.clone())
-            .unwrap_or_default();
+        let printer_id = j.job.printer_name.clone().unwrap_or_default();
         Self {
             remote: j.remote,
             receipt_target: j.remote_target.clone(),
@@ -230,7 +225,7 @@ pub(crate) fn rejected(s: &AgentState, j: &QueuedJob) {
     }
 }
 pub(crate) enum Input {
-    Pdf(PathBuf, PrintOptions),
+    Pdf(PathBuf, PrintOptions, tokio::sync::OwnedSemaphorePermit),
     Raw(Vec<u8>, RawPrintOptions),
 }
 
@@ -239,6 +234,7 @@ pub(crate) async fn submit(
     s: &AgentState,
     j: &QueuedJob,
     input: Input,
+    guard: tokio::sync::OwnedRwLockReadGuard<()>,
 ) -> Result<PrintSubmission, PrintError> {
     let pending = s.monitor.preparing.lock().unwrap().remove(&j.attempt_id);
     let mut a = match pending {
@@ -246,13 +242,12 @@ pub(crate) async fn submit(
         None => Attempt::new(s, j).await,
     };
     a.event.printer_id = match &input {
-        Input::Pdf(_, o) => o.printer_name.clone(),
+        Input::Pdf(_, o, _) => o.printer_name.clone(),
         Input::Raw(_, o) => o.printer_name.clone(),
     };
     a.event.observation.status = Progress::Preparing;
     a.emit(s);
     let enabled = s.config.read().await.printing.track_jobs;
-    let guard = s.print_lock.clone().lock_owned().await;
     let mut watch = if enabled { early_watch(s, &a) } else { None };
     let signal = watch.as_mut().map(|v| v.0.clone());
     let state = s.clone();
@@ -274,7 +269,7 @@ pub(crate) async fn submit(
             started: &started,
         };
         match input {
-            Input::Pdf(path, opt) => state.printing.submit_pdf(&path, &opt, &ctx),
+            Input::Pdf(path, opt, _permit) => state.printing.submit_pdf(&path, &opt, &ctx),
             Input::Raw(data, opt) => state.printing.submit_raw(&data, &opt, &ctx),
         }
     })

@@ -31,7 +31,7 @@ PrintBridge does not replace printer drivers and does not bypass the operating s
 - Supports HTML pages: `html` uses a URL and `raw-html` uses inline HTML text
 - Supports raw printer commands and submits ESC/POS, TSPL, ZPL, EPL, PCL, and similar device commands as-is
 - Allows each task to specify a printer; falls back to the configured default printer when omitted
-- Uses a serial print queue to avoid concurrent jobs competing for the same printer
+- Processes jobs in arrival order per printer and in parallel across printers. When the Agent returns `QUEUE_FULL`, retry later with the original job IDs.
 - Remote task polling for workstations, stores, and warehouse terminals
 - CLI operations mode for viewing and updating local configuration without opening the GUI
 - Printer discovery, paper discovery, persistent configuration, and recent task history
@@ -400,7 +400,7 @@ Web page / remote business server
   v
 PrintBridge
   |
-  | Validate source, download files, convert formats, enter serial queue
+  | Validate source, schedule by printer, download files, convert as needed
   v
 System print queue
   |

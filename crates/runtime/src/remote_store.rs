@@ -159,6 +159,27 @@ impl RemoteStore {
         target: Option<&str>,
     ) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().expect("remote store mutex poisoned");
+        Self::insert_job(&conn, job, target)
+    }
+
+    /// 在同一事务中筛选新任务并预检队列，拒绝或写入失败时回滚全部去重记录。
+    pub(crate) fn with_job_records<T, E: From<rusqlite::Error>>(
+        &self,
+        check: impl FnOnce(&Connection) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut conn = self.conn.lock().expect("remote store mutex poisoned");
+        let tx = conn.transaction()?;
+        let result = check(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// 使用当前连接或入队事务写入去重记录。
+    pub(crate) fn insert_job(
+        conn: &Connection,
+        job: &NewRemoteJob<'_>,
+        target: Option<&str>,
+    ) -> rusqlite::Result<bool> {
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO remote_jobs (
                 job_id, request_id, batch_id, status, first_seen_at, updated_at,target

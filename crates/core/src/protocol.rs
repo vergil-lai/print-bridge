@@ -454,6 +454,7 @@ pub enum ErrorCode {
     JobDuplicated,
     BatchDuplicated,
     BatchTooLarge,
+    QueueFull,
     CopiesOutOfRange,
     ServicePortInUse,
     InternalError,

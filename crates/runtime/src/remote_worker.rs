@@ -67,6 +67,9 @@ pub async fn run_worker_until(state: AgentState, shutdown: CancellationToken) {
         }
 
         let poll_result = poll_once(&state, &client).await;
+        if matches!(poll_result, Err(RemoteWorkerError::Queue(QueueError::Full))) {
+            log::warn!("remote print queue full; unaccepted jobs can be retried on the next poll");
+        }
         let Some(report_result) = shutdown
             .run_until_cancelled(report_pending_once(&state, &client))
             .await
@@ -117,54 +120,48 @@ pub async fn poll_once(
     };
 
     for task in tasks {
-        match task {
-            RemoteTask::Print { request_id, job } => {
-                validate_remote_jobs(state, std::slice::from_ref(&job)).await?;
-                if enqueue_remote_job(
-                    state,
-                    store,
-                    &target,
-                    &now,
-                    request_id,
-                    config.effective_device_id(),
-                    job,
-                )
-                .await?
-                {
-                    outcome.enqueued += 1;
-                } else {
-                    outcome.duplicated += 1;
-                }
-            }
+        let (request_id, batch_id, jobs) = match task {
+            RemoteTask::Print { request_id, job } => (request_id, None, vec![job]),
             RemoteTask::PrintBatch {
                 request_id,
                 batch_id,
                 jobs,
-            } => {
-                // 整批校验通过后才能写去重记录，否则重试会跳过尚未入队的任务。
-                validate_remote_jobs(state, &jobs).await?;
-                let mut new_jobs = Vec::new();
-                for job in jobs {
-                    if record_remote_job(store, &target, &now, &request_id, Some(&batch_id), &job)?
-                    {
-                        new_jobs.push(job);
-                    } else {
-                        outcome.duplicated += 1;
-                    }
-                }
-                if !new_jobs.is_empty() {
-                    outcome.enqueued += new_jobs.len();
-                    state.queue.lock().await.accept_remote_batch(
-                        request_id,
-                        batch_id,
-                        new_jobs,
-                        &target,
-                        config.effective_device_id(),
-                    )?;
-                    state.queue_notify.notify_one();
+            } => (request_id, Some(batch_id), jobs),
+        };
+        validate_remote_jobs(state, &jobs).await?;
+        let count = jobs.len();
+        // 持锁到入队完成，避免本地请求在预检和事务提交之间抢占容量。
+        let mut queue = state.queue.lock().await;
+        let mut new_jobs = store.with_job_records(|conn| -> Result<_, RemoteWorkerError> {
+            let mut fresh = Vec::new();
+            for job in jobs {
+                let record = NewRemoteJob {
+                    request_id: &request_id,
+                    batch_id: batch_id.as_deref(),
+                    job_id: &job.job_id,
+                    first_seen_at: &now,
+                };
+                if RemoteStore::insert_job(conn, &record, Some(&target))? {
+                    fresh.push(job);
                 }
             }
+            if !fresh.is_empty() {
+                queue.check_acceptance(&request_id, batch_id.as_deref(), &fresh, &target)?;
+            }
+            Ok(fresh)
+        })?;
+        outcome.duplicated += count - new_jobs.len();
+        outcome.enqueued += new_jobs.len();
+        let device = config.effective_device_id();
+        if new_jobs.is_empty() {
+            continue;
         }
+        if let Some(batch_id) = batch_id {
+            queue.accept_remote_batch(request_id, batch_id, new_jobs, &target, device)?;
+        } else if let Some(job) = new_jobs.pop() {
+            queue.accept_remote_job(request_id, job, &target, device)?;
+        }
+        state.queue_notify.notify_one();
     }
 
     Ok(outcome)
@@ -232,47 +229,6 @@ pub async fn report_pending_once(
     }
 
     Ok(outcome)
-}
-
-async fn enqueue_remote_job(
-    state: &AgentState,
-    store: &RemoteStore,
-    target: &str,
-    now: &str,
-    request_id: String,
-    device_id: Option<&str>,
-    job: PrintJobInput,
-) -> Result<bool, RemoteWorkerError> {
-    if !record_remote_job(store, target, now, &request_id, None, &job)? {
-        return Ok(false);
-    }
-
-    state
-        .queue
-        .lock()
-        .await
-        .accept_remote_job(request_id, job, target, device_id)?;
-    state.queue_notify.notify_one();
-    Ok(true)
-}
-
-fn record_remote_job(
-    store: &RemoteStore,
-    target: &str,
-    now: &str,
-    request_id: &str,
-    batch_id: Option<&str>,
-    job: &PrintJobInput,
-) -> Result<bool, RemoteWorkerError> {
-    Ok(store.record_job_at(
-        &NewRemoteJob {
-            request_id,
-            batch_id,
-            job_id: &job.job_id,
-            first_seen_at: now,
-        },
-        Some(target),
-    )?)
 }
 
 fn is_configuration_error<T>(result: &Result<T, RemoteWorkerError>) -> bool {

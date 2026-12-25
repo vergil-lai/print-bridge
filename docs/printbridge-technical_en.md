@@ -125,7 +125,14 @@ PrintBridge is a local print agent. It is not a printer driver and does not repl
 - `service.host` remains a compatibility field with the value `127.0.0.1`; the service currently binds to `0.0.0.0:{port}`.
 - Browser-side print tasks are primarily submitted through WebSocket `/ws`.
 - The network security model combines a client IP allowlist with a WebSocket Origin allowlist.
-- The print queue is executed serially.
+- Each Agent processes jobs in arrival order per printer and in parallel across printers. It sizes resource budgets automatically without limiting the number of printers.
+- At startup, the Agent estimates 2 logical CPUs and 1 GiB per conversion, budgeting half of available memory. The initial slot count N is the smaller CPU or memory allowance, rounded down with a minimum of 1. Missing memory readings also yield 1 slot. Linux checks the current process's cgroup first and falls back to the system cgroup.
+- File downloads are limited to N + 1, with at most N downloads for conversion. System submissions are limited to 2 × N, with at most 2 × N − 1 for all PDF submissions combined so RAW always has a slot reserved. These limits stay fixed. RAW jobs in flight are bounded by submission capacity, and direct PDF jobs by download plus submission capacity.
+- HTML, image, and Office conversions share a budget. Before starting a conversion the Agent recalculates capacity from available memory, bounded by CPU and total memory. A lower budget lets running jobs finish. When memory limits concurrency the first waiter checks again every second or when a conversion finishes.
+- The Agent allows one additional conversion job in flight beyond the most recent budget for prefetch. Office conversions always run one at a time with at most one more Office job prefetched. Jobs waiting for conversion hold no download or submission slots.
+- Pending and dispatched jobs share a budget of one eighth of available memory at startup, capped at 1 GiB. If memory readings are unavailable, the budget is 128 MiB. The estimate includes job structures, identifiers, and input strings such as Base64, inline HTML, and PDF data URLs. Actual process memory may exceed this estimate.
+- WebSocket requests exceeding this budget receive `QUEUE_FULL`. The entire request is rejected and its IDs can be reused. Split oversized batches or switch large inline payloads to file URLs. Remote polling rolls back deduplication records for rejected jobs so the server can send them again.
+- `get_print_queue` lists pending and dispatched jobs by `job_id`. Jobs leave the list on submission, failure, or uncertain submission.
 - `submitted` / `success` means the job has been submitted to the system print queue. It does not mean that the printer has physically finished printing.
 - Windows uses the bundled PDFium library and GDI.
 - macOS and Linux use system CUPS command-line tools.
@@ -563,7 +570,7 @@ Raw tasks do not support `file_url`, `paper`, or `copies`. Parameters such as pa
 }
 ```
 
-A batch task only means that multiple jobs are received in one request. Execution still uses the same serial queue. A batch can mix PDF, image, Office, and raw jobs.
+A batch can mix PDF, image, Office, and raw jobs. Batch and individual jobs follow the same scheduling rules. Jobs without an explicit printer use the default printer at dispatch time. Each printer handles one job at a time until submission or failure. Jobs for different printers can finish out of order. Match status events by `job_id`.
 
 ### Job Status
 
