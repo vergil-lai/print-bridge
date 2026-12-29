@@ -26,8 +26,8 @@ pub(super) struct Device {
 }
 
 impl Device {
-    /// 按各轴 DPI 等比适配可打印区域，并仅在方向不一致时旋转一次。
-    pub fn fit(self, [mut w, mut h]: [f64; 2]) -> Option<Layout> {
+    /// 根据 PDF 点数和各轴 DPI 计算布局，定位测试按原尺寸输出。
+    pub fn layout(self, [mut w, mut h]: [f64; 2], actual_size: bool) -> Option<Layout> {
         if self
             .physical
             .into_iter()
@@ -51,16 +51,24 @@ impl Device {
         } else {
             0
         };
-        let scale = (aw / dx / w).min(ah / dy / h);
+        let scale = if actual_size {
+            1.0 / 72.0
+        } else {
+            (aw / dx / w).min(ah / dy / h)
+        };
         let width = (w * scale * dx).round() as i32;
         let height = (h * scale * dy).round() as i32;
         if width < 1 || height < 1 {
             return None;
         }
-        // 尽量对齐物理纸张中心。硬边距不对称时将页面移回可打印区。
+        // 定位页允许硬边距裁切，不能为避开边距而移动十字中心。
         let origin = |axis: usize, size: i32| {
-            ((self.physical[axis] - size) / 2 - self.offset[axis])
-                .clamp(0, self.printable[axis] - size)
+            let center = (self.physical[axis] - size) / 2 - self.offset[axis];
+            if actual_size {
+                center
+            } else {
+                center.clamp(0, self.printable[axis] - size)
+            }
         };
         Some(Layout {
             x: origin(0, width),
@@ -103,8 +111,37 @@ mod tests {
     };
 
     #[test]
+    fn alignment_keeps_physical_size_and_center_despite_hard_margins() {
+        let points = [210., 297.].map(|mm| mm * 72. / 25.4);
+        let portrait = A4.layout(points, true).unwrap();
+        assert_eq!(
+            portrait,
+            Layout {
+                x: -60,
+                y: -100,
+                width: 2100,
+                height: 2970,
+                rotate: 0
+            }
+        );
+        assert_eq!(
+            A4.layout([points[1], points[0]], true),
+            Some(Layout {
+                rotate: 1,
+                ..portrait
+            })
+        );
+        let device = Device {
+            physical: [4200, 2970],
+            dpi: [508, 254],
+            ..A4
+        };
+        assert_eq!(device.layout(points, true).unwrap().width, 4200);
+    }
+
+    #[test]
     fn rotates_only_when_effective_orientation_differs() {
-        let portrait = A4.fit([210., 297.]).unwrap();
+        let portrait = A4.layout([210., 297.], false).unwrap();
         assert_eq!(
             portrait,
             Layout {
@@ -116,13 +153,13 @@ mod tests {
             }
         );
         assert_eq!(
-            A4.fit([297., 210.]),
+            A4.layout([297., 210.], false),
             Some(Layout {
                 rotate: 1,
                 ..portrait
             })
         );
-        assert_eq!(A4.fit([50., 50.]).unwrap().rotate, 0);
+        assert_eq!(A4.layout([50., 50.], false).unwrap().rotate, 0);
     }
 
     #[test]
@@ -134,7 +171,7 @@ mod tests {
             dpi: [508, 254],
         };
         assert_eq!(
-            d.fit([100., 100.]),
+            d.layout([100., 100.], false),
             Some(Layout {
                 x: 0,
                 y: 400,
@@ -143,15 +180,15 @@ mod tests {
                 rotate: 0
             })
         );
-        assert_eq!(d.fit([210., 297.]).unwrap().rotate, 0);
-        assert_eq!(A4.fit([0., 1.]), None);
-        assert_eq!(A4.fit([1., f64::NAN]), None);
+        assert_eq!(d.layout([210., 297.], false).unwrap().rotate, 0);
+        assert_eq!(A4.layout([0., 1.], false), None);
+        assert_eq!(A4.layout([1., f64::NAN], false), None);
         assert_eq!(
             Device {
                 dpi: [0, 300],
                 ..A4
             }
-            .fit([1., 1.]),
+            .layout([1., 1.], false),
             None
         );
     }

@@ -14,6 +14,7 @@ const TRAY_ICON_BYTES: &[u8] = include_bytes!("../icons/32x32.png");
 struct TrayLabels {
     open_settings: &'static str,
     test_print: &'static str,
+    continuous_print: &'static str,
     view_logs: &'static str,
     restart_app: &'static str,
     autostart: &'static str,
@@ -23,6 +24,7 @@ struct TrayLabels {
 struct TrayMenuItems {
     open_settings: MenuItem<tauri::Wry>,
     test_print: MenuItem<tauri::Wry>,
+    continuous_print: MenuItem<tauri::Wry>,
     view_logs: MenuItem<tauri::Wry>,
     restart_app: MenuItem<tauri::Wry>,
     autostart: MenuItem<tauri::Wry>,
@@ -40,6 +42,13 @@ pub fn setup_tray(app: &mut App, language: UiLanguage) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let test = MenuItem::with_id(app, "test_print", labels.test_print, true, None::<&str>)?;
+    let continuous = MenuItem::with_id(
+        app,
+        "continuous_print",
+        labels.continuous_print,
+        true,
+        None::<&str>,
+    )?;
     let logs = MenuItem::with_id(app, "view_logs", labels.view_logs, true, None::<&str>)?;
     let restart = MenuItem::with_id(
         app,
@@ -50,11 +59,23 @@ pub fn setup_tray(app: &mut App, language: UiLanguage) -> tauri::Result<()> {
     )?;
     let autostart = MenuItem::with_id(app, "autostart", labels.autostart, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", labels.quit, true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &test, &logs, &restart, &autostart, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open,
+            &test,
+            &continuous,
+            &logs,
+            &restart,
+            &autostart,
+            &quit,
+        ],
+    )?;
 
     app.manage(TrayMenuItems {
         open_settings: open.clone(),
         test_print: test.clone(),
+        continuous_print: continuous,
         view_logs: logs.clone(),
         restart_app: restart.clone(),
         autostart: autostart.clone(),
@@ -70,7 +91,8 @@ pub fn setup_tray(app: &mut App, language: UiLanguage) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open_settings" => main_window::open(app, Some("settings")),
             "view_logs" => main_window::open(app, Some("logs")),
-            "test_print" => test_print(app),
+            "test_print" => test_print(app, false),
+            "continuous_print" => test_print(app, true),
             "restart_app" => restart_app(app),
             "autostart" => toggle_autostart(app),
             "quit" => {
@@ -103,6 +125,7 @@ pub fn apply_tray_language(app: &tauri::AppHandle, language: UiLanguage) -> taur
 
     items.open_settings.set_text(labels.open_settings)?;
     items.test_print.set_text(labels.test_print)?;
+    items.continuous_print.set_text(labels.continuous_print)?;
     items.view_logs.set_text(labels.view_logs)?;
     items.restart_app.set_text(labels.restart_app)?;
     items.autostart.set_text(labels.autostart)?;
@@ -115,7 +138,8 @@ fn tray_labels(language: UiLanguage) -> TrayLabels {
     match language {
         UiLanguage::ZhCn => TrayLabels {
             open_settings: "打开设置",
-            test_print: "测试打印",
+            test_print: "打印测试页（1 页）",
+            continuous_print: "连续定位测试（3 页）",
             view_logs: "查看日志",
             restart_app: "重启应用",
             autostart: "开机自启",
@@ -123,7 +147,8 @@ fn tray_labels(language: UiLanguage) -> TrayLabels {
         },
         UiLanguage::En => TrayLabels {
             open_settings: "Open Settings",
-            test_print: "Test Print",
+            test_print: "Print Test Page (1 Page)",
+            continuous_print: "Alignment Test (3 Pages)",
             view_logs: "View Logs",
             restart_app: "Restart App",
             autostart: "Launch at Startup",
@@ -132,8 +157,8 @@ fn tray_labels(language: UiLanguage) -> TrayLabels {
     }
 }
 
-/// 使用当前默认打印设置提交一张测试校准页。
-fn test_print(app: &tauri::AppHandle) {
+/// 使用已保存的打印设置提交所选测试页。
+fn test_print(app: &tauri::AppHandle, continuous: bool) {
     let Some(state) = app
         .try_state::<AgentState>()
         .map(|state| state.inner().clone())
@@ -143,7 +168,7 @@ fn test_print(app: &tauri::AppHandle) {
     };
 
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = print_calibration_page(&state).await {
+        if let Err(error) = print_calibration_page(&state, continuous).await {
             tauri_plugin_log::log::error!("test print failed: {error}");
         }
     });
@@ -219,7 +244,8 @@ mod tests {
         let labels = tray_labels(UiLanguage::ZhCn);
 
         assert_eq!(labels.open_settings, "打开设置");
-        assert_eq!(labels.test_print, "测试打印");
+        assert_eq!(labels.test_print, "打印测试页（1 页）");
+        assert_eq!(labels.continuous_print, "连续定位测试（3 页）");
         assert_eq!(labels.view_logs, "查看日志");
         assert_eq!(labels.restart_app, "重启应用");
         assert_eq!(labels.autostart, "开机自启");
@@ -231,7 +257,8 @@ mod tests {
         let labels = tray_labels(UiLanguage::En);
 
         assert_eq!(labels.open_settings, "Open Settings");
-        assert_eq!(labels.test_print, "Test Print");
+        assert_eq!(labels.test_print, "Print Test Page (1 Page)");
+        assert_eq!(labels.continuous_print, "Alignment Test (3 Pages)");
         assert_eq!(labels.view_logs, "View Logs");
         assert_eq!(labels.restart_app, "Restart App");
         assert_eq!(labels.autostart, "Launch at Startup");

@@ -126,8 +126,46 @@ fn config_service(config: Arc<Mutex<AgentConfig>>) -> Arc<CommandService> {
 #[async_trait]
 impl CommandExecutor for Recorder {
     async fn execute(&self, command: Command) -> Result<CommandResult, CommandError> {
+        let result = match &command {
+            Command::GetConfig => CommandResult::Config(Box::default()),
+            Command::TestPrint { .. } | Command::TestPrintAlignment { .. } => CommandResult::Empty,
+            _ => CommandResult::Printers(Vec::new()),
+        };
         self.0.lock().unwrap().push(command);
-        Ok(CommandResult::Printers(Vec::new()))
+        Ok(result)
+    }
+}
+
+#[tokio::test]
+async fn test_print_defaults_to_one_page_and_accepts_continuous() {
+    for continuous in [false, true] {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let executor = Arc::new(Recorder(commands.clone()));
+        let service = Arc::new(CommandService::new(Some(executor.clone()), executor));
+        let mut args = vec!["print-bridge", "test-print"];
+        if continuous {
+            args.push("--continuous");
+        }
+        run_cli_from(args, service, product(), interaction())
+            .await
+            .unwrap();
+        let commands = commands.lock().unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0], Command::GetConfig);
+        let wire = serde_json::to_value(&commands[1]).unwrap();
+        let name = if continuous {
+            "test_print_alignment"
+        } else {
+            "test_print"
+        };
+        assert_eq!(
+            wire,
+            serde_json::json!({"command": name, "payload": {"config": AgentConfig::default()}})
+        );
+        assert_eq!(
+            serde_json::from_value::<Command>(wire).unwrap(),
+            commands[1]
+        );
     }
 }
 

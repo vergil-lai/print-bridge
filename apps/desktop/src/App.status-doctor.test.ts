@@ -134,6 +134,40 @@ describe('App integration', () => {
     });
   });
 
+  it('submits the selected test layout once with the current printer and paper', async () => {
+    api.fetchPrinters.mockResolvedValue([{ name: '标签打印机', is_default: true }]);
+    const app = mountApp(true);
+    await flushPromises();
+    const button = (label: string) =>
+      app.findAllComponents(Button).find((b) => b.text().startsWith(label))!;
+    app
+      .findAllComponents(Input)
+      .find((input) => input.attributes('id') === 'paper-width')!
+      .vm.$emit('update:modelValue', 75);
+    for (const [label, continuous] of [
+      ['打印标准测试页（1 页）', false],
+      ['连续定位测试（3 页）', true],
+    ] as const) {
+      await button('打印测试页').trigger('click');
+      expect(api.printTestPage).not.toHaveBeenCalled();
+      await button(label).trigger('click');
+      await flushPromises();
+      expect(api.printTestPage).toHaveBeenCalledOnce();
+      expect(api.printTestPage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          printing: expect.objectContaining({
+            default_printer: '标签打印机',
+            default_paper: { width_mm: 75, height_mm: 40 },
+          }),
+        }),
+        continuous,
+      );
+      api.printTestPage.mockClear();
+    }
+    expect(api.saveConfig).not.toHaveBeenCalled();
+    app.unmount();
+  });
+
   describe('window and appearance', () => {
     const invoke = vi.fn().mockResolvedValue(undefined);
     let send: (action: { close: number } | { navigate: string }) => void;

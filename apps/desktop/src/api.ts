@@ -136,9 +136,9 @@ export function fetchPapers(printerName: string): Promise<PaperInfo[]> {
   return invoke<PaperInfo[]>('list_papers', { printerName });
 }
 
-/** 使用当前默认打印设置提交一张测试校准页。 */
-export function printTestPage(config: AgentConfig): Promise<void> {
-  return invoke<void>('print_test', { config });
+/** 使用当前表单设置提交标准测试页或连续定位页。 */
+export function printTestPage(config: AgentConfig, continuous: boolean): Promise<void> {
+  return invoke<void>('print_test', { config, continuous });
 }
 
 export function printerStatus(printerName: string, action: DeviceAction) {

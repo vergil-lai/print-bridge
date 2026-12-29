@@ -65,6 +65,9 @@ pub enum RenderMode {
 /// 后端提交单个 PDF 打印任务所需的选项。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrintOptions {
+    /// 连续定位测试必须单面、原尺寸输出。
+    #[serde(default)]
+    pub alignment_test: bool,
     #[cfg(windows)]
     #[serde(default)]
     pub render_mode: RenderMode,

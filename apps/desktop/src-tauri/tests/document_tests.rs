@@ -1,8 +1,8 @@
 use image::{ImageBuffer, Rgb};
 use print_bridge_lib::{
     document::{
-        calibration_page_to_pdf, detect_format_from_bytes, fit_contain, image_to_pdf,
-        DocumentFormat, FitRect,
+        detect_format_from_bytes, fit_contain, image_to_pdf, test_pages_to_pdf, DocumentFormat,
+        FitRect,
     },
     protocol::EffectivePaper,
 };
@@ -111,11 +111,13 @@ fn calibration_page_to_pdf_uses_requested_page_size_and_vector_marks() {
     let pdf_path = temp_path("calibration.pdf");
     let _ = fs::remove_file(&pdf_path);
 
-    calibration_page_to_pdf(
+    test_pages_to_pdf(
         &EffectivePaper {
             width_mm: 60.0,
             height_mm: 40.0,
         },
+        "Printer A",
+        false,
         &pdf_path,
     )
     .unwrap();

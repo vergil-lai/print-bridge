@@ -505,7 +505,7 @@ mod tests {
             let old = SelectObject(dc, bitmap);
             assert!(!old.is_null());
             assert_ne!(PatBlt(dc, 0, 0, width, height, WHITENESS), 0);
-            let result = super::super::gdi::render_page(page, dc, &layout, mode);
+            let result = super::super::gdi::render_page(page, dc, &layout, mode, height);
             let colors: Vec<_> = points.iter().map(|&(x, y)| GetPixel(dc, x, y)).collect();
             SelectObject(dc, old);
             DeleteObject(bitmap);
@@ -829,6 +829,7 @@ mod tests {
                     (297., 210.)
                 };
                 let options = PrintOptions {
+                    alignment_test: false,
                     render_mode: mode,
                     printer_name: printer.into(),
                     copies: 1,

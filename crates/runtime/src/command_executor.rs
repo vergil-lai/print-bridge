@@ -195,7 +195,13 @@ impl CommandExecutor for RuntimeCommandExecutor {
                 Ok(CommandResult::Empty)
             }
             Command::TestPrint { config } => {
-                print_calibration_page_with_config(&self.state, config)
+                print_calibration_page_with_config(&self.state, config, false)
+                    .await
+                    .map_err(Self::runtime_error)?;
+                Ok(CommandResult::Empty)
+            }
+            Command::TestPrintAlignment { config } => {
+                print_calibration_page_with_config(&self.state, config, true)
                     .await
                     .map_err(Self::runtime_error)?;
                 Ok(CommandResult::Empty)

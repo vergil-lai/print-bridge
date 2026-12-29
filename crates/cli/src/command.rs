@@ -58,6 +58,9 @@ pub enum Command {
     TestPrint {
         config: AgentConfig,
     },
+    TestPrintAlignment {
+        config: AgentConfig,
+    },
     ValidateConfig {
         path: Option<PathBuf>,
     },
@@ -68,6 +71,15 @@ pub enum Command {
 }
 
 impl Command {
+    /// 独立的定位命令防止旧 Agent 忽略新增字段后误打一页。
+    pub fn test_print(config: AgentConfig, continuous: bool) -> Self {
+        if continuous {
+            Self::TestPrintAlignment { config }
+        } else {
+            Self::TestPrint { config }
+        }
+    }
+
     /// 返回命令对运行中 Agent 的依赖策略。
     pub fn policy(&self) -> CommandPolicy {
         match self {
@@ -79,6 +91,7 @@ impl Command {
             | Self::TestHeartbeat { .. }
             | Self::TestRemoteConnection { .. }
             | Self::TestPrint { .. }
+            | Self::TestPrintAlignment { .. }
             | Self::Status => CommandPolicy::OnlineOnly,
             Self::GetConfig
             | Self::SaveConfigIfCurrent { .. }

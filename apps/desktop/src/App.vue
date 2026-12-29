@@ -17,6 +17,7 @@ import {
   CircleHelp,
   CircleCheck,
   CircleX,
+  Crosshair,
   TriangleAlert,
   ExternalLink,
   FileDown,
@@ -242,6 +243,7 @@ const selectedTokenCount = computed(() => {
   return Number(options.remote_bearer_token) + Number(options.heartbeat && options.heartbeat_token);
 });
 const testingPrint = ref(false);
+const showTestPrintDialog = shallowRef(false);
 const testingRemote = ref(false);
 const cliIntegrationStatus = ref<CliIntegrationStatus | null>(null);
 const changingCliIntegration = ref(false);
@@ -813,15 +815,16 @@ async function handleTestRemoteConnection(): Promise<void> {
   }
 }
 
-/** 使用当前 Agent 默认打印设置提交测试校准页。 */
-async function handleTestPrint(): Promise<void> {
-  if (!config.value || !canTestPrint.value) return;
+/** 使用当前表单设置提交一个测试作业。 */
+async function handleTestPrint(continuous: boolean): Promise<void> {
+  if (!config.value || !canTestPrint.value || testingPrint.value) return;
+  showTestPrintDialog.value = false;
   testingPrint.value = true;
   errorMessage.value = '';
   successMessage.value = '';
 
   try {
-    await printTestPage(config.value);
+    await printTestPage(config.value, continuous);
     successMessage.value = t('testPrintSubmitted');
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : t('testPrintFailed');
@@ -1643,7 +1646,7 @@ onBeforeUnmount(releaseUpdate);
                     :title="t('testPrintHint')"
                     :aria-description="t('testPrintHint')"
                     :disabled="!canTestPrint || testingPrint"
-                    @click="handleTestPrint"
+                    @click="showTestPrintDialog = true"
                   >
                     <Printer class="size-4" />
                     {{ testingPrint ? t('submitting') : t('testPrint') }}
@@ -2377,6 +2380,41 @@ onBeforeUnmount(releaseUpdate);
           </Card>
         </TabsContent>
       </template>
+
+      <DesktopDialog
+        v-if="showTestPrintDialog && config?.printing.default_paper"
+        @cancel="showTestPrintDialog = false"
+      >
+        <div
+          class="grid max-w-md gap-3 rounded-xl border bg-popover p-5 text-popover-foreground shadow-lg"
+        >
+          <div>
+            <DialogTitle class="font-semibold">{{ t('testPrint') }}</DialogTitle>
+            <DialogDescription class="mt-1 text-sm wrap-anywhere text-muted-foreground">
+              {{ selectedPrinter }} · {{ config.printing.default_paper.width_mm }} ×
+              {{ config.printing.default_paper.height_mm }} mm
+            </DialogDescription>
+          </div>
+          <Button
+            v-for="continuous in [false, true]"
+            :key="String(continuous)"
+            variant="outline"
+            class="h-auto justify-start gap-3 p-3 text-left whitespace-normal"
+            @click="handleTestPrint(continuous)"
+          >
+            <component :is="continuous ? Crosshair : FileText" aria-hidden="true" />
+            <span class="grid gap-1">
+              {{ t(continuous ? 'continuousTestPrint' : 'standardTestPrint') }}
+              <span class="font-normal text-muted-foreground">
+                {{ t(continuous ? 'continuousTestHint' : 'standardTestHint') }}
+              </span>
+            </span>
+          </Button>
+          <Button class="justify-self-end" variant="ghost" @click="showTestPrintDialog = false">
+            {{ t('cancel') }}
+          </Button>
+        </div>
+      </DesktopDialog>
 
       <DesktopDialog
         v-if="showExportDialog"

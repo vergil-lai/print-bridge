@@ -13,9 +13,9 @@ use std::ptr;
 use windows_sys::Win32::{
     Graphics::Gdi::{
         CreateDCW, DeleteDC, GetDeviceCaps, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_TRUE, DM_COLLATE, DM_COPIES, DM_ORIENTATION, HDC,
-        HORZRES, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY,
-        PHYSICALWIDTH, SRCCOPY, VERTRES,
+        DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_TRUE, DMDUP_SIMPLEX, DM_COLLATE, DM_COPIES, DM_DUPLEX,
+        DM_ORIENTATION, DM_SCALE, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT,
+        PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, SRCCOPY, VERTRES,
     },
     Graphics::Printing::PRINTER_INFO_5W,
     Storage::Xps::{
@@ -121,6 +121,14 @@ fn configure(
     for requested in [copies, 1] {
         mode.copy_from_slice(&form.mode);
         let fields = unsafe { &mut *mode.as_mut_ptr().cast::<DEVMODEW>() };
+        if options.alignment_test {
+            if fields.dmFields & DM_DUPLEX != 0 {
+                fields.dmDuplex = DMDUP_SIMPLEX;
+            }
+            if fields.dmFields & DM_SCALE != 0 {
+                fields.Anonymous1.Anonymous1.dmScale = 100;
+            }
+        }
         if direction == paper::Match::Rotated {
             fields.dmFields |= DM_ORIENTATION;
             fields.Anonymous1.Anonymous1.dmOrientation = orientation;
@@ -135,6 +143,16 @@ fn configure(
         }
         if validate_devmode(printer, name, &mut mode) == 1 {
             let actual = unsafe { &*mode.as_ptr().cast::<DEVMODEW>() };
+            if options.alignment_test
+                && ((actual.dmFields & DM_DUPLEX != 0 && actual.dmDuplex != DMDUP_SIMPLEX)
+                    || (actual.dmFields & DM_SCALE != 0
+                        && unsafe { actual.Anonymous1.Anonymous1.dmScale } != 100))
+            {
+                return Err(command_error(
+                    "DocumentPropertiesW",
+                    "driver rejected single-sided, actual-size alignment printing".into(),
+                ));
+            }
             let effective = (actual.dmFields & DM_COPIES != 0)
                 .then_some(unsafe { actual.Anonymous1.Anonymous1.dmCopies });
             let ordered = !multi_page
@@ -235,10 +253,19 @@ pub(super) fn render_page(
     dc: HDC,
     layout: &Layout,
     mode: RenderMode,
+    printable_height: i32,
 ) -> PrintResult<()> {
     match mode {
         RenderMode::Hdc => page.render(dc, layout),
         RenderMode::Bitmap => page.render_bands(layout, |y, height, pixels| {
+            // 先裁去硬边距内的扫描行，避免将驱动的正常裁切误判成写入失败。
+            let top = layout.y + y;
+            let skip = (-top).clamp(0, height);
+            let height = height.min(printable_height - top) - skip;
+            if height <= 0 {
+                return Ok(());
+            }
+            let pixels = &pixels[(skip * layout.width) as usize..];
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -255,7 +282,7 @@ pub(super) fn render_page(
                 StretchDIBits(
                     dc,
                     layout.x,
-                    layout.y + y,
+                    top + skip,
                     layout.width,
                     height,
                     0,
@@ -324,7 +351,7 @@ pub(super) fn print_to(
     for (copy, index) in paper::page_order(document.count, repeats) {
         let page = document.page(index)?;
         let size = page.size();
-        let layout = device.fit(size).ok_or_else(|| {
+        let layout = device.layout(size, options.alignment_test).ok_or_else(|| {
             command_error(
                 "layout",
                 format!("invalid dimensions for page {}", index + 1),
@@ -346,7 +373,7 @@ pub(super) fn print_to(
             report(Event::JobStarted(id))?;
         }
         check(unsafe { StartPage(dc.0) }, "StartPage")?;
-        render_page(&page, dc.0, &layout, mode)?;
+        render_page(&page, dc.0, &layout, mode, device.printable[1])?;
         check(unsafe { EndPage(dc.0) }, "EndPage")?;
     }
     check(unsafe { EndDoc(dc.0) }, "EndDoc")?;

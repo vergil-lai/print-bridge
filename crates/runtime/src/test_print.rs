@@ -1,6 +1,6 @@
 use crate::{
     config::AgentConfig,
-    document::{calibration_page_to_pdf, DocumentError},
+    document::{test_pages_to_pdf, DocumentError},
     printing::{PrintError, PrintOptions},
     queue::paper_info_from_effective,
     state::AgentState,
@@ -21,19 +21,23 @@ pub enum TestPrintError {
     Print(#[from] PrintError),
 }
 
-/// 使用当前默认打印设置生成并提交一张标签校准页。
-pub async fn print_calibration_page(state: &AgentState) -> Result<(), TestPrintError> {
+/// 使用当前默认打印设置提交测试页。
+pub async fn print_calibration_page(
+    state: &AgentState,
+    continuous: bool,
+) -> Result<(), TestPrintError> {
     let config = state.config.read().await.clone();
-    print_calibration_page_with_config(state, config).await
+    print_calibration_page_with_config(state, config, continuous).await
 }
 
 /// 使用指定配置生成并提交一张标签校准页，不持久化配置。
 pub async fn print_calibration_page_with_config(
     state: &AgentState,
     config: AgentConfig,
+    continuous: bool,
 ) -> Result<(), TestPrintError> {
     let path = calibration_temp_path();
-    let result = print_calibration_page_inner(state, &config, &path).await;
+    let result = print_calibration_page_inner(state, &config, &path, continuous).await;
     let _ = std::fs::remove_file(&path);
 
     result
@@ -44,6 +48,7 @@ async fn print_calibration_page_inner(
     state: &AgentState,
     config: &AgentConfig,
     path: &Path,
+    continuous: bool,
 ) -> Result<(), TestPrintError> {
     let printer_name = config
         .printing
@@ -55,9 +60,10 @@ async fn print_calibration_page_inner(
         .default_paper
         .as_ref()
         .ok_or(TestPrintError::PaperNotConfigured)?;
-    calibration_page_to_pdf(paper, path)?;
+    test_pages_to_pdf(paper, printer_name, continuous, path)?;
 
     let options = PrintOptions {
+        alignment_test: continuous,
         #[cfg(windows)]
         render_mode: config.printing.render_mode(printer_name),
         printer_name: printer_name.clone(),

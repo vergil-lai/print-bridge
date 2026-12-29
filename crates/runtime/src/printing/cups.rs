@@ -155,7 +155,7 @@ impl PrintBackend for CupsPrintBackend {
         let media = format!("media={}", cups_media_option(&paper));
         run_lp(
             &options.printer_name,
-            &["-n", &copies, "-o", &media],
+            &pdf_args(&copies, &media, options.alignment_test),
             path,
             self.backend_name(),
             ctx,
@@ -204,6 +204,15 @@ impl PrintBackend for CupsPrintBackend {
     fn observe_job(&self, queue: &str, id: &str, attempt: &str) -> Probe {
         super::cups_query::job(queue, id, attempt)
     }
+}
+
+/// 只给定位测试指定单面和原尺寸，保留普通作业的队列默认值。
+fn pdf_args<'a>(copies: &'a str, media: &'a str, alignment_test: bool) -> Vec<&'a str> {
+    let mut args = vec!["-n", copies, "-o", media];
+    if alignment_test {
+        args.extend(["-o", "sides=one-sided", "-o", "print-scaling=none"]);
+    }
+    args
 }
 
 /// Both file and RAW use the same receipt rules. A child lost after spawn may have submitted.
@@ -696,6 +705,27 @@ mod tests {
         parse_lpstat_destinations, parse_lpstat_devices, CupsPrintBackend,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn only_alignment_requests_simplex_and_actual_size() {
+        assert_eq!(
+            super::pdf_args("2", "media=A4", false),
+            ["-n", "2", "-o", "media=A4"]
+        );
+        assert_eq!(
+            super::pdf_args("1", "media=A4", true),
+            [
+                "-n",
+                "1",
+                "-o",
+                "media=A4",
+                "-o",
+                "sides=one-sided",
+                "-o",
+                "print-scaling=none"
+            ]
+        );
+    }
 
     #[test]
     fn lost_lp_receipt_is_uncertain_even_without_a_job_number() {

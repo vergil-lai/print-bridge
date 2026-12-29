@@ -40,7 +40,11 @@ enum CliCommand {
     Task(TaskArgs),
     Logs,
     TestRemote,
-    TestPrint,
+    TestPrint {
+        /// Print three numbered alignment pages in one job.
+        #[arg(long)]
+        continuous: bool,
+    },
     Autostart(AutostartArgs),
     App(AppArgs),
     Service(ServiceArgs),
@@ -611,9 +615,11 @@ async fn execute(
                 .await?;
             Ok("remote connection succeeded\n".into())
         }
-        CliCommand::TestPrint => {
+        CliCommand::TestPrint { continuous } => {
             let config = get_config(service).await?;
-            service.execute(Command::TestPrint { config }).await?;
+            service
+                .execute(Command::test_print(config, continuous))
+                .await?;
             Ok("test page submitted\n".into())
         }
         CliCommand::Autostart(args) => match args.command {

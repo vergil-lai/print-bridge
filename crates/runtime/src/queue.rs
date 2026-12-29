@@ -558,6 +558,7 @@ fn resolve_print_options(
     }
 
     Ok(PrintOptions {
+        alignment_test: false,
         #[cfg(windows)]
         render_mode: config.printing.render_mode(&printer_name),
         printer_name,
@@ -1032,6 +1033,7 @@ mod worker_tests {
         let options = resolve_print_options(&queued, &config).unwrap();
 
         assert_eq!(options.printer_name, "Printer A");
+        assert!(!options.alignment_test);
         assert_eq!(options.copies, 2);
         assert_eq!(options.paper.width_mm, 40.0);
         assert_eq!(options.paper.height_mm, 30.0);
@@ -1542,6 +1544,64 @@ mod worker_tests {
     }
 
     #[tokio::test]
+    async fn continuous_test_print_submits_one_numbered_three_page_pdf() {
+        let backend = MockPrintBackend::default();
+        let calls = backend.calls.clone();
+        let mut config = config_with_defaults(Some(default_paper()));
+        config.printing.default_copies = 4;
+        let state = AgentState::with_printing(config, Box::new(backend));
+        crate::test_print::print_calibration_page(&state, true)
+            .await
+            .unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.options.copies, 1);
+        assert!(call.options.alignment_test);
+        assert_eq!(call.options.printer_name, "Printer A");
+        assert!(!call.path.exists());
+        let doc = lopdf::Document::load_mem(&call.path_bytes).unwrap();
+        assert_eq!(doc.get_pages().len(), 3);
+        for (number, page) in doc.get_pages() {
+            let content = doc.get_page_content(page);
+            let text = String::from_utf8_lossy(&content);
+            assert!(text.contains(&format!("{number} / 3")));
+            assert!(text.contains("80 x 50 mm"));
+            // 读取实际 PDF 路径，将点换成毫米并保留 0.01 mm 精度。
+            let mut paths = Vec::<Vec<(f64, f64)>>::new();
+            for op in lopdf::content::Content::decode(&content)
+                .unwrap()
+                .operations
+            {
+                if op.operator == "m" {
+                    paths.push(Vec::new());
+                }
+                if matches!(op.operator.as_str(), "m" | "l") {
+                    let mm = |i: usize| {
+                        (op.operands[i].as_float_f64().unwrap() * 25.4 / 72.0 * 100.0).round()
+                            / 100.0
+                    };
+                    paths.last_mut().unwrap().push((mm(0), mm(1)));
+                }
+            }
+            assert_eq!(paths.len(), 4 + 2 + 20);
+            for (x, end_x) in [(4., 12.), (76., 68.)] {
+                for (y, end_y) in [(4., 12.), (46., 38.)] {
+                    assert!(paths.contains(&vec![(end_x, y), (x, y), (x, end_y)]));
+                }
+            }
+            assert!(paths.contains(&vec![(4., 25.), (76., 25.)]));
+            assert!(paths.contains(&vec![(40., 4.), (40., 46.)]));
+            for d in [-5., -4., -3., -2., -1., 1., 2., 3., 4., 5.] {
+                let tick = if f64::abs(d) == 5. { 2. } else { 1. };
+                assert!(paths.contains(&vec![(40. + d, 25. - tick), (40. + d, 25. + tick)]));
+                assert!(paths.contains(&vec![(40. - tick, 25. + d), (40. + tick, 25. + d)]));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn shutdown_rejects_late_calibration_before_submission() {
         let backend = MockPrintBackend::default();
         let calls = backend.calls.clone();
@@ -1550,7 +1610,7 @@ mod worker_tests {
             Box::new(backend),
         );
         state.monitor.stop.cancel();
-        let result = crate::test_print::print_calibration_page(&state).await;
+        let result = crate::test_print::print_calibration_page(&state, false).await;
         assert!(matches!(
             result,
             Err(crate::test_print::TestPrintError::Print(_))
@@ -1581,10 +1641,10 @@ mod worker_tests {
         let calls = backend.calls.clone();
         let state = AgentState::with_printing(config.clone(), Box::new(backend));
         config.printing.bitmap_printers.clear();
-        crate::test_print::print_calibration_page_with_config(&state, config)
+        crate::test_print::print_calibration_page_with_config(&state, config, true)
             .await
             .unwrap();
-        crate::test_print::print_calibration_page(&state)
+        crate::test_print::print_calibration_page(&state, false)
             .await
             .unwrap();
         let calls = calls.lock().unwrap();

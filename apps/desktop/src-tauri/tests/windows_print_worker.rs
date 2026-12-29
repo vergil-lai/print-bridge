@@ -64,7 +64,7 @@ fn worker_reports_load_errors_without_launching_desktop() {
 #[test]
 fn worker_rejects_server_names_as_missing_printers() {
     use print_bridge_runtime::{
-        document::calibration_page_to_pdf, printing::PrintError, protocol::EffectivePaper,
+        document::test_pages_to_pdf, printing::PrintError, protocol::EffectivePaper,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -76,11 +76,13 @@ fn worker_rejects_server_names_as_missing_printers() {
     )
     .unwrap();
     let path = dir.path().join("valid.pdf");
-    calibration_page_to_pdf(
+    test_pages_to_pdf(
         &EffectivePaper {
             width_mm: 210.0,
             height_mm: 297.0,
         },
+        "Printer A",
+        false,
         &path,
     )
     .unwrap();

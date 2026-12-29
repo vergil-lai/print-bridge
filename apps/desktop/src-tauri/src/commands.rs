@@ -434,13 +434,16 @@ pub(crate) async fn clear_task_history_for_state(state: &AgentState) -> Result<(
     store.clear().map_err(|error| error.to_string())
 }
 
-/// 使用当前 Agent 默认打印设置提交一张校准测试页。
+/// 使用当前表单设置提交标准测试页或连续定位页。
 #[tauri::command]
 pub async fn print_test(
     config: AgentConfig,
+    continuous: bool,
     service: State<'_, Arc<CommandService>>,
 ) -> Result<(), CommandError> {
-    service.execute(Command::TestPrint { config }).await?;
+    service
+        .execute(Command::test_print(config, continuous))
+        .await?;
     Ok(())
 }
 

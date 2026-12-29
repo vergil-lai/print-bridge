@@ -35,6 +35,8 @@ pub enum DocumentError {
     UnsupportedFormat,
     #[error("invalid image dimensions")]
     InvalidImageDimensions,
+    #[error("cannot load test page font")]
+    TestPageFont,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -156,103 +158,219 @@ pub fn image_to_pdf(
     Ok(())
 }
 
-/// 生成用于检查标签偏移和缩放的矢量校准测试页。
-pub fn calibration_page_to_pdf(paper: &EffectivePaper, output_path: &Path) -> DocumentResult<()> {
-    paper
-        .validate()
-        .map_err(|_| DocumentError::InvalidImageDimensions)?;
-    if !is_positive_finite(paper.width_mm) || !is_positive_finite(paper.height_mm) {
+/// 按实际纸张尺寸生成一张标准测试页或同一文档中的三张定位页。
+pub fn test_pages_to_pdf(
+    paper: &EffectivePaper,
+    printer: &str,
+    continuous: bool,
+    output_path: &Path,
+) -> DocumentResult<()> {
+    let (w, h) = (paper.width_mm, paper.height_mm);
+    if !is_positive_finite(w) || !is_positive_finite(h) {
         return Err(DocumentError::InvalidImageDimensions);
     }
 
-    let mut doc = PdfDocument::new("print-bridge-calibration-page");
-    let page = PdfPage::new(
-        Mm(paper.width_mm as f32),
-        Mm(paper.height_mm as f32),
-        calibration_page_ops(paper),
-    );
+    let mut doc = PdfDocument::new("PrintBridge Test");
+    let page = |ops| PdfPage::new(Mm(w as f32), Mm(h as f32), ops);
+    let dimensions = format!("{} x {} mm", format_mm_label(w), format_mm_label(h));
+    let pages = if continuous {
+        (1..=3)
+            .map(|n| page(alignment_ops(w, h, &dimensions, n)))
+            .collect()
+    } else {
+        let font = printpdf::ParsedFont::from_bytes(crate::fonts::SANS, 0, &mut Vec::new())
+            .ok_or(DocumentError::TestPageFont)?;
+        let sans = PdfFontHandle::External(doc.add_font(&font));
+        vec![page(standard_ops(w, h, &dimensions, printer, sans))]
+    };
     let bytes = doc
-        .with_pages(vec![page])
+        .with_pages(pages)
         .save(&PdfSaveOptions::default(), &mut Vec::new());
     fs::write(output_path, bytes)?;
-
     Ok(())
 }
 
-/// 构造校准页的边框、中心线和尺寸标记。
-fn calibration_page_ops(paper: &EffectivePaper) -> Vec<Op> {
-    let min_side = paper.width_mm.min(paper.height_mm);
-    let margin = (min_side * 0.08).clamp(0.2, 4.0).min(min_side / 3.0);
-    let width = paper.width_mm;
-    let height = paper.height_mm;
-    let mid_x = width / 2.0;
-    let mid_y = height / 2.0;
-    let text_size = (min_side * 0.13).clamp(1.0, 8.0);
-
-    vec![
-        Op::SaveGraphicsState,
-        Op::SetOutlineColor {
-            col: grayscale(0.0),
-        },
-        Op::SetOutlineThickness { pt: Pt(0.7) },
-        Op::DrawLine {
-            line: closed_line(&[
-                (margin, margin),
-                (width - margin, margin),
-                (width - margin, height - margin),
-                (margin, height - margin),
-            ]),
-        },
-        Op::SetOutlineThickness { pt: Pt(0.35) },
-        Op::SetOutlineColor {
-            col: grayscale(0.35),
-        },
-        Op::DrawLine {
-            line: open_line(&[(mid_x, margin), (mid_x, height - margin)]),
-        },
-        Op::DrawLine {
-            line: open_line(&[(margin, mid_y), (width - margin, mid_y)]),
-        },
+/// 独立文字段使用绝对毫米坐标，避免 PDF 的相对移位累积。
+fn text_at(ops: &mut Vec<Op>, x: f64, y: f64, size: f64, font: PdfFontHandle, text: &str) {
+    ops.extend([
         Op::StartTextSection,
-        Op::SetFillColor {
-            col: grayscale(0.0),
-        },
         Op::SetFont {
-            font: PdfFontHandle::Builtin(BuiltinFont::Helvetica),
-            size: Pt(text_size as f32),
+            font,
+            size: mm_to_pt(size),
         },
         Op::SetTextCursor {
-            pos: point_mm(margin, (height - margin - text_size * 0.35).max(margin)),
+            pos: point_mm(x, y),
         },
         Op::ShowText {
-            items: vec![TextItem::Text("PrintBridge Test".to_string())],
-        },
-        Op::SetTextCursor {
-            pos: point_mm(margin, (margin + text_size * 0.2).min(height - margin)),
-        },
-        Op::ShowText {
-            items: vec![TextItem::Text(format!(
-                "{} x {} mm",
-                format_mm_label(width),
-                format_mm_label(height)
-            ))],
+            items: vec![TextItem::Text(text.to_owned())],
         },
         Op::EndTextSection,
-        Op::RestoreGraphicsState,
-    ]
+    ]);
+}
+
+/// 输出设备信息、文字样张、灰阶、彩色块和不同粗细的线条。
+fn standard_ops(w: f64, h: f64, dimensions: &str, printer: &str, sans: PdfFontHandle) -> Vec<Op> {
+    let left = w * 0.09;
+    let width = w - 2.0 * left;
+    let size = (width / 19.0).min(h / 13.0).min(6.0);
+    let regular = PdfFontHandle::Builtin(BuiltinFont::Helvetica);
+    let bold = PdfFontHandle::Builtin(BuiltinFont::HelveticaBold);
+    let mut ops = Vec::new();
+    text_at(
+        &mut ops,
+        left,
+        h * 0.84,
+        size * 1.65,
+        bold,
+        "PrintBridge Test Page",
+    );
+    ops.push(Op::SetOutlineThickness { pt: Pt(0.7) });
+    ops.push(Op::DrawLine {
+        line: open_line(&[(left, h * 0.79), (w - left, h * 0.79)]),
+    });
+    let name = format!("Printer: {printer}");
+    let name_size = size.min(width / name.chars().count() as f64);
+    text_at(&mut ops, left, h * 0.71, name_size, sans.clone(), &name);
+    text_at(
+        &mut ops,
+        left,
+        h * 0.62,
+        size,
+        regular.clone(),
+        &format!("Paper: {dimensions}"),
+    );
+    let system = format!(
+        "{}  /  PrintBridge {}",
+        std::env::consts::OS,
+        env!("CARGO_PKG_VERSION")
+    );
+    text_at(
+        &mut ops,
+        left,
+        h * 0.53,
+        size * 0.8,
+        regular.clone(),
+        &system,
+    );
+    text_at(
+        &mut ops,
+        left,
+        h * 0.40,
+        size,
+        sans,
+        "打印测试   Aa Bb Cc   0123456789",
+    );
+    if h >= 120.0 && width >= 80.0 {
+        text_at(
+            &mut ops,
+            left,
+            h * 0.355,
+            8.0 * 25.4 / 72.0,
+            regular,
+            "8 pt   ABCDEFGHIJKLMNOPQRSTUVWXYZ   0123456789",
+        );
+    }
+
+    let colors = [
+        (0., 1., 1.),
+        (1., 0., 1.),
+        (1., 1., 0.),
+        (1., 0., 0.),
+        (0., 1., 0.),
+        (0., 0., 1.),
+        (0., 0., 0.),
+    ];
+    let step = width / colors.len() as f64;
+    ops.push(Op::SetOutlineThickness {
+        pt: mm_to_pt((h * 0.055).min(8.0)),
+    });
+    for (i, (r, g, b)) in colors.into_iter().enumerate() {
+        let x = left + i as f64 * step;
+        let color = Color::Rgb(PdfRgb {
+            r,
+            g,
+            b,
+            icc_profile: None,
+        });
+        for (y, col) in [(0.30, grayscale(i as f32 * 0.15)), (0.22, color)] {
+            ops.push(Op::SetOutlineColor { col });
+            ops.push(Op::DrawLine {
+                line: open_line(&[(x, h * y), (x + step * 0.94, h * y)]),
+            });
+        }
+    }
+    ops.push(Op::SetOutlineColor {
+        col: grayscale(0.0),
+    });
+    for (i, thickness) in [0.25, 0.5, 1.0, 2.0].into_iter().enumerate() {
+        let x = left + i as f64 * width / 4.0;
+        ops.push(Op::SetOutlineThickness { pt: Pt(thickness) });
+        ops.push(Op::DrawLine {
+            line: open_line(&[(x, h * 0.12), (x + width * 0.235, h * 0.12)]),
+        });
+    }
+    ops
+}
+
+/// 三页共用定位角、十字线和中心毫米刻度，仅页码不同。
+fn alignment_ops(w: f64, h: f64, dimensions: &str, number: u8) -> Vec<Op> {
+    let side = w.min(h);
+    let margin = (side * 0.08).min(10.0);
+    let arm = (side * 0.16).min(18.0);
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let mut ops = vec![Op::SetOutlineThickness { pt: Pt(1.2) }];
+    for (x, dx) in [(margin, arm), (w - margin, -arm)] {
+        for (y, dy) in [(margin, arm), (h - margin, -arm)] {
+            ops.push(Op::DrawLine {
+                line: open_line(&[(x + dx, y), (x, y), (x, y + dy)]),
+            });
+        }
+    }
+    ops.push(Op::SetOutlineThickness { pt: Pt(0.5) });
+    ops.push(Op::DrawLine {
+        line: open_line(&[(margin, cy), (w - margin, cy)]),
+    });
+    ops.push(Op::DrawLine {
+        line: open_line(&[(cx, margin), (cx, h - margin)]),
+    });
+    for i in -5..=5 {
+        let d = f64::from(i);
+        if i == 0 || d.abs() > side * 0.2 {
+            continue;
+        }
+        let tick = if i % 5 == 0 { 2.0 } else { 1.0 };
+        ops.push(Op::DrawLine {
+            line: open_line(&[(cx + d, cy - tick), (cx + d, cy + tick)]),
+        });
+        ops.push(Op::DrawLine {
+            line: open_line(&[(cx - tick, cy + d), (cx + tick, cy + d)]),
+        });
+    }
+
+    let size = (side * 0.06).min(6.0);
+    text_at(
+        &mut ops,
+        w * 0.11,
+        h * 0.73,
+        size,
+        PdfFontHandle::Builtin(BuiltinFont::HelveticaBold),
+        &format!("{number} / 3"),
+    );
+    text_at(
+        &mut ops,
+        w * 0.11,
+        h * 0.22,
+        size.min(w * 0.35 / dimensions.len() as f64 * 1.6),
+        PdfFontHandle::Builtin(BuiltinFont::Helvetica),
+        dimensions,
+    );
+    ops
 }
 
 fn open_line(points: &[(f64, f64)]) -> Line {
     Line {
         points: points.iter().map(|(x, y)| line_point(*x, *y)).collect(),
         is_closed: false,
-    }
-}
-
-fn closed_line(points: &[(f64, f64)]) -> Line {
-    Line {
-        points: points.iter().map(|(x, y)| line_point(*x, *y)).collect(),
-        is_closed: true,
     }
 }
 
@@ -334,7 +452,7 @@ fn is_positive_finite(value: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{calibration_page_to_pdf, EffectivePaper, PdfDocument};
+    use super::{test_pages_to_pdf, EffectivePaper, PdfDocument};
     use printpdf::PdfParseOptions;
 
     #[test]
@@ -342,14 +460,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("calibration.pdf");
 
-        for (width_mm, height_mm) in [(230.0, 140.0), (140.0, 230.0), (50.0, 50.0), (210.0, 297.0)]
-        {
+        for (width_mm, height_mm, small_text) in [
+            (230.0, 140.0, true),
+            (140.0, 230.0, true),
+            (50.0, 50.0, false),
+            (60.0, 40.0, false),
+            (210.0, 297.0, true),
+        ] {
             let paper = EffectivePaper {
                 width_mm,
                 height_mm,
             };
-            calibration_page_to_pdf(&paper, &path).unwrap();
+            test_pages_to_pdf(&paper, "标签打印机", false, &path).unwrap();
             let bytes = std::fs::read(&path).unwrap();
+            let text = lopdf::Document::load_mem(&bytes)
+                .unwrap()
+                .extract_text(&[1])
+                .unwrap();
+            assert!(text.contains("标签打印机"));
+            assert!(text.contains("打印测试"));
+            assert_eq!(text.contains("8 pt"), small_text);
             let doc =
                 PdfDocument::parse(&bytes, &PdfParseOptions::default(), &mut Vec::new()).unwrap();
 
