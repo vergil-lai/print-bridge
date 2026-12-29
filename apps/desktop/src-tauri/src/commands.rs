@@ -11,7 +11,11 @@ use print_bridge_cli::{
     Command, CommandError, CommandResult, CommandService, DoctorReport, ProductKind,
 };
 use print_bridge_core::printing::{PaperInfo, PrinterInfo};
-use std::{net::TcpListener, path::PathBuf, sync::Arc};
+use std::{
+    net::{Ipv4Addr, TcpListener},
+    path::PathBuf,
+    sync::Arc,
+};
 use tauri::State;
 use tauri_plugin_autostart::ManagerExt;
 
@@ -24,6 +28,51 @@ pub async fn get_config(
         CommandResult::Config(config) => Ok(*config),
         _ => unreachable!("GetConfig returned an unexpected result"),
     }
+}
+
+#[derive(serde::Serialize)]
+pub struct LocalNetwork {
+    interface: String,
+    ip: Ipv4Addr,
+    cidr: String,
+}
+
+/// 只推荐完整落在私有地址范围内、且包含其他主机的 IPv4 网段。
+fn private_subnet(addr: &if_addrs::Ifv4Addr) -> Option<ipnet::Ipv4Net> {
+    // Windows 的 OnLinkPrefixLength 对应当前 IP，网卡前缀列表可能同时包含 /32。
+    let net = if cfg!(windows) {
+        ipnet::Ipv4Net::new(addr.ip, addr.prefixlen)
+    } else {
+        ipnet::Ipv4Net::with_netmask(addr.ip, addr.netmask)
+    }
+    .ok()?
+    .trunc();
+    (net.prefix_len() < 32 && net.network().is_private() && net.broadcast().is_private())
+        .then_some(net)
+}
+
+/// 列出活动非点对点网卡上的局域网，供用户逐个确认。
+#[tauri::command]
+pub async fn get_local_networks() -> Result<Vec<LocalNetwork>, String> {
+    let mut networks = Vec::new();
+    for interface in if_addrs::get_if_addrs().map_err(|error| error.to_string())? {
+        if !interface.is_oper_up() || interface.is_p2p() {
+            continue;
+        }
+        let if_addrs::IfAddr::V4(addr) = interface.addr else {
+            continue;
+        };
+        if let Some(net) = private_subnet(&addr) {
+            networks.push(LocalNetwork {
+                interface: interface.name,
+                ip: addr.ip,
+                cidr: net.to_string(),
+            });
+        }
+    }
+    networks.sort_by(|a, b| a.cidr.cmp(&b.cidr));
+    networks.dedup_by(|a, b| a.cidr == b.cidr);
+    Ok(networks)
 }
 
 /// 运行 Desktop 产品的只读本地环境检测。
@@ -458,6 +507,41 @@ mod tests {
         async fn execute(&self, command: Command) -> Result<CommandResult, CommandError> {
             self.calls.lock().unwrap().push(command);
             Ok(CommandResult::Doctor(self.report.clone()))
+        }
+    }
+
+    #[test]
+    fn private_subnet_uses_the_interface_mask_and_rejects_unsafe_ranges() {
+        let subnet = |ip: &str, mask: &str, prefixlen| {
+            super::private_subnet(&if_addrs::Ifv4Addr {
+                ip: ip.parse().unwrap(),
+                netmask: mask.parse().unwrap(),
+                prefixlen,
+                broadcast: None,
+            })
+            .map(|net| net.to_string())
+        };
+        assert_eq!(
+            subnet("192.168.1.100", "255.255.255.0", 24).as_deref(),
+            Some("192.168.1.0/24")
+        );
+        assert_eq!(
+            subnet("172.16.19.42", "255.255.252.0", 22).as_deref(),
+            Some("172.16.16.0/22")
+        );
+        for ip in ["127.0.0.1", "169.254.1.1", "203.0.113.1"] {
+            assert_eq!(subnet(ip, "255.255.255.0", 24), None);
+        }
+        for (mask, prefix) in [("0.0.0.0", 0), ("255.0.0.0", 8), ("255.255.255.255", 32)] {
+            assert_eq!(subnet("192.168.1.100", mask, prefix), None);
+        }
+        if cfg!(windows) {
+            assert_eq!(
+                subnet("10.0.0.42", "255.255.255.255", 24).as_deref(),
+                Some("10.0.0.0/24")
+            );
+        } else {
+            assert_eq!(subnet("192.168.1.100", "255.0.255.0", 16), None);
         }
     }
 

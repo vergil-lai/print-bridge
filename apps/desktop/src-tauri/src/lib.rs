@@ -127,6 +127,7 @@ pub fn run() {
             main_window::main_ready,
             main_window::resolve_main_close,
             commands::get_config,
+            commands::get_local_networks,
             commands::generate_device_id,
             commands::save_config,
             commands::export_config_file,

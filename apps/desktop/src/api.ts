@@ -33,6 +33,11 @@ export function getConfig(): Promise<AgentConfig> {
   return invoke<AgentConfig>('get_config');
 }
 
+/** 读取本机可供选择的局域网网段。 */
+export function getLocalNetworks() {
+  return invoke<{ interface: string; ip: string; cidr: string }[]>('get_local_networks');
+}
+
 /** 运行与 CLI 共用的 Desktop 只读环境检测。 */
 export function runDoctor(): Promise<DoctorReport> {
   return invoke<DoctorReport>('run_doctor');

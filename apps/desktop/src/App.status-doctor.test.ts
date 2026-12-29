@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({
   fetchPrinters: vi.fn(),
   clearTaskHistory: vi.fn(),
   getConfig: vi.fn(),
+  getLocalNetworks: vi.fn(),
   generateDeviceId: vi.fn(),
   getCliIntegrationStatus: vi.fn(),
   getTaskHistory: vi.fn(),
@@ -462,6 +463,96 @@ describe('App integration', () => {
     expect(api.saveConfig).toHaveBeenCalledOnce();
     expect(api.testRemoteConnection).not.toHaveBeenCalled();
     app.unmount();
+  });
+
+  describe('IP whitelist', () => {
+    function mountWhitelist() {
+      return shallowMount(App, {
+        global: {
+          plugins: [i18n],
+          renderStubDefaultSlot: true,
+          stubs: {
+            LocalNetworks: false,
+            Badge: BadgeStub,
+            StatusDoctorSheet: StatusDoctorSheetStub,
+          },
+        },
+      });
+    }
+
+    it('saves only the selected LAN, preserves the manual draft and rolls back on failure', async () => {
+      const networks = [
+        { interface: 'en0', ip: '192.168.1.100', cidr: '192.168.1.0/24' },
+        { interface: 'en1', ip: '10.0.0.2', cidr: '10.0.0.0/23' },
+      ];
+      api.getLocalNetworks
+        .mockResolvedValueOnce(networks)
+        .mockResolvedValueOnce(networks)
+        .mockResolvedValueOnce(networks);
+      const app = mountWhitelist();
+      await flushPromises();
+      const panel = app.get('[data-tour="ip-whitelist"]');
+      expect(panel.text()).toContain('192.168.1.100');
+      expect(api.saveConfig).not.toHaveBeenCalled();
+      const input = panel.getComponent(Input);
+      input.vm.$emit('update:modelValue', '192.168.2.3');
+      const allow = '[aria-label="允许当前局域网访问 192.168.1.0/24"]';
+      api.saveConfig.mockRejectedValueOnce(new Error('Save failed'));
+      await panel.get(allow).trigger('click');
+      await flushPromises();
+      expect(panel.get('.pb-allowlist').text()).not.toContain('192.168.1.0/24');
+      api.saveConfig.mockImplementationOnce(async (value) => value);
+      await panel.get(allow).trigger('click');
+      await flushPromises();
+      expect(api.saveConfig.mock.calls[1][0].security.allowed_ips).toEqual([
+        '127.0.0.1',
+        '192.168.1.0/24',
+      ]);
+      expect(panel.find(allow).exists()).toBe(false);
+      expect(panel.text()).toContain('已添加');
+      expect(input.props('modelValue')).toBe('192.168.2.3');
+      app.unmount();
+    });
+
+    it('does not save a stale network or allow one when rechecking fails', async () => {
+      api.getLocalNetworks
+        .mockResolvedValueOnce([{ interface: 'en0', ip: '192.168.1.100', cidr: '192.168.1.0/24' }])
+        .mockResolvedValueOnce([{ interface: 'en1', ip: '10.0.0.2', cidr: '10.0.0.0/23' }])
+        .mockRejectedValueOnce(new Error('offline'));
+      const app = mountWhitelist();
+      await flushPromises();
+      const panel = app.get('[data-tour="ip-whitelist"]');
+      await panel.get('[aria-label="允许当前局域网访问 192.168.1.0/24"]').trigger('click');
+      await flushPromises();
+      expect(api.saveConfig).not.toHaveBeenCalled();
+      expect(panel.text()).not.toContain('192.168.1.100');
+      await panel.get('[aria-label="允许当前局域网访问 10.0.0.0/23"]').trigger('click');
+      await flushPromises();
+      expect(panel.text()).toContain('无法读取本机网卡');
+      expect(api.saveConfig).not.toHaveBeenCalled();
+      app.unmount();
+    });
+
+    it('keeps manual entry available when detection fails or finds no LAN', async () => {
+      api.getLocalNetworks.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([]);
+      const app = mountWhitelist();
+      await flushPromises();
+      const panel = app.get('[data-tour="ip-whitelist"]');
+      expect(panel.text()).toContain('无法读取本机网卡');
+      await panel.get('[aria-label="刷新"]').trigger('click');
+      await flushPromises();
+      expect(panel.text()).toContain('未检测到可用的私有 IPv4 网段');
+      expect(api.saveConfig).not.toHaveBeenCalled();
+      api.saveConfig.mockImplementationOnce(async (value) => value);
+      panel.getComponent(Input).vm.$emit('update:modelValue', '192.168.2.3');
+      await panel.get('form').trigger('submit');
+      await flushPromises();
+      expect(api.saveConfig.mock.calls[0][0].security.allowed_ips).toEqual([
+        '127.0.0.1',
+        '192.168.2.3',
+      ]);
+      app.unmount();
+    });
   });
 
   it('applies one whitelist change to the latest permissions after CLI revocation', async () => {

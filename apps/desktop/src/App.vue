@@ -89,6 +89,7 @@ import type { Update } from '@tauri-apps/plugin-updater';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import HeartbeatSettings from '@/components/HeartbeatSettings.vue';
+import LocalNetworks from '@/components/LocalNetworks.vue';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -1151,10 +1152,10 @@ function isValidIpAddress(value: string): boolean {
 }
 
 /** 把校验通过的 IP 或 CIDR 加入允许列表并立即保存。 */
-async function addAllowedIp(): Promise<void> {
+async function addAllowedIp(subnet?: string): Promise<void> {
   if (busy.value || !config.value) return;
-  const entry = ipDraft.value.trim();
-  ipErrorMessage.value = '';
+  const entry = subnet ?? ipDraft.value.trim();
+  if (!subnet) ipErrorMessage.value = '';
 
   if (!entry) return;
   if (!isValidAllowedIpEntry(entry)) {
@@ -1169,8 +1170,8 @@ async function addAllowedIp(): Promise<void> {
   };
   config.value.security.allowed_ips.push(entry);
   config.value.security.allowed_ips = normalizeAllowedIps(config.value.security.allowed_ips);
-  ipDraft.value = '';
-  if (!(await persistWhitelistChanges(previousSecurity))) ipDraft.value = entry;
+  if (!subnet) ipDraft.value = '';
+  if (!(await persistWhitelistChanges(previousSecurity)) && !subnet) ipDraft.value = entry;
 }
 
 /** 从 IP 白名单移除一个用户添加项并立即保存。 */
@@ -2018,7 +2019,12 @@ onBeforeUnmount(releaseUpdate);
         <TabsContent value="ip-whitelist">
           <Card>
             <CardContent data-tour="ip-whitelist" class="grid gap-4 pt-6">
-              <form class="flex items-start gap-2" @submit.prevent="addAllowedIp">
+              <LocalNetworks
+                :allowed-ips="config.security.allowed_ips"
+                :busy="busy"
+                @allow="addAllowedIp"
+              />
+              <form class="flex items-start gap-2" @submit.prevent="addAllowedIp()">
                 <div class="grid flex-1 gap-1">
                   <Input
                     v-model="ipDraft"

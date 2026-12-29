@@ -428,6 +428,12 @@ export const messages = {
     remoteTaskAuthorizationToken: '远程任务 Authorization Token',
     pollInterval: '轮询时间',
     ipPlaceholder: '192.168.1.23 或 192.168.1.0/24',
+    allowLan: '允许当前局域网访问',
+    lanHint: '仅添加可信网段。切换网络后，已添加的网段仍会保留。',
+    lanAdded: '已添加',
+    lanChanged: '所选网段已不可用，未添加。请核对最新网段。',
+    lanEmpty: '未检测到可用的私有 IPv4 网段，可手动添加。',
+    lanFailed: '无法读取本机网卡，请刷新重试或手动添加。',
   },
   en: {
     localPort: 'Local port',
@@ -871,6 +877,13 @@ export const messages = {
     remoteTaskAuthorizationToken: 'Remote task Authorization Token',
     pollInterval: 'Poll interval',
     ipPlaceholder: '192.168.1.23 or 192.168.1.0/24',
+    allowLan: 'Allow access from this LAN',
+    lanHint: 'Only add trusted subnets. They stay on the whitelist when you switch networks.',
+    lanAdded: 'Added',
+    lanChanged:
+      'The selected subnet is no longer available. Nothing was added. Check the updated list.',
+    lanEmpty: 'No private IPv4 subnet found. You can add one manually.',
+    lanFailed: 'Could not read network interfaces. Refresh or add a subnet manually.',
   },
 } as const;
 
