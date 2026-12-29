@@ -447,8 +447,7 @@ pub(crate) fn command_failed(converter: &'static str, output: &Output) -> Office
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_office_format, execute_converter_command,
-        execute_converter_command_with_timeout_cleanup, office_format_from_supported,
+        detect_office_format, execute_converter_command, office_format_from_supported,
         office_to_pdf_with_converter, truncate_message, OfficeConvertError, OfficeFormat,
         MAX_CONVERTER_MESSAGE_CHARS,
     };
@@ -755,7 +754,7 @@ mod tests {
         let mut cleanup = Command::new("sh");
         cleanup.args(["-c", &format!("printf cleaned > {}", marker.display())]);
 
-        let error = execute_converter_command_with_timeout_cleanup(
+        let error = super::execute_converter_command_with_timeout_cleanup(
             converter,
             "Fake Office",
             Duration::from_millis(20),
