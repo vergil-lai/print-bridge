@@ -1,146 +1,3 @@
-#[cfg(test)]
-mod tests {
-    use super::{HostResolver, ResourcePolicy};
-    use crate::html::HtmlRenderError;
-    use std::{
-        collections::HashMap,
-        future::Future,
-        io,
-        net::{IpAddr, SocketAddr},
-        pin::Pin,
-        sync::Arc,
-    };
-    use url::Url;
-
-    struct FakeResolver {
-        addresses: HashMap<String, Vec<IpAddr>>,
-    }
-
-    impl FakeResolver {
-        fn new(entries: impl IntoIterator<Item = (&'static str, Vec<IpAddr>)>) -> Self {
-            Self {
-                addresses: entries
-                    .into_iter()
-                    .map(|(host, addresses)| (host.to_string(), addresses))
-                    .collect(),
-            }
-        }
-    }
-
-    impl HostResolver for FakeResolver {
-        fn resolve<'a>(
-            &'a self,
-            host: &'a str,
-            port: u16,
-        ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
-            Box::pin(async move {
-                Ok(self
-                    .addresses
-                    .get(host)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|address| SocketAddr::new(address, port))
-                    .collect())
-            })
-        }
-    }
-
-    fn policy() -> ResourcePolicy {
-        ResourcePolicy::new(Arc::new(FakeResolver::new([
-            ("cdn.example.com", vec!["93.184.216.34".parse().unwrap()]),
-            ("rebound.example.com", vec!["10.0.0.8".parse().unwrap()]),
-            (
-                "mixed.example.com",
-                vec![
-                    "93.184.216.34".parse().unwrap(),
-                    "10.0.0.8".parse().unwrap(),
-                ],
-            ),
-        ])))
-    }
-
-    #[tokio::test]
-    async fn policy_allows_public_http_and_https_only() {
-        let policy = policy();
-
-        assert!(policy
-            .resolve_public_target(&Url::parse("https://cdn.example.com/a.css").unwrap())
-            .await
-            .is_ok());
-        assert!(matches!(
-            policy
-                .resolve_public_target(&Url::parse("https://rebound.example.com/a.css").unwrap())
-                .await,
-            Err(HtmlRenderError::BlockedResource { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn policy_rejects_non_public_schemes_and_hosts() {
-        let policy = policy();
-        for value in [
-            "file:///tmp/secret.html",
-            "data:text/html,secret",
-            "http://localhost/",
-            "http://localhost./",
-            "http://127.0.0.1/",
-            "http://[::1]/",
-            "http://10.0.0.8/",
-            "http://169.254.1.1/",
-            "http://0.0.0.0/",
-            "http://224.0.0.1/",
-            "http://[::ffff:127.0.0.1]/",
-            "http://[fec0::1]/",
-        ] {
-            assert!(matches!(
-                policy
-                    .resolve_public_target(&Url::parse(value).unwrap())
-                    .await,
-                Err(HtmlRenderError::BlockedResource { .. })
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn policy_allows_only_the_exact_approved_loopback_origin() {
-        let policy = policy();
-        let origin = Url::parse("http://127.0.0.1:6688").unwrap();
-
-        assert!(policy
-            .resolve_target(
-                &Url::parse("http://127.0.0.1:6688/print.html").unwrap(),
-                Some(&origin),
-            )
-            .await
-            .is_ok());
-        for value in [
-            "http://127.0.0.1:6689/",
-            "http://[::1]:6688/",
-            "http://localhost:6688/",
-        ] {
-            assert!(matches!(
-                policy
-                    .resolve_target(&Url::parse(value).unwrap(), Some(&origin))
-                    .await,
-                Err(HtmlRenderError::BlockedResource { .. })
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn policy_rejects_empty_and_mixed_dns_results() {
-        let policy = policy();
-        for value in ["https://unknown.example.com/", "https://mixed.example.com/"] {
-            assert!(matches!(
-                policy
-                    .resolve_public_target(&Url::parse(value).unwrap())
-                    .await,
-                Err(HtmlRenderError::BlockedResource { .. })
-            ));
-        }
-    }
-}
 use crate::html::HtmlRenderError;
 use ipnet::IpNet;
 use std::{
@@ -335,3 +192,147 @@ const BLOCKED_IPV4_NETS: &[&str] = &[
 ];
 
 const BLOCKED_IPV6_NETS: &[&str] = &["100::/64", "2001:db8::/32", "fc00::/7", "fec0::/10"];
+
+#[cfg(test)]
+mod tests {
+    use super::{HostResolver, ResourcePolicy};
+    use crate::html::HtmlRenderError;
+    use std::{
+        collections::HashMap,
+        future::Future,
+        io,
+        net::{IpAddr, SocketAddr},
+        pin::Pin,
+        sync::Arc,
+    };
+    use url::Url;
+
+    struct FakeResolver {
+        addresses: HashMap<String, Vec<IpAddr>>,
+    }
+
+    impl FakeResolver {
+        fn new(entries: impl IntoIterator<Item = (&'static str, Vec<IpAddr>)>) -> Self {
+            Self {
+                addresses: entries
+                    .into_iter()
+                    .map(|(host, addresses)| (host.to_string(), addresses))
+                    .collect(),
+            }
+        }
+    }
+
+    impl HostResolver for FakeResolver {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
+            Box::pin(async move {
+                Ok(self
+                    .addresses
+                    .get(host)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|address| SocketAddr::new(address, port))
+                    .collect())
+            })
+        }
+    }
+
+    fn policy() -> ResourcePolicy {
+        ResourcePolicy::new(Arc::new(FakeResolver::new([
+            ("cdn.example.com", vec!["93.184.216.34".parse().unwrap()]),
+            ("rebound.example.com", vec!["10.0.0.8".parse().unwrap()]),
+            (
+                "mixed.example.com",
+                vec![
+                    "93.184.216.34".parse().unwrap(),
+                    "10.0.0.8".parse().unwrap(),
+                ],
+            ),
+        ])))
+    }
+
+    #[tokio::test]
+    async fn policy_allows_public_http_and_https_only() {
+        let policy = policy();
+
+        assert!(policy
+            .resolve_public_target(&Url::parse("https://cdn.example.com/a.css").unwrap())
+            .await
+            .is_ok());
+        assert!(matches!(
+            policy
+                .resolve_public_target(&Url::parse("https://rebound.example.com/a.css").unwrap())
+                .await,
+            Err(HtmlRenderError::BlockedResource { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn policy_rejects_non_public_schemes_and_hosts() {
+        let policy = policy();
+        for value in [
+            "file:///tmp/secret.html",
+            "data:text/html,secret",
+            "http://localhost/",
+            "http://localhost./",
+            "http://127.0.0.1/",
+            "http://[::1]/",
+            "http://10.0.0.8/",
+            "http://169.254.1.1/",
+            "http://0.0.0.0/",
+            "http://224.0.0.1/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[fec0::1]/",
+        ] {
+            assert!(matches!(
+                policy
+                    .resolve_public_target(&Url::parse(value).unwrap())
+                    .await,
+                Err(HtmlRenderError::BlockedResource { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_allows_only_the_exact_approved_loopback_origin() {
+        let policy = policy();
+        let origin = Url::parse("http://127.0.0.1:6688").unwrap();
+
+        assert!(policy
+            .resolve_target(
+                &Url::parse("http://127.0.0.1:6688/print.html").unwrap(),
+                Some(&origin),
+            )
+            .await
+            .is_ok());
+        for value in [
+            "http://127.0.0.1:6689/",
+            "http://[::1]:6688/",
+            "http://localhost:6688/",
+        ] {
+            assert!(matches!(
+                policy
+                    .resolve_target(&Url::parse(value).unwrap(), Some(&origin))
+                    .await,
+                Err(HtmlRenderError::BlockedResource { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_rejects_empty_and_mixed_dns_results() {
+        let policy = policy();
+        for value in ["https://unknown.example.com/", "https://mixed.example.com/"] {
+            assert!(matches!(
+                policy
+                    .resolve_public_target(&Url::parse(value).unwrap())
+                    .await,
+                Err(HtmlRenderError::BlockedResource { .. })
+            ));
+        }
+    }
+}
