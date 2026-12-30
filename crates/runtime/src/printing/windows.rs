@@ -32,14 +32,14 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 #[derive(Debug, Clone)]
 pub struct WindowsPrintBackend {
     sumatra_path: PathBuf,
+    #[cfg(test)]
+    query_fixture: Option<fn(&str) -> String>,
 }
 
 impl Default for WindowsPrintBackend {
     /// 使用应用二进制文件旁边打包的 SumatraPDF 可执行文件。
     fn default() -> Self {
-        Self {
-            sumatra_path: bundled_sumatra_path(),
-        }
+        Self::new(bundled_sumatra_path())
     }
 }
 
@@ -48,21 +48,35 @@ impl WindowsPrintBackend {
     pub fn new(sumatra_path: impl Into<PathBuf>) -> Self {
         Self {
             sumatra_path: sumatra_path.into(),
+            #[cfg(test)]
+            query_fixture: None,
         }
+    }
+
+    /// 让 PowerShell 以不带 BOM 的 UTF-8 输出打印机列表，避免系统代码页损坏队列名。
+    fn printer_query(&self, script: &str) -> Command {
+        let script = format!(
+            "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); {script}"
+        );
+        #[cfg(test)]
+        let script = match self.query_fixture {
+            Some(fixture) => fixture(&script),
+            None => script,
+        };
+        let mut command = hidden_command("powershell");
+        command.args(["-NoProfile", "-Command"]).arg(script);
+        command
     }
 }
 
 impl PrintBackend for WindowsPrintBackend {
     /// 通过 PowerShell JSON 输出列出 Windows 打印机。
     fn list_printers(&self) -> PrintResult<Vec<PrinterInfo>> {
-        let output = hidden_command("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Get-Printer | ForEach-Object { $config = Get-PrintConfiguration -PrinterName $_.Name -ErrorAction SilentlyContinue; [PSCustomObject]@{ Name=$_.Name; Default=$_.Default; PortName=$_.PortName; Type=$_.Type.ToString(); DeviceType=$_.DeviceType.ToString(); DriverName=$_.DriverName; PrintQuality=if ($config) { $config.PrintQuality } else { $null } } } | ConvertTo-Json",
-            ])
-            .output()
-            .map_err(|error| command_error("powershell", error.to_string()))?;
+        let output = self.printer_query(
+            "Get-Printer | ForEach-Object { $config = Get-PrintConfiguration -PrinterName $_.Name -ErrorAction SilentlyContinue; [PSCustomObject]@{ Name=$_.Name; Default=$_.Default; PortName=$_.PortName; Type=[string]$_.Type; DeviceType=[string]$_.DeviceType; DriverName=$_.DriverName; PrintQuality=if ($config) { $config.PrintQuality } else { $null } } } | ConvertTo-Json",
+        )
+        .output()
+        .map_err(|error| command_error("powershell", error.to_string()))?;
 
         if !output.status.success() {
             return Err(command_error(
@@ -71,7 +85,7 @@ impl PrintBackend for WindowsPrintBackend {
             ));
         }
 
-        parse_printers_json(&String::from_utf8_lossy(&output.stdout))
+        parse_printers_json(&output.stdout)
     }
 
     /// 读取可用纸型编号及当前驱动方向下已验证的物理毫米尺寸。
@@ -465,7 +479,10 @@ struct PowerShellPrinter {
 }
 
 /// 把 PowerShell 打印机 JSON 解析为平台无关的打印机摘要。
-fn parse_printers_json(value: &str) -> PrintResult<Vec<PrinterInfo>> {
+fn parse_printers_json(stdout: &[u8]) -> PrintResult<Vec<PrinterInfo>> {
+    let value = std::str::from_utf8(stdout).map_err(|error| {
+        command_error("powershell", format!("invalid printer list UTF-8: {error}"))
+    })?;
     if value.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -611,12 +628,55 @@ fn command_error(command: &str, message: String) -> PrintError {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_printers_json;
+    use super::{parse_printers_json, PrintBackend, PrintError, WindowsPrintBackend};
+
+    #[test]
+    fn list_printers_preserves_chinese_names_without_driver_settings() {
+        const PRINTER: &str = r#"
+                [Console]::OutputEncoding = [Text.Encoding]::ASCII
+                function Get-Printer {
+                    [PSCustomObject]@{ Name='芯烨 XP-420B'; Type='Local' }
+                }
+                function Get-PrintConfiguration {
+                    [CmdletBinding()] param([string] $PrinterName)
+                    Write-Error 'No driver settings'
+                }
+        "#;
+        let backend = WindowsPrintBackend {
+            query_fixture: Some(|script| format!("{PRINTER}{script}")),
+            ..Default::default()
+        };
+        let printers = backend.list_printers().unwrap();
+        assert_eq!(printers.len(), 1);
+        assert_eq!(printers[0].name, "芯烨 XP-420B");
+        assert_eq!(printers[0].dpi, None);
+    }
+
+    #[test]
+    fn list_printers_stops_when_encoding_setup_fails() {
+        let backend = WindowsPrintBackend {
+            query_fixture: Some(|script| {
+                let (setup, _) = script.split_once("[Console]::OutputEncoding").unwrap();
+                format!("{setup}Write-Error 'encoding failed'; exit 0")
+            }),
+            ..Default::default()
+        };
+        let error = backend.list_printers().unwrap_err();
+        assert!(
+            matches!(error, PrintError::CommandFailed { message, .. } if message.contains("encoding failed"))
+        );
+    }
+
+    #[test]
+    fn parse_printers_json_rejects_gbk_instead_of_corrupting_names() {
+        let gbk = b"{\"Name\":\"\xd0\xbe\xec\xc7 XP-420B\"}";
+        assert!(parse_printers_json(gbk).is_err());
+    }
 
     #[test]
     fn parse_printers_json_accepts_null_default_flag() {
         let printers = parse_printers_json(
-            r#"[{"Name":"Printer A","Default":null,"PortName":"USB001","Type":"Local","DeviceType":"Print","DriverName":"Driver"}]"#,
+            br#"[{"Name":"Printer A","Default":null,"PortName":"USB001","Type":"Local","DeviceType":"Print","DriverName":"Driver"}]"#,
         )
         .unwrap();
 
