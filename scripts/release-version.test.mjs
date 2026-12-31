@@ -41,6 +41,16 @@ test('release workflow installs AppImage tools and separates NSIS from MSI', () 
   assert.match(workflow, /prepare-windows-cli\.mjs x86_64-pc-windows-msvc/);
 });
 
+test('Linux releases verify launcher permissions stored in the AppImage', () => {
+  const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
+  const [before, after] = workflow.split('uses: tauri-apps/tauri-action@v1');
+
+  assert.match(before, /squashfs-tools/);
+  assert.match(after, /--appimage-offset[\s\S]*unsquashfs -ll/);
+  assert.match(after, /for file in AppRun AppRun\.wrapped usr\/bin\/print-bridge/);
+  assert.ok(after.includes('test "$mode" = "-rwxr-xr-x"'));
+});
+
 test('release workflow keeps the release as a draft until manual publication', () => {
   const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
 

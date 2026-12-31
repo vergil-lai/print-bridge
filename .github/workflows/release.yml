@@ -142,6 +142,7 @@ jobs:
             librsvg2-dev \
             patchelf \
             rpm \
+            squashfs-tools \
             xdg-utils
 
       - name: Install frontend dependencies
@@ -227,6 +228,18 @@ jobs:
           args: ${{ matrix.args }}
           uploadUpdaterJson: ${{ matrix.upload_updater_json }}
           updaterJsonPreferNsis: true
+
+      - name: Verify AppImage launcher permissions
+        if: startsWith(matrix.platform, 'ubuntu')
+        run: |
+          cd target/*-unknown-linux-gnu/release/bundle/appimage
+          offset=$(./*.AppImage --appimage-offset)
+          unsquashfs -ll -o "$offset" ./*.AppImage > permissions.txt
+          for file in AppRun AppRun.wrapped usr/bin/print-bridge; do
+            mode=$(awk -v path="squashfs-root/$file" '$NF == path {print $1}' permissions.txt)
+            echo "$mode $file"
+            test "$mode" = "-rwxr-xr-x"
+          done
 
       - name: Patch updater manifest
         if: matrix.upload_updater_json
