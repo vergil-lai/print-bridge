@@ -124,6 +124,12 @@ This is useful when the business system creates tasks and expects a specific loc
 
 Desktop and Headless support [job tracking and read-only printer status](./docs/printbridge-technical_en.md#job-tracking-and-device-status). Direct probes and detailed remote callbacks are opt-in.
 
+## Color mode
+
+Set `color_mode` on individual PDF, image, Office, `html` and `raw-html` jobs over WebSocket or remote polling, including each job in a batch. Omit it or use `"default"` to keep the printer setting. Use `"monochrome"` for black and white or `"color"` for color. The JavaScript SDK uses `colorMode`. Raw commands reject this field.
+
+The setting applies only to the current job. On macOS and Linux, the Agent uses the driver's color options and checks the queue's IPP capabilities if no color option is listed. If the requested mode is unsupported or cannot be confirmed, the job fails before submission with `COLOR_MODE_NOT_SUPPORTED`. Check job status after acceptance. Physical output depends on the driver and device.
+
 ## Single-sided and double-sided printing
 
 Set `duplex` on PDF, image, Office, `html` and `raw-html` jobs over WebSocket or remote polling. In a batch, set it separately on each entry in `jobs`. Raw printer commands (`raw`) reject this field.
@@ -181,7 +187,7 @@ A system job fails when the required software is unavailable, conversion fails, 
 
 ## HTML Printing
 
-`html` prints a URL supplied in `file_url`. `raw-html` prints a non-empty inline `html` string without `file_url`. Both support `copies`, `duplex` and `paper`.
+`html` prints a URL supplied in `file_url`. `raw-html` prints a non-empty inline `html` string without `file_url`. Both support `copies`, `duplex`, `color_mode` and `paper`.
 
 ```json
 {

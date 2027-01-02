@@ -53,6 +53,7 @@ pub fn run_print_worker() -> i32 {
         Err(PrintError::PrinterNotFound(name)) => Event::MissingPrinter(name),
         Err(PrintError::PaperNotFound(name)) => Event::MissingPaper(name),
         Err(PrintError::DuplexNotSupported) => Event::DuplexNotSupported,
+        Err(PrintError::ColorModeNotSupported) => Event::ColorModeNotSupported,
         Err(error) => Event::Failed(error.to_string()),
     };
     if emit(result).is_ok() {

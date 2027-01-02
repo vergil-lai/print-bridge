@@ -1,4 +1,6 @@
-use crate::printing::{Duplex, PaperInfo, PrinterInfo, PrinterMediaTypeInfo, PrinterTrayInfo};
+use crate::printing::{
+    ColorMode, Duplex, PaperInfo, PrinterInfo, PrinterMediaTypeInfo, PrinterTrayInfo,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
@@ -107,6 +109,8 @@ pub enum JobValidationError {
     RawCopiesNotAllowed,
     #[error("raw job does not accept duplex")]
     RawDuplexNotAllowed,
+    #[error("raw job does not accept color_mode")]
+    RawColorModeNotAllowed,
     #[error("file job requires file_url")]
     MissingFileUrl,
     #[error("file job does not accept data_base64")]
@@ -184,6 +188,12 @@ pub struct PrintJobInput {
         skip_serializing_if = "Option::is_none"
     )]
     pub duplex: Option<Duplex>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_enum",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub color_mode: Option<ColorMode>,
     #[serde(default)]
     pub paper: Option<EffectivePaper>,
 }
@@ -232,6 +242,9 @@ impl PrintJobInput {
         }
         if self.duplex.is_some() {
             return Err(JobValidationError::RawDuplexNotAllowed);
+        }
+        if self.color_mode.is_some() {
+            return Err(JobValidationError::RawColorModeNotAllowed);
         }
         self.validate_non_html_fields()?;
 
@@ -466,6 +479,7 @@ pub enum ErrorCode {
     OfficeConvertFailed,
     PrintFailed,
     DuplexNotSupported,
+    ColorModeNotSupported,
     JobDuplicated,
     BatchDuplicated,
     BatchTooLarge,
@@ -613,6 +627,40 @@ mod tests {
     }
 
     #[test]
+    fn color_mode_is_optional_strict_and_forbidden_on_raw() {
+        let mut input = serde_json::json!({
+            "job_id":"PDF", "format":"pdf", "file_url":"https://example.com/a.pdf"
+        });
+        let parse = |value| serde_json::from_value::<PrintJobInput>(value);
+        let legacy = parse(input.clone()).unwrap();
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("color_mode")
+            .is_none());
+        for mode in ["default", "monochrome", "color"] {
+            input["color_mode"] = mode.into();
+            let mut job = parse(input.clone()).unwrap();
+            assert_eq!(job.validate_for_acceptance(20), Ok(()));
+            assert_eq!(serde_json::to_value(&job).unwrap()["color_mode"], mode);
+            job.format = SupportedFormat::Raw;
+            job.file_url = None;
+            job.data_base64 = Some("XlhB".into());
+            assert_eq!(
+                job.validate_for_acceptance(20),
+                Err(JobValidationError::RawColorModeNotAllowed)
+            );
+        }
+        for value in [
+            serde_json::json!("gray"),
+            true.into(),
+            serde_json::Value::Null,
+        ] {
+            input["color_mode"] = value;
+            assert!(parse(input.clone()).is_err());
+        }
+    }
+
+    #[test]
     fn duplex_accepts_only_supported_strings_and_rejects_raw() {
         for value in ["default", "simplex", "long-edge", "short-edge"] {
             let mut job: PrintJobInput = serde_json::from_value(serde_json::json!({
@@ -655,6 +703,7 @@ mod tests {
             wait_ms: None,
             copies: None,
             duplex: None,
+            color_mode: None,
             paper: None,
         };
 

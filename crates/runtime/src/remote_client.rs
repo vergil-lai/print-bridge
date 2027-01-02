@@ -225,9 +225,17 @@ impl<'a> StatusReportBody<'a> {
             batch_id: event.batch_id.as_deref(),
             job_id: &event.job_id,
             status: event.status.as_str(),
-            error_code: (event.status == crate::remote_store::RemoteReportStatus::Failed
-                && event.message.as_deref() == Some(crate::tracking::DUPLEX_NOT_SUPPORTED))
-            .then_some(crate::protocol::ErrorCode::DuplexNotSupported),
+            error_code: match (event.status, event.message.as_deref()) {
+                (
+                    crate::remote_store::RemoteReportStatus::Failed,
+                    Some(crate::tracking::DUPLEX_NOT_SUPPORTED),
+                ) => Some(crate::protocol::ErrorCode::DuplexNotSupported),
+                (
+                    crate::remote_store::RemoteReportStatus::Failed,
+                    Some(crate::tracking::COLOR_MODE_NOT_SUPPORTED),
+                ) => Some(crate::protocol::ErrorCode::ColorModeNotSupported),
+                _ => None,
+            },
             // Pending events from older versions may contain a URL or a driver error.
             message: if event.status == crate::remote_store::RemoteReportStatus::Failed {
                 Some("print failed")
@@ -341,4 +349,10 @@ fn legacy_failure_does_not_forward_sensitive_pending_errors() {
     };
     let body = serde_json::to_value(StatusReportBody::new(&cfg.remote, &event)).unwrap();
     assert_eq!(body["error_code"], "DUPLEX_NOT_SUPPORTED");
+    let event = RemoteStatusEvent {
+        message: Some(crate::tracking::COLOR_MODE_NOT_SUPPORTED.into()),
+        ..event
+    };
+    let body = serde_json::to_value(StatusReportBody::new(&cfg.remote, &event)).unwrap();
+    assert_eq!(body["error_code"], "COLOR_MODE_NOT_SUPPORTED");
 }

@@ -7,21 +7,21 @@ use super::{
     DriverForm, PrintError, PrintOptions, PrintResult, Printer, PRINTER_HANDLE,
 };
 use crate::printing::{paper_name, transport::Event};
-use print_bridge_core::printing::{Duplex, RenderMode};
+use print_bridge_core::printing::{ColorMode, Duplex, RenderMode};
 use serde_json::{json, Value};
 use std::ptr;
 use windows_sys::Win32::{
     Graphics::Gdi::{
         CreateDCW, DeleteDC, GetDeviceCaps, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_TRUE, DMDUP_HORIZONTAL, DMDUP_SIMPLEX, DMDUP_VERTICAL,
-        DM_COLLATE, DM_COPIES, DM_DUPLEX, DM_ORIENTATION, DM_SCALE, HDC, HORZRES, LOGPIXELSX,
-        LOGPIXELSY, PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, SRCCOPY,
-        VERTRES,
+        DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_TRUE, DMCOLOR_COLOR, DMCOLOR_MONOCHROME,
+        DMDUP_HORIZONTAL, DMDUP_SIMPLEX, DMDUP_VERTICAL, DM_COLLATE, DM_COLOR, DM_COPIES,
+        DM_DUPLEX, DM_ORIENTATION, DM_SCALE, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT,
+        PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, SRCCOPY, VERTRES,
     },
     Graphics::Printing::PRINTER_INFO_5W,
     Storage::Xps::{
-        AbortDoc, DeviceCapabilitiesW, EndDoc, EndPage, StartDocW, StartPage, DC_COPIES, DC_DUPLEX,
-        DOCINFOW, PRINTER_DEVICE_CAPABILITIES,
+        AbortDoc, DeviceCapabilitiesW, EndDoc, EndPage, StartDocW, StartPage, DC_COLORDEVICE,
+        DC_COPIES, DC_DUPLEX, DOCINFOW, PRINTER_DEVICE_CAPABILITIES,
     },
 };
 
@@ -100,6 +100,29 @@ fn device_capability(
     Ok(unsafe { DeviceCapabilitiesW(name.as_ptr(), port, capability, ptr::null_mut(), mode) })
 }
 
+/// 纯黑白设备可能没有可写的 dmColor，此时只接受已确认的黑白输出。
+fn driver_color(
+    mode: ColorMode,
+    fields: u32,
+    capability: impl Fn() -> PrintResult<i32>,
+) -> PrintResult<Option<i16>> {
+    match mode {
+        ColorMode::Default => Ok(None),
+        ColorMode::Monochrome if fields & DM_COLOR != 0 => Ok(Some(DMCOLOR_MONOCHROME)),
+        ColorMode::Monochrome if capability()? == 0 => Ok(None),
+        ColorMode::Color if fields & DM_COLOR != 0 && capability()? == 1 => Ok(Some(DMCOLOR_COLOR)),
+        _ => Err(PrintError::ColorModeNotSupported),
+    }
+}
+
+/// 驱动重新生成 DEVMODE 后必须保留显式指定的色彩值及有效标记。
+fn verify_color(requested: Option<i16>, actual: &DEVMODEW) -> PrintResult<()> {
+    if requested.is_some_and(|value| actual.dmFields & DM_COLOR == 0 || actual.dmColor != value) {
+        return Err(PrintError::ColorModeNotSupported);
+    }
+    Ok(())
+}
+
 /// 详情查询和实际送印使用相同的驱动翻转值。
 fn driver_duplex(duplex: Duplex) -> Option<i16> {
     match duplex {
@@ -132,6 +155,7 @@ pub(super) fn duplex_modes(
                 render_mode: RenderMode::default(),
                 copies: 1,
                 duplex,
+                color_mode: ColorMode::Default,
             };
             // configure 只校验设备上下文，不调用 StartDocW。一个方向失败仍需验证另一个。
             if forms.iter().any(|(direction, form)| {
@@ -206,6 +230,9 @@ fn configure(
         1
     };
     let mut mode = form.mode.clone();
+    let color = driver_color(options.color_mode, original.dmFields, || {
+        device_capability(printer, name, DC_COLORDEVICE, original)
+    })?;
     let duplex = driver_duplex(if options.alignment_test {
         Duplex::Simplex
     } else {
@@ -216,6 +243,9 @@ fn configure(
     for requested in [copies, 1] {
         mode.copy_from_slice(&form.mode);
         let fields = unsafe { &mut *mode.as_mut_ptr().cast::<DEVMODEW>() };
+        if let Some(value) = color {
+            fields.dmColor = value;
+        }
         if let Some(requested) = duplex {
             if fields.dmFields & DM_DUPLEX != 0 {
                 fields.dmDuplex = requested;
@@ -240,6 +270,7 @@ fn configure(
         }
         if validate_devmode(printer, name, &mut mode) == 1 {
             let actual = unsafe { &*mode.as_ptr().cast::<DEVMODEW>() };
+            verify_color(color, actual)?;
             let actual_duplex = (actual.dmFields & DM_DUPLEX != 0).then_some(actual.dmDuplex);
             if duplex.is_some_and(|requested| actual_duplex.unwrap_or(DMDUP_SIMPLEX) != requested) {
                 if !options.alignment_test && options.duplex.is_double_sided() {
@@ -367,7 +398,10 @@ fn select(
                     "form_rejected",
                     json!({"form":form.paper.name,"reason":e.to_string()}),
                 )?;
-                if !matches!(error, PrintError::DuplexNotSupported) {
+                if !matches!(
+                    error,
+                    PrintError::DuplexNotSupported | PrintError::ColorModeNotSupported
+                ) {
                     error = e;
                 }
             }
@@ -519,6 +553,54 @@ pub(super) fn print_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_overrides_require_a_supported_driver_mode() {
+        assert_eq!(
+            driver_color(ColorMode::Default, DM_COLOR, || unreachable!()).unwrap(),
+            None
+        );
+        assert_eq!(
+            driver_color(ColorMode::Monochrome, DM_COLOR, || unreachable!()).unwrap(),
+            Some(DMCOLOR_MONOCHROME)
+        );
+        assert_eq!(
+            driver_color(ColorMode::Monochrome, 0, || Ok(0)).unwrap(),
+            None
+        );
+        assert_eq!(
+            driver_color(ColorMode::Color, DM_COLOR, || Ok(1)).unwrap(),
+            Some(DMCOLOR_COLOR)
+        );
+        assert!(driver_color(ColorMode::Color, DM_COLOR, || Ok(0)).is_err());
+        assert!(driver_color(ColorMode::Monochrome, 0, || Ok(-1)).is_err());
+    }
+
+    #[test]
+    fn color_readback_rejects_driver_substitution_and_cleared_flags() {
+        for (requested, other) in [
+            (DMCOLOR_COLOR, DMCOLOR_MONOCHROME),
+            (DMCOLOR_MONOCHROME, DMCOLOR_COLOR),
+        ] {
+            let mut actual = DEVMODEW {
+                dmFields: DM_COLOR | DM_COPIES,
+                dmColor: requested,
+                ..Default::default()
+            };
+            verify_color(Some(requested), &actual).unwrap();
+            verify_color(None, &actual).unwrap();
+            assert!(matches!(
+                verify_color(Some(other), &actual),
+                Err(PrintError::ColorModeNotSupported)
+            ));
+            actual.dmFields &= !DM_COLOR;
+            assert!(matches!(
+                verify_color(Some(requested), &actual),
+                Err(PrintError::ColorModeNotSupported)
+            ));
+            verify_color(None, &actual).unwrap();
+        }
+    }
 
     #[test]
     fn duplex_probe_checks_both_edges_against_fresh_driver_settings() {

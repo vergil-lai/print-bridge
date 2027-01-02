@@ -201,6 +201,7 @@ fn validates_html_field_combinations_and_wait_range() {
         renderer: None,
         wait_ms: Some(30_000),
         duplex: None,
+        color_mode: None,
         copies: Some(1),
         paper: None,
     };
@@ -245,6 +246,7 @@ fn html_file_jobs_require_absolute_http_or_https_urls() {
         renderer: None,
         wait_ms: None,
         duplex: None,
+        color_mode: None,
         copies: Some(1),
         paper: None,
     };
@@ -282,6 +284,7 @@ fn validates_raw_html_and_non_html_field_combinations() {
         renderer: None,
         wait_ms: Some(0),
         duplex: None,
+        color_mode: None,
         copies: Some(1),
         paper: None,
     };
@@ -331,6 +334,7 @@ fn validates_raw_html_and_non_html_field_combinations() {
         renderer: None,
         wait_ms: None,
         duplex: None,
+        color_mode: None,
         copies: Some(1),
         paper: None,
     };
@@ -356,6 +360,7 @@ fn validates_raw_html_and_non_html_field_combinations() {
         renderer: None,
         wait_ms: None,
         duplex: None,
+        color_mode: None,
         copies: None,
         paper: None,
     };

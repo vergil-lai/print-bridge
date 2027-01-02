@@ -20,16 +20,19 @@ pub fn run_queue_worker_if_requested() {
     let arg = std::env::args_os().nth(1);
     let arg = arg.as_deref().and_then(std::ffi::OsStr::to_str);
     let input = std::io::stdin().take(16384);
-    let output = match arg {
-        Some("--queue-status-worker") => {
-            let Ok(name) = serde_json::from_reader::<_, String>(input) else {
-                std::process::exit(2)
-            };
-            if name.trim().is_empty() || name.contains('\0') {
-                std::process::exit(2)
-            }
-            serde_json::to_vec(&queue_snapshot(&name))
+    let queue_name = |input| {
+        let Ok(name) = serde_json::from_reader::<_, String>(input) else {
+            std::process::exit(2)
+        };
+        if name.trim().is_empty() || name.contains('\0') {
+            std::process::exit(2)
         }
+        name
+    };
+    let output = match arg {
+        Some("--queue-status-worker") => serde_json::to_vec(&queue_snapshot(&queue_name(input))),
+        #[cfg(unix)]
+        Some("--color-worker") => serde_json::to_vec(&cups_query::color_modes(&queue_name(input))),
         Some("--duplex-worker") => {
             let Ok((name, paper)) =
                 serde_json::from_reader::<_, (String, Option<PaperInfo>)>(input)

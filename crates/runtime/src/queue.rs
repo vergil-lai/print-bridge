@@ -106,7 +106,9 @@ impl ProcessJobError {
             Self::Print(e) => match e {
                 PrintError::PrinterNotFound(_) => "printer not found",
                 PrintError::PaperNotFound(_) => "paper not found",
-                PrintError::DuplexNotSupported => return e.to_string(),
+                PrintError::DuplexNotSupported | PrintError::ColorModeNotSupported => {
+                    return e.to_string()
+                }
                 _ => "print submission failed",
             }
             .into(),
@@ -267,6 +269,9 @@ async fn process_job_with_config(
             let code = match error {
                 ProcessJobError::Print(PrintError::DuplexNotSupported) => {
                     Some(ErrorCode::DuplexNotSupported)
+                }
+                ProcessJobError::Print(PrintError::ColorModeNotSupported) => {
+                    Some(ErrorCode::ColorModeNotSupported)
                 }
                 _ => None,
             };
@@ -576,6 +581,7 @@ fn resolve_print_options(
     Ok(PrintOptions {
         alignment_test: false,
         duplex: queued_job.job.duplex.unwrap_or_default(),
+        color_mode: queued_job.job.color_mode.unwrap_or_default(),
         #[cfg(windows)]
         render_mode: config.printing.render_mode(&printer_name),
         printer_name,
@@ -931,6 +937,7 @@ async fn record_status(
 
     let remote_message = match error_code {
         Some(ErrorCode::DuplexNotSupported) => crate::tracking::DUPLEX_NOT_SUPPORTED,
+        Some(ErrorCode::ColorModeNotSupported) => crate::tracking::COLOR_MODE_NOT_SUPPORTED,
         _ => message,
     };
     enqueue_remote_status_event(state, queued_job, status, remote_message).await;
@@ -1026,7 +1033,7 @@ mod worker_tests {
         task_history::{TaskHistoryStatus, TaskHistoryStore},
     };
     use image::{ImageBuffer, ImageFormat, Rgb};
-    use print_bridge_core::printing::Duplex;
+    use print_bridge_core::printing::{ColorMode, Duplex};
     use std::{
         fs,
         io::Write,
@@ -1057,6 +1064,7 @@ mod worker_tests {
         assert_eq!(options.printer_name, "Printer A");
         assert!(!options.alignment_test);
         assert_eq!(options.duplex, Duplex::Default);
+        assert_eq!(options.color_mode, ColorMode::Default);
         assert_eq!(options.copies, 2);
         assert_eq!(options.paper.width_mm, 40.0);
         assert_eq!(options.paper.height_mm, 30.0);
@@ -2037,6 +2045,7 @@ mod worker_tests {
             None,
         ));
         queued.job.duplex = Some(Duplex::LongEdge);
+        queued.job.color_mode = Some(ColorMode::Monochrome);
         let config = state.config.read().await.clone();
         let options = resolve_print_options(&queued, &config).unwrap();
 
@@ -2049,6 +2058,7 @@ mod worker_tests {
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].options.copies, 3);
             assert_eq!(calls[0].options.duplex, Duplex::LongEdge);
+            assert_eq!(calls[0].options.color_mode, ColorMode::Monochrome);
             assert_eq!(calls[0].options.paper.width_mm, 80.0);
             assert_eq!(calls[0].path.extension().unwrap(), "pdf");
             assert!(calls[0].path_bytes.starts_with(b"%PDF-"));
@@ -2423,6 +2433,7 @@ mod worker_tests {
             renderer: None,
             wait_ms: None,
             duplex: None,
+            color_mode: None,
             copies: Some(copies),
             paper,
         }
@@ -2451,6 +2462,7 @@ mod worker_tests {
             renderer: None,
             wait_ms: None,
             duplex: None,
+            color_mode: None,
             copies: None,
             paper: None,
         }

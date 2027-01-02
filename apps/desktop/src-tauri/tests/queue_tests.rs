@@ -15,6 +15,7 @@ fn job(job_id: &str) -> PrintJobInput {
         renderer: None,
         wait_ms: None,
         duplex: None,
+        color_mode: None,
         copies: Some(1),
         paper: None,
     }

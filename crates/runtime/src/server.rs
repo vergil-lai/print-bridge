@@ -672,6 +672,7 @@ fn job_validation_error_response(
         | JobValidationError::RawPaperNotAllowed
         | JobValidationError::RawCopiesNotAllowed
         | JobValidationError::RawDuplexNotAllowed
+        | JobValidationError::RawColorModeNotAllowed
         | JobValidationError::MissingFileUrl
         | JobValidationError::FileRawDataNotAllowed
         | JobValidationError::InvalidRawData
@@ -700,6 +701,7 @@ fn print_error_response(request_id: Option<String>, error: PrintError) -> Server
         PrintError::PrinterNotFound(_) => ErrorCode::PrinterNotFound,
         PrintError::PaperNotFound(_) => ErrorCode::PaperNotFound,
         PrintError::DuplexNotSupported => ErrorCode::DuplexNotSupported,
+        PrintError::ColorModeNotSupported => ErrorCode::ColorModeNotSupported,
         PrintError::Uncertain { .. }
         | PrintError::UnsupportedPlatform
         | PrintError::CommandFailed { .. } => ErrorCode::PrintFailed,
@@ -1244,6 +1246,7 @@ mod tests {
                     renderer: None,
                     wait_ms: None,
                     duplex: None,
+                    color_mode: None,
                     copies: Some(1),
                     paper: None,
                 },

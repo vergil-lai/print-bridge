@@ -1,4 +1,4 @@
-use print_bridge_core::printing::Duplex;
+use print_bridge_core::printing::{ColorMode, Duplex};
 use print_bridge_lib::{
     protocol::{RendererKind, SupportedFormat},
     remote_protocol::{parse_remote_tasks, RemoteProtocolError, RemoteTask},
@@ -86,6 +86,7 @@ fn parses_remote_print_batch_task() {
                 "format": "raw-html",
                 "html": "<main>batch invoice</main>",
                 "duplex": "short-edge",
+                "color_mode": "monochrome",
                 "renderer": "native",
                 "wait_ms": 0
             },
@@ -94,6 +95,7 @@ fn parses_remote_print_batch_task() {
                 "format": "xlsx",
                 "file_url": "https://example.com/order.xlsx",
                 "duplex": "simplex",
+                "color_mode": "color",
                 "renderer": "system"
             }
         ]
@@ -112,6 +114,9 @@ fn parses_remote_print_batch_task() {
             assert_eq!(batch_id, "BATCH-001");
             assert_eq!(jobs.len(), 3);
             assert_eq!(jobs[0].duplex, None);
+            assert_eq!(jobs[0].color_mode, None);
+            assert_eq!(jobs[1].color_mode, Some(ColorMode::Monochrome));
+            assert_eq!(jobs[2].color_mode, Some(ColorMode::Color));
             assert_eq!(jobs[1].duplex, Some(Duplex::ShortEdge));
             assert_eq!(jobs[2].duplex, Some(Duplex::Simplex));
             assert_eq!(jobs[2].renderer, Some(RendererKind::System));

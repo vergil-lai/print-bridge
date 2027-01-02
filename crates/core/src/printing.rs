@@ -80,6 +80,16 @@ impl Duplex {
     }
 }
 
+/// 单个文件任务的色彩模式，默认保留打印队列或驱动设置。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorMode {
+    #[default]
+    Default,
+    Monochrome,
+    Color,
+}
+
 /// 后端提交单个 PDF 打印任务所需的选项。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrintOptions {
@@ -94,6 +104,8 @@ pub struct PrintOptions {
     pub copies: u16,
     #[serde(default)]
     pub duplex: Duplex,
+    #[serde(default)]
+    pub color_mode: ColorMode,
 }
 
 /// 后端提交单个 raw 打印任务所需的选项。
@@ -128,6 +140,8 @@ pub enum PrintError {
     PaperNotFound(String),
     #[error("printer does not support the requested duplex mode")]
     DuplexNotSupported,
+    #[error("printer does not support the requested color mode")]
+    ColorModeNotSupported,
     #[error("print command failed: {command}: {message}")]
     CommandFailed { command: String, message: String },
     #[error("submission outcome uncertain at {stage} (job {system_job_id:?}), check the printer queue before retrying: {reason}")]

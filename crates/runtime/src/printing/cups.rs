@@ -3,7 +3,7 @@ use super::{
     submitted_at_rfc3339, PaperInfo, PrintBackend, PrintError, PrintOptions, PrintResult,
     PrintSubmission, PrinterInfo, PrinterMediaTypeInfo, PrinterTrayInfo, RawPrintOptions,
 };
-use print_bridge_core::printing::Duplex;
+use print_bridge_core::printing::{ColorMode, Duplex};
 use print_bridge_core::tracking::{Probe, SubmitContext};
 use std::{collections::HashMap, io::Write, path::Path, process::Command};
 
@@ -65,7 +65,12 @@ impl PrintBackend for CupsPrintBackend {
         name: String,
         paper: Option<PaperInfo>,
     ) -> super::QueueQuery<PrintResult<Option<Vec<Duplex>>>> {
-        Box::pin(async move { checked_duplex(&name, paper).await.map(|(modes, _)| modes) })
+        Box::pin(async move {
+            let output = driver_options(&name).await?;
+            checked_duplex(&name, paper, &String::from_utf8_lossy(&output))
+                .await
+                .map(|(modes, _)| modes)
+        })
     }
 
     /// Read the configured CUPS queue state.
@@ -153,21 +158,36 @@ impl PrintBackend for CupsPrintBackend {
         options: &PrintOptions,
         ctx: &SubmitContext<'_>,
     ) -> PrintResult<PrintSubmission> {
-        let token = if options.duplex.is_double_sided() {
-            checked_media(options)?
+        let (token, mut color) = if options.duplex.is_double_sided() {
+            timed_query(checked_media(options)).ok_or(PrintError::DuplexNotSupported)??
         } else {
             ensure_printer_exists(&options.printer_name)?;
             let output = read_lpoptions(&options.printer_name)?;
-            cups_media_option(&resolve_paper_for_print(
+            let media = cups_media_option(&resolve_paper_for_print(
                 &available_papers(&output),
                 &options.paper,
-            ))
+            ));
+            (media, color_option(&output, options.color_mode)?)
         };
+        if color.is_none() && options.color_mode != ColorMode::Default {
+            let query =
+                super::isolated_query::<Vec<String>>("--color-worker", &options.printer_name);
+            let modes = timed_query(query)
+                .flatten()
+                .ok_or(PrintError::ColorModeNotSupported)?;
+            color = Some(ipp_color_option(&modes, options.color_mode)?);
+        }
         let copies = options.copies.max(1).to_string();
         let media = format!("media={token}");
         run_lp(
             &options.printer_name,
-            &pdf_args(&copies, &media, options.duplex, options.alignment_test),
+            &pdf_args(
+                &copies,
+                &media,
+                options.duplex,
+                options.alignment_test,
+                color.as_deref(),
+            ),
             path,
             self.backend_name(),
             ctx,
@@ -218,20 +238,106 @@ impl PrintBackend for CupsPrintBackend {
     }
 }
 
+/// IPP 关键字与 PPD 选项值不可混用，优先保留连续灰度。
+fn ipp_color_choices(mode: ColorMode) -> &'static [&'static str] {
+    match mode {
+        ColorMode::Default => &[],
+        ColorMode::Color => &["color"],
+        ColorMode::Monochrome => &[
+            "monochrome",
+            "process-monochrome",
+            "bi-level",
+            "process-bi-level",
+        ],
+    }
+}
+
+/// 仅使用驱动声明的值。未列出色彩选项时由调用方查询队列的 IPP 能力。
+fn color_option(output: &str, mode: ColorMode) -> PrintResult<Option<String>> {
+    if mode == ColorMode::Default {
+        return Ok(None);
+    }
+    let mono = mode == ColorMode::Monochrome;
+    let switches: &[(&str, &[&str])] = &[
+        ("print-color-mode", ipp_color_choices(mode)),
+        ("HPColorAsGray", if mono { &["True"] } else { &["False"] }),
+        (
+            "HPColorMode",
+            if mono {
+                &["grayscale", "true-black"]
+            } else {
+                &["colorsmart", "colorsync", "AdobeRGB"]
+            },
+        ),
+        (
+            "ColorModel",
+            if mono {
+                &["Gray", "DeviceGray", "FastGray"]
+            } else {
+                &[
+                    "RGB",
+                    "sRGB",
+                    "AdobeRGB",
+                    "DeviceRGB",
+                    "CMYK",
+                    "DeviceCMYK",
+                    "RGBW",
+                    "Color",
+                    "CMY",
+                ]
+            },
+        ),
+    ];
+    for &(key, ids) in switches {
+        let Some(line) = output.lines().find(|line| {
+            line.split(['/', ':'])
+                .next()
+                .is_some_and(|id| id.eq_ignore_ascii_case(key))
+        }) else {
+            continue;
+        };
+        let choices = parse_option_choices(line);
+        if let Some(choice) = ids
+            .iter()
+            .find_map(|id| choices.iter().find(|c| c.id.eq_ignore_ascii_case(id)))
+        {
+            return Ok(Some(format!("{key}={}", choice.id)));
+        }
+        // 有些 HP 驱动只在 HPColorMode 中列出色彩管理方式，仍需检查 ColorModel。
+        if key != "HPColorMode" {
+            return Err(PrintError::ColorModeNotSupported);
+        }
+    }
+    Ok(None)
+}
+
+/// 不能确认显式色彩要求时，在创建打印任务前拒绝送印。
+fn ipp_color_option(modes: &[String], mode: ColorMode) -> PrintResult<String> {
+    ipp_color_choices(mode)
+        .iter()
+        .find(|id| modes.iter().any(|v| v == **id))
+        .map(|id| format!("print-color-mode={id}"))
+        .ok_or(PrintError::ColorModeNotSupported)
+}
+
 /// 未指定单双面时保留队列默认值，定位测试始终单面、原尺寸输出。
 fn pdf_args<'a>(
     copies: &'a str,
     media: &'a str,
     duplex: Duplex,
     alignment_test: bool,
+    color: Option<&'a str>,
 ) -> Vec<&'a str> {
     let mut args = vec!["-n", copies, "-o", media];
+    if color.is_some() || (!alignment_test && duplex.is_double_sided()) {
+        args.extend(["-o", "ipp-attribute-fidelity=true"]);
+    }
+    if let Some(color) = color {
+        args.extend(["-o", color]);
+    }
     if alignment_test {
         args.extend(["-o", "sides=one-sided", "-o", "print-scaling=none"]);
     } else {
-        if duplex.is_double_sided() {
-            args.extend(["-o", "ipp-attribute-fidelity=true"]);
-        }
         match duplex {
             Duplex::Default => {}
             Duplex::Simplex => args.extend(["-o", "sides=one-sided"]),
@@ -684,36 +790,41 @@ fn available_papers(output: &str) -> Vec<PaperInfo> {
     }
 }
 
-/// 同步提交接口也在 lp 启动前限时复查。超时不会留下驱动进程。
-fn checked_media(options: &PrintOptions) -> PrintResult<String> {
+/// 同步提交接口也在 lp 启动前限时复查。超时取消查询和子进程。
+fn timed_query<T: Send>(query: impl std::future::Future<Output = T> + Send) -> Option<T> {
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|_| PrintError::DuplexNotSupported)?;
+                    .ok()?;
                 runtime.block_on(async {
-                    let check = checked_duplex(&options.printer_name, Some(options.paper.clone()));
-                    let (modes, media) =
-                        tokio::time::timeout(std::time::Duration::from_secs(2), check)
-                            .await
-                            .map_err(|_| PrintError::DuplexNotSupported)??;
-                    media
-                        .filter(|_| modes.is_some_and(|m| m.contains(&options.duplex)))
-                        .ok_or(PrintError::DuplexNotSupported)
+                    tokio::time::timeout(std::time::Duration::from_secs(2), query)
+                        .await
+                        .ok()
                 })
             })
             .join()
-            .unwrap_or(Err(PrintError::DuplexNotSupported))
+            .ok()
+            .flatten()
     })
 }
 
-/// 先检查驱动选项和双面单元，再用相同的介质关键字查询队列和 IPP 设备。
-async fn checked_duplex(
-    name: &str,
-    paper: Option<PaperInfo>,
-) -> PrintResult<(Option<Vec<Duplex>>, Option<String>)> {
+/// 双面任务使用同一份驱动选项确认纸张、翻转方式和色彩。
+async fn checked_media(options: &PrintOptions) -> PrintResult<(String, Option<String>)> {
+    let name = &options.printer_name;
+    let bytes = driver_options(name).await?;
+    let output = String::from_utf8_lossy(&bytes);
+    let (modes, media) = checked_duplex(name, Some(options.paper.clone()), &output).await?;
+    let media = media
+        .filter(|_| modes.is_some_and(|m| m.contains(&options.duplex)))
+        .ok_or(PrintError::DuplexNotSupported)?;
+    Ok((media, color_option(&output, options.color_mode)?))
+}
+
+/// 纸张、单双面和色彩复用同一次 lpoptions 查询。
+async fn driver_options(name: &str) -> PrintResult<Vec<u8>> {
     let names = heartbeat_lpstat("-e")
         .await
         .map_err(|_| PrintError::DuplexNotSupported)?;
@@ -729,17 +840,26 @@ async fn checked_duplex(
         .output()
         .await
         .map_err(|_| PrintError::DuplexNotSupported)?;
-    if !output.status.success() {
-        return Ok((None, None));
-    }
-    let output = String::from_utf8_lossy(&output.stdout);
-    let Some(mut modes) = parse_duplex_modes(&output) else {
+    Ok(if output.status.success() {
+        output.stdout
+    } else {
+        Vec::new()
+    })
+}
+
+/// 先检查驱动选项和双面单元，再用相同的介质关键字查询队列和 IPP 设备。
+async fn checked_duplex(
+    name: &str,
+    paper: Option<PaperInfo>,
+    output: &str,
+) -> PrintResult<(Option<Vec<Duplex>>, Option<String>)> {
+    let Some(mut modes) = parse_duplex_modes(output) else {
         return Ok((None, None));
     };
     if modes.is_empty() {
         return Ok((Some(modes), None));
     }
-    let mut paper = paper.map(|p| resolve_paper_for_print(&available_papers(&output), &p));
+    let mut paper = paper.map(|p| resolve_paper_for_print(&available_papers(output), &p));
     if let Some(p) = &mut paper {
         p.id = super::cups_query::media_keyword(p).ok_or(PrintError::DuplexNotSupported)?;
     }
@@ -916,14 +1036,128 @@ mod tests {
     }
 
     #[test]
+    fn color_mode_uses_the_hp_switch_even_with_an_rgb_only_color_model() {
+        use super::{color_option, ColorMode};
+        let officejet =
+            "ColorModel/Color Model: *RGB RGBW\nHPColorMode/Color: colorsmart colorsync *grayscale";
+        let laserjet = "HPColorAsGray/Print Color as Gray: *True False";
+        for (driver, mono, color) in [
+            (officejet, "HPColorMode=grayscale", "HPColorMode=colorsmart"),
+            (laserjet, "HPColorAsGray=True", "HPColorAsGray=False"),
+        ] {
+            assert_eq!(
+                color_option(driver, ColorMode::Monochrome)
+                    .unwrap()
+                    .as_deref(),
+                Some(mono)
+            );
+            assert_eq!(
+                color_option(driver, ColorMode::Color).unwrap().as_deref(),
+                Some(color)
+            );
+            assert_eq!(color_option(driver, ColorMode::Default).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn color_mode_distinguishes_ipp_keywords_from_ppd_choices() {
+        use super::{color_option, ColorMode, PrintError};
+        for (mode, id) in [
+            (ColorMode::Monochrome, "FastGray"),
+            (ColorMode::Monochrome, "DeviceGray"),
+            (ColorMode::Color, "DeviceRGB"),
+            (ColorMode::Color, "DeviceCMYK"),
+        ] {
+            assert_eq!(
+                color_option(&format!("ColorModel: *{id}"), mode).unwrap(),
+                Some(format!("ColorModel={id}"))
+            );
+        }
+        for driver in ["ColorModel: *RGB Black", "print-color-mode: *auto gray"] {
+            assert!(matches!(
+                color_option(driver, ColorMode::Monochrome),
+                Err(PrintError::ColorModeNotSupported)
+            ));
+        }
+        assert_eq!(
+            color_option("print-color-mode: *auto bi-level", ColorMode::Monochrome)
+                .unwrap()
+                .as_deref(),
+            Some("print-color-mode=bi-level")
+        );
+        assert_eq!(
+            color_option("PageSize: *A4", ColorMode::Color).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn color_fallback_requires_a_confirmed_ipp_keyword() {
+        use super::{ipp_color_option, ColorMode, PrintError};
+        let mono = ["bi-level".into(), "monochrome".into()];
+        assert_eq!(
+            ipp_color_option(&mono, ColorMode::Monochrome).unwrap(),
+            "print-color-mode=monochrome"
+        );
+        assert_eq!(
+            ipp_color_option(&["color".into()], ColorMode::Color).unwrap(),
+            "print-color-mode=color"
+        );
+        for modes in [&mono[..], &[], &["auto".into()]] {
+            assert!(matches!(
+                ipp_color_option(modes, ColorMode::Color),
+                Err(PrintError::ColorModeNotSupported)
+            ));
+        }
+    }
+
+    #[test]
+    fn color_mode_respects_driver_choices_and_combines_with_duplex() {
+        use super::{color_option, pdf_args, ColorMode, Duplex, PrintError};
+        let ppd = "ColorModel/颜色: *RGB/彩色 Gray/黑白";
+        assert_eq!(color_option(ppd, ColorMode::Default).unwrap(), None);
+        assert_eq!(
+            color_option(ppd, ColorMode::Color).unwrap().as_deref(),
+            Some("ColorModel=RGB")
+        );
+        let mono = color_option(ppd, ColorMode::Monochrome).unwrap();
+        assert_eq!(
+            pdf_args("2", "media=A4", Duplex::LongEdge, false, mono.as_deref()),
+            [
+                "-n",
+                "2",
+                "-o",
+                "media=A4",
+                "-o",
+                "ipp-attribute-fidelity=true",
+                "-o",
+                "ColorModel=Gray",
+                "-o",
+                "sides=two-sided-long-edge"
+            ]
+        );
+        assert_eq!(color_option("", ColorMode::Monochrome).unwrap(), None);
+        assert_eq!(
+            color_option("print-color-mode: *auto color", ColorMode::Color)
+                .unwrap()
+                .as_deref(),
+            Some("print-color-mode=color")
+        );
+        assert!(matches!(
+            color_option("ColorModel/颜色: *Gray", ColorMode::Color),
+            Err(PrintError::ColorModeNotSupported)
+        ));
+    }
+
+    #[test]
     fn duplex_overrides_queue_defaults_only_when_requested() {
         use super::Duplex;
         assert_eq!(
-            super::pdf_args("2", "media=A4", Duplex::Default, false),
+            super::pdf_args("2", "media=A4", Duplex::Default, false, None),
             ["-n", "2", "-o", "media=A4"]
         );
         assert_eq!(
-            super::pdf_args("2", "media=A4", Duplex::Simplex, false),
+            super::pdf_args("2", "media=A4", Duplex::Simplex, false, None),
             ["-n", "2", "-o", "media=A4", "-o", "sides=one-sided"]
         );
         for (mode, sides) in [
@@ -931,7 +1165,7 @@ mod tests {
             (Duplex::ShortEdge, "sides=two-sided-short-edge"),
         ] {
             assert_eq!(
-                super::pdf_args("2", "media=A4", mode, false),
+                super::pdf_args("2", "media=A4", mode, false, None),
                 [
                     "-n",
                     "2",
@@ -945,7 +1179,7 @@ mod tests {
             );
         }
         assert_eq!(
-            super::pdf_args("1", "media=A4", Duplex::LongEdge, true),
+            super::pdf_args("1", "media=A4", Duplex::LongEdge, true, None),
             [
                 "-n",
                 "1",

@@ -110,14 +110,18 @@ impl Attempt {
     }
     /// 常规回执与详细回执只带可公开的错误码。
     pub(crate) fn error_code(&self) -> Option<&'static str> {
-        (self.event.submission == Submission::Rejected
-            && self
-                .event
-                .observation
-                .reasons
-                .iter()
-                .any(|reason| reason == DUPLEX_NOT_SUPPORTED))
-        .then_some(DUPLEX_NOT_SUPPORTED)
+        if self.event.submission != Submission::Rejected {
+            return None;
+        }
+        self.event
+            .observation
+            .reasons
+            .iter()
+            .find_map(|reason| match reason.as_str() {
+                DUPLEX_NOT_SUPPORTED => Some(DUPLEX_NOT_SUPPORTED),
+                COLOR_MODE_NOT_SUPPORTED => Some(COLOR_MODE_NOT_SUPPORTED),
+                _ => None,
+            })
     }
 
     /// Only allowlisted data crosses the reporting boundary.
@@ -226,6 +230,7 @@ pub(crate) async fn queued(s: &AgentState, j: &QueuedJob) {
 }
 
 pub(crate) const DUPLEX_NOT_SUPPORTED: &str = "DUPLEX_NOT_SUPPORTED";
+pub(crate) const COLOR_MODE_NOT_SUPPORTED: &str = "COLOR_MODE_NOT_SUPPORTED";
 
 /// Preparation failures are definitive, unlike a broken submission pipe.
 pub(crate) fn rejected(s: &AgentState, j: &QueuedJob) {
@@ -329,6 +334,7 @@ pub(crate) async fn submit(
             let reason = match err {
                 PrintError::PaperNotFound(_) => "paper_not_found",
                 PrintError::DuplexNotSupported => DUPLEX_NOT_SUPPORTED,
+                PrintError::ColorModeNotSupported => COLOR_MODE_NOT_SUPPORTED,
                 PrintError::PrinterNotFound(_) => "printer_not_found",
                 _ => "submission_rejected",
             };

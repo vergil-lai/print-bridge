@@ -145,6 +145,14 @@ impl Response {
             u32::try_from((self.integer)(p, 0)).ok()
         }
     }
+    /// 保留 IPP 布尔属性缺失和明确为 false 的区别。
+    fn flag(&self, name: &CStr) -> Option<bool> {
+        unsafe {
+            let attr = (self.find)(self.raw, name.as_ptr(), 0x22);
+            (!attr.is_null()).then(|| (self.boolean)(attr, 0) != 0)
+        }
+    }
+
     /// Copy the bounded values before dropping the owning response.
     fn strings(&self, name: &CStr, tag: i32) -> Vec<String> {
         unsafe {
@@ -217,13 +225,38 @@ fn confirmed_modes(
     (!failed || !modes.is_empty()).then_some(modes)
 }
 
+/// 仅向本机已配置的 CUPS 队列查询，不接受任务指定的设备地址。
+fn queue_uri(queue: &str) -> url::Url {
+    let mut uri = url::Url::parse("ipp://localhost/printers/").unwrap();
+    uri.path_segments_mut().unwrap().pop_if_empty().push(queue);
+    uri
+}
+
+/// 明确的单色设备不能靠队列生成的彩色默认值升级为彩色设备。
+pub(super) fn color_modes(queue: &str) -> Vec<String> {
+    let Ok(response) = Response::fetch(queue_uri(queue).as_str(), false) else {
+        return Vec::new();
+    };
+    let mut modes = response.strings(c"print-color-mode-supported", 0x44);
+    match response.flag(c"color-supported") {
+        Some(false) => {
+            modes.retain(|mode| mode != "color");
+            if modes.is_empty() {
+                modes.push("monochrome".into());
+            }
+        }
+        Some(true) if modes.is_empty() => modes.push("color".into()),
+        _ => {}
+    }
+    modes
+}
+
 /// 只向已安装队列的 IPP 设备查询。自动生成的 PPD 可能额外列出短边。
 pub(super) fn duplex_modes(
     queue: &str,
     paper: Option<&PaperInfo>,
 ) -> PrintResult<Option<Vec<Duplex>>> {
-    let mut uri = url::Url::parse("ipp://localhost/printers/").unwrap();
-    uri.path_segments_mut().unwrap().pop_if_empty().push(queue);
+    let uri = queue_uri(queue);
     let response = match Response::fetch(uri.as_str(), false) {
         Ok(r) => r,
         Err(Probe::Missing) => return Err(PrintError::PrinterNotFound(queue.into())),
@@ -433,21 +466,14 @@ fn interpret(state: u32, reasons: &[String]) -> Probe {
 /// Query the scheduler independently of the optional device link.
 pub(crate) fn queue_snapshot(queue: &str) -> PrinterSnapshot {
     let mut s = crate::devices::snapshot(queue, Source::Cups);
-    let mut uri = url::Url::parse("ipp://localhost/printers/").unwrap();
-    uri.path_segments_mut().unwrap().pop_if_empty().push(queue);
-    let Ok(r) = Response::fetch(uri.as_str(), false) else {
+    let Ok(r) = Response::fetch(queue_uri(queue).as_str(), false) else {
         s.error = Some("queue_unavailable".into());
         return s;
     };
     s.queued_jobs = r.num(c"queued-job-count", 0x21);
     s.state = crate::devices::ipp_state(r.num(c"printer-state", 0x23));
     s.reasons = crate::devices::ipp_reasons(r.strings(c"printer-state-reasons", 0x44));
-    unsafe {
-        let p = (r.find)(r.raw, c"printer-is-accepting-jobs".as_ptr(), 0x22);
-        if !p.is_null() {
-            s.accepting_jobs = Some((r.boolean)(p, 0) != 0);
-        }
-    }
+    s.accepting_jobs = r.flag(c"printer-is-accepting-jobs");
     s
 }
 
@@ -485,6 +511,10 @@ mod tests {
     async fn duplex_ipp_device_overrules_generated_ppd() {
         const CHILD: &str = "PRINTBRIDGE_DUPLEX_IPP_CHILD";
         if std::env::var_os(CHILD).is_some() {
+            assert_eq!(color_modes("Office"), ["monochrome", "color"]);
+            assert_eq!(color_modes("Label"), ["monochrome"]);
+            assert_eq!(color_modes("Photo"), ["color"]);
+            assert!(color_modes("Unknown").is_empty());
             let mut paper = PaperInfo {
                 id: String::new(),
                 name: "A4".into(),
@@ -529,6 +559,18 @@ mod tests {
                     }
                 }
                 let endpoint = format!("ipp://{addr}/ipp/print");
+                let colors: &[(u8, &str, &str)] = if text.contains("/printers/Office") {
+                    &[
+                        (0x44, "print-color-mode-supported", "monochrome"),
+                        (0x44, "", "color"),
+                    ]
+                } else if text.contains("/printers/Label") {
+                    &[(0x22, "color-supported", "\x00")]
+                } else if text.contains("/printers/Photo") {
+                    &[(0x22, "color-supported", "\x01")]
+                } else {
+                    &[]
+                };
                 data.push(1);
                 for (tag, key, value) in [
                     (0x47, "attributes-charset", "utf-8"),
@@ -542,7 +584,10 @@ mod tests {
                     (0x45, "device-uri", endpoint.as_str()),
                     (0x44, "sides-supported", "two-sided-long-edge"),
                     (0x44, "", "two-sided-short-edge"),
-                ] {
+                ]
+                .into_iter()
+                .chain(colors.iter().copied())
+                {
                     if key == "printer-name" {
                         if validate {
                             break;

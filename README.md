@@ -124,6 +124,12 @@ PrintBridge 可以作为工位、门店或仓库终端上的本地代理，定�
 
 桌面端和 Headless 支持[系统作业追踪与只读设备状态查询](./docs/printbridge-technical.md#打印追踪与设备状态)。直连和远程详细回调默认关闭。
 
+## 色彩模式
+
+WebSocket 和远程任务均可在 PDF、图片、Office、`html`、`raw-html` 任务中设置 `color_mode`。省略或传 `"default"` 跟随打印机，`"monochrome"` 请求黑白输出，`"color"` 请求彩色输出。批量打印按每个任务独立设置。JSSDK 使用 `colorMode`。`raw` 不接受该字段。
+
+仅修改当前任务的驱动或 CUPS 选项。macOS 和 Linux 优先使用驱动声明的选项，未列出色彩选项时再查询队列的 IPP 能力。若不支持或无法确认指定模式，任务会在送印前以 `COLOR_MODE_NOT_SUPPORTED` 失败。请检查入队后的任务状态，实际输出取决于驱动与设备。
+
 ## 单双面打印
 
 PDF、图片、Office、`html` 和 `raw-html` 任务都可设置 `duplex`。单次打印和远程轮询都使用这个字段，批量打印时在 `jobs` 的每个任务中分别设置。`raw` 不接受此字段。
@@ -181,7 +187,7 @@ PrintBridge 支持 DOCX、XLSX 和 PPTX 文件。Office 任务必须提供 HTTP(
 
 ## HTML 打印
 
-`html` 使用 HTTP(S) `file_url` 打印网页。`raw-html` 使用非空内联 `html`，不能提供 `file_url`。两种格式都支持 `copies`、`duplex` 和 `paper`。
+`html` 使用 HTTP(S) `file_url` 打印网页。`raw-html` 使用非空内联 `html`，不能提供 `file_url`。两种格式都支持 `copies`、`duplex`、`color_mode` 和 `paper`。
 
 ```json
 {

@@ -831,6 +831,7 @@ mod tests {
                 let options = PrintOptions {
                     alignment_test: false,
                     duplex: Default::default(),
+                    color_mode: Default::default(),
                     render_mode: mode,
                     printer_name: printer.into(),
                     copies: 1,

@@ -22,6 +22,7 @@ pub(super) enum Event {
     MissingPaper(String),
     MissingPrinter(String),
     DuplexNotSupported,
+    ColorModeNotSupported,
     Failed(String),
 }
 
@@ -81,6 +82,9 @@ fn receive_result(
             Event::Submitted(job) if id == Some(job) => return Ok(job),
             Event::MissingPaper(name) if !started => return Err(PrintError::PaperNotFound(name)),
             Event::DuplexNotSupported if !started => return Err(PrintError::DuplexNotSupported),
+            Event::ColorModeNotSupported if !started => {
+                return Err(PrintError::ColorModeNotSupported)
+            }
             Event::MissingPrinter(name) if !started => {
                 return Err(PrintError::PrinterNotFound(name))
             }
@@ -251,6 +255,7 @@ mod tests {
             ],
             vec![Event::Submitting(1), Event::Failed("lost".into())],
             vec![Event::Submitting(1), Event::DuplexNotSupported],
+            vec![Event::Submitting(1), Event::ColorModeNotSupported],
             vec![Event::JobStarted(12), Event::Submitted(12)],
             vec![Event::Submitted(1)],
         ] {
@@ -262,6 +267,10 @@ mod tests {
         assert!(matches!(
             collect(vec![Event::DuplexNotSupported]),
             Err(PrintError::DuplexNotSupported)
+        ));
+        assert!(matches!(
+            collect(vec![Event::ColorModeNotSupported]),
+            Err(PrintError::ColorModeNotSupported)
         ));
         assert!(matches!(
             collect(vec![Event::MissingPaper("A4".into())]),

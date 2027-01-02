@@ -7,6 +7,7 @@ use crate::{
     remote_store::{NewRemoteJob, RemoteReportStatus, RemoteStore},
     task_history::TaskHistoryStore,
 };
+use print_bridge_core::printing::ColorMode;
 use std::{
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
@@ -25,6 +26,9 @@ impl PrintBackend for Fake {
         Ok(vec![])
     }
     fn print_pdf(&self, _: &Path, options: &PrintOptions) -> PrintResult<PrintSubmission> {
+        if options.color_mode == ColorMode::Color {
+            return Err(PrintError::ColorModeNotSupported);
+        }
         assert!(options.duplex.is_double_sided());
         Err(PrintError::DuplexNotSupported)
     }
@@ -102,6 +106,7 @@ fn input(id: &str, printer: &str) -> QueuedJob {
             renderer: None,
             wait_ms: None,
             duplex: None,
+            color_mode: None,
             copies: None,
             paper: None,
         },
@@ -130,7 +135,30 @@ async fn remote(s: &AgentState, id: &str) -> QueuedJob {
 
 #[tokio::test]
 async fn duplex_rejection_survives_queue_and_remote_receipt_recovery() {
-    use crate::protocol::{EffectivePaper, ErrorCode, JobStatus};
+    check_rejection(
+        None,
+        crate::protocol::ErrorCode::DuplexNotSupported,
+        DUPLEX_NOT_SUPPORTED,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn color_rejection_survives_queue_and_remote_receipt_recovery() {
+    check_rejection(
+        Some(ColorMode::Color),
+        crate::protocol::ErrorCode::ColorModeNotSupported,
+        COLOR_MODE_NOT_SUPPORTED,
+    )
+    .await;
+}
+
+async fn check_rejection(
+    color: Option<ColorMode>,
+    expected: crate::protocol::ErrorCode,
+    reason: &str,
+) {
+    use crate::protocol::{EffectivePaper, JobStatus};
     let (s, _) = state(false);
     let mut local = input("local", "A");
     let mut remote_job = remote(&s, "remote").await;
@@ -143,7 +171,11 @@ async fn duplex_rejection_survives_queue_and_remote_receipt_recovery() {
             width_mm: 210.,
             height_mm: 297.,
         });
-        j.job.duplex = Some(print_bridge_core::printing::Duplex::ShortEdge);
+        if color.is_some() {
+            j.job.color_mode = color;
+        } else {
+            j.job.duplex = Some(print_bridge_core::printing::Duplex::ShortEdge);
+        }
     }
     let mut statuses = s.subscribe_status_events();
     process_job(&s, local).await;
@@ -152,7 +184,7 @@ async fn duplex_rejection_survives_queue_and_remote_receipt_recovery() {
         last = next;
     }
     assert_eq!(last.status, JobStatus::Failed);
-    assert_eq!(last.error_code, Some(ErrorCode::DuplexNotSupported));
+    assert_eq!(last.error_code, Some(expected));
 
     process_job(&s, remote_job).await;
     let store = s.remote_store.as_ref().unwrap();
@@ -161,7 +193,7 @@ async fn duplex_rejection_survives_queue_and_remote_receipt_recovery() {
         .iter()
         .find(|e| e.status == RemoteReportStatus::Failed)
         .unwrap();
-    assert_eq!(failed.message.as_deref(), Some(DUPLEX_NOT_SUPPORTED));
+    assert_eq!(failed.message.as_deref(), Some(reason));
     let history = s.task_history.as_ref().unwrap();
     let recovered = RemoteStore::open_in_memory().unwrap();
     history.compensate(&recovered).unwrap();
