@@ -56,6 +56,7 @@ import HeartbeatSettings from '@/components/HeartbeatSettings.vue';
 import PrinterCompatibility from '@/components/PrinterCompatibility.vue';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Select } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { i18n, setI18nLocale } from '@/i18n';
 import type { AgentConfig } from '@/types';
@@ -136,6 +137,85 @@ describe('App integration', () => {
     });
   });
 
+  it('opens settings while all three background reads are pending and retries printers alone', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const saved = structuredClone(config);
+    saved.printing.default_printer = 'A';
+    api.getConfig.mockResolvedValueOnce(saved);
+    api.fetchPrinters.mockReturnValueOnce(new Promise(() => {}));
+    api.fetchPapers.mockReturnValueOnce(new Promise(() => {}));
+    api.getTaskHistory.mockReturnValueOnce(new Promise(() => {}));
+    const app = mountApp(true);
+    try {
+      await flushPromises();
+      expect(app.find('#service-port').exists()).toBe(true);
+      expect(app.text()).not.toContain('正在加载设置');
+      expect(api.fetchPapers).toHaveBeenCalledWith('A');
+      expect(api.getTaskHistory).toHaveBeenCalledWith('latest', 31, true);
+      await vi.advanceTimersByTimeAsync(20000);
+      const panel = app.get('[data-tour="print-settings"]');
+      expect(panel.text()).toContain('刷新打印机失败 · 读取超时');
+      await panel.getComponent(Button).trigger('click');
+      await flushPromises();
+      expect(api.fetchPrinters).toHaveBeenCalledTimes(2);
+      expect(api.fetchPapers).toHaveBeenCalledOnce();
+      expect(api.getTaskHistory).toHaveBeenCalledOnce();
+      expect(api.getConfig).toHaveBeenCalledOnce();
+      expect(panel.text()).not.toContain('刷新打印机失败');
+      expect(panel.text()).toContain('刷新纸张失败 · 读取超时');
+      await app
+        .findAllComponents(Button)
+        .find((b) => b.text() === '重试')!
+        .trigger('click');
+      await flushPromises();
+      expect(api.fetchPapers).toHaveBeenCalledTimes(2);
+      expect(panel.text()).not.toContain('刷新纸张失败');
+    } finally {
+      app.unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers from a backend timeout without starting queries before config is ready', async () => {
+    api.getConfig.mockRejectedValueOnce({ kind: 'runtime', message: 'SETTINGS_TIMEOUT' });
+    const app = mountApp(true);
+    await flushPromises();
+    expect(app.text()).toContain('读取超时');
+    expect(api.fetchPrinters).not.toHaveBeenCalled();
+    expect(api.getTaskHistory).not.toHaveBeenCalled();
+    await app
+      .findAllComponents(Button)
+      .find((b) => b.text() === '重试')!
+      .trigger('click');
+    await flushPromises();
+    expect(app.find('#service-port').exists()).toBe(true);
+    expect(api.fetchPrinters).toHaveBeenCalledOnce();
+    app.unmount();
+  });
+
+  it('keeps the new printer papers when the suggested printer responds late', async () => {
+    api.fetchPrinters.mockResolvedValueOnce([{ name: 'A' }, { name: 'B' }]);
+    let finish!: () => void;
+    api.fetchPapers.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve([]);
+      }),
+    );
+    api.fetchPapers.mockResolvedValueOnce([
+      { id: 'b', name: 'B-label', width_mm: 50, height_mm: 40 },
+    ]);
+    const app = mountApp(true);
+    await flushPromises();
+    expect(api.fetchPapers).toHaveBeenCalledWith('A');
+    const panel = app.get('[data-tour="print-settings"]');
+    panel.getComponent(Select).vm.$emit('update:modelValue', 'B');
+    await flushPromises();
+    finish();
+    await flushPromises();
+    expect(panel.text()).toContain('B-label');
+    app.unmount();
+  });
+
   it('submits the selected test layout once with the current printer and paper', async () => {
     api.fetchPrinters.mockResolvedValue([{ name: '标签打印机', is_default: true }]);
     const app = mountApp(true);
@@ -205,6 +285,7 @@ describe('App integration', () => {
     });
     afterEach(() => {
       app?.unmount();
+      vi.useRealTimers();
       vi.unstubAllGlobals();
       vi.restoreAllMocks();
       localStorage.clear();
@@ -293,6 +374,40 @@ describe('App integration', () => {
       expect(app.get('.pb-nav').element.lastElementChild?.textContent).toContain('关于');
     });
 
+    it('keeps a slow automatic refresh in flight and lets a manual refresh supersede it', async () => {
+      const row = {
+        row_key: 'a',
+        job_id: 'order',
+        source: 'remote',
+        current_status: 'printing',
+        updated_at: '2026-01-01',
+      };
+      api.getTaskHistory.mockResolvedValue([row]);
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+      await start();
+      send({ navigate: 'logs' });
+      await flushPromises();
+      api.getTaskHistory
+        .mockClear()
+        .mockImplementation(
+          () =>
+            new Promise((resolve) =>
+              setTimeout(() => resolve([{ ...row, current_status: 'submitted' }]), 5001),
+            ),
+        );
+      await vi.advanceTimersByTimeAsync(10001);
+      expect(api.getTaskHistory).toHaveBeenCalledOnce();
+      expect(app.find('[data-status="submitted"]').exists()).toBe(true);
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(api.getTaskHistory).toHaveBeenCalledTimes(2);
+      api.getTaskHistory.mockResolvedValueOnce([{ ...row, current_status: 'failed' }]);
+      await app.get('[data-tour="task-history"]').getComponent(Button).trigger('click');
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(api.getTaskHistory).toHaveBeenCalledTimes(3);
+      expect(app.find('[data-status="failed"]').exists()).toBe(true);
+    });
+
     it('refreshes visible keys in place and ignores a late response after scrolling', async () => {
       const row = {
         row_key: 'a',
@@ -315,7 +430,7 @@ describe('App integration', () => {
       api.getTaskHistory.mockResolvedValueOnce([{ ...row, current_status: 'submitted' }]);
       poll();
       await flushPromises();
-      expect(api.getTaskHistory).toHaveBeenLastCalledWith({ rows: ['a'] }, 31);
+      expect(api.getTaskHistory).toHaveBeenLastCalledWith({ rows: ['a'] }, 31, false);
       expect(visible.querySelector('[data-status="submitted"]')).not.toBeNull();
       expect(list.scrollTop).toBe(120);
       api.getTaskHistory.mockResolvedValueOnce([{ ...row, current_status: 'failed' }]);
@@ -328,7 +443,7 @@ describe('App integration', () => {
       api.getTaskHistory.mockResolvedValueOnce([{ ...row, row_key: 'b' }, row]);
       await app.get('.pb-tasks').trigger('scroll');
       await flushPromises();
-      expect(api.getTaskHistory).toHaveBeenLastCalledWith('latest', 31);
+      expect(api.getTaskHistory).toHaveBeenLastCalledWith('latest', 31, false);
       expect(app.get('[data-task-key]').attributes('data-task-key')).toBe('b');
     });
 
@@ -412,6 +527,50 @@ describe('App integration', () => {
       await choice('深色').trigger('click');
       send({ close: 1 });
       resolved(true);
+    });
+
+    it('shows a late recommendation as unsaved until explicitly saved', async () => {
+      let finish!: () => void;
+      api.fetchPrinters.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = () => resolve([{ name: 'A', is_default: true }]);
+        }),
+      );
+      api.saveConfig
+        .mockImplementationOnce(async (value) => value)
+        .mockImplementationOnce(async (value) => value);
+      await start();
+      edit('paper-width', 77);
+      await action('保存').trigger('click');
+      await flushPromises();
+      finish();
+      await flushPromises();
+      expect(api.saveConfig).toHaveBeenCalledOnce();
+      expect(api.saveConfig.mock.calls[0][0].printing.default_printer).toBeNull();
+      expect(app.text()).toContain('推荐打印机 A，保存后才会设为默认打印机');
+      api.getConfig.mockResolvedValueOnce(structuredClone(api.saveConfig.mock.calls[0][0]));
+      await action('保存').trigger('click');
+      await flushPromises();
+      expect(api.saveConfig.mock.calls[1][0].printing.default_printer).toBe('A');
+      expect(app.text()).not.toContain('推荐打印机 A');
+      send({ close: 1 });
+      resolved(true);
+    });
+
+    it('reloads driver papers for the only printer without refreshing other data', async () => {
+      api.fetchPrinters.mockResolvedValue([{ name: 'A', is_default: true }]);
+      api.fetchPapers
+        .mockResolvedValueOnce([{ id: 'old', name: 'Old label', width_mm: 30, height_mm: 40 }])
+        .mockResolvedValueOnce([{ id: 'new', name: 'New label', width_mm: 70, height_mm: 50 }]);
+      await start();
+      expect(app.text()).toContain('Old label');
+      await action('刷新纸张').trigger('click');
+      await flushPromises();
+      expect(app.text()).toContain('New label');
+      expect(app.text()).not.toContain('Old label');
+      expect(api.fetchPapers).toHaveBeenCalledTimes(2);
+      expect(api.fetchPrinters).toHaveBeenCalledOnce();
+      expect(api.getTaskHistory).toHaveBeenCalledOnce();
     });
 
     it('ignores automatic printer selection and reverted edits', async () => {
@@ -937,6 +1096,7 @@ describe('App integration', () => {
     expect(api.getTaskHistory).toHaveBeenLastCalledWith(
       { before: { updated_at: '2026-01-01', job_id: '29', row_key: 'attempt-29' } },
       31,
+      false,
     );
     const refresh = wrapper.get('[data-tour="task-history"]').findAllComponents(Button)[0]!;
     refresh.vm.$emit('click');
@@ -948,6 +1108,7 @@ describe('App integration', () => {
     expect(api.getTaskHistory).toHaveBeenLastCalledWith(
       { before: { updated_at: '2026-01-01', job_id: '59', row_key: 'attempt-59' } },
       31,
+      false,
     );
     await list.trigger('scroll');
     expect(api.getTaskHistory).toHaveBeenCalledTimes(4);

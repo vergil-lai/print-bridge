@@ -153,6 +153,8 @@ export const messages = {
     closeError: '关闭错误提示',
     closeSuccess: '关闭成功提示',
     loadingSettings: '正在加载设置...',
+    readTimeout: '读取超时',
+    retryRead: '重试',
     pf: {
       title: '打印方案',
       create: '新建方案',
@@ -341,6 +343,8 @@ export const messages = {
     printPdfAsImageHint:
       '当打印出现乱码、内容缺失、空白等异常时，可尝试开启。开启后可能增加打印耗时和内存占用。',
     defaultPrinter: '默认打印机',
+    suggestedPrinter: '推荐打印机 {name}，保存后才会设为默认打印机。',
+    refreshPapers: '刷新纸张',
     selectPrinter: '选择打印机',
     systemDefault: '系统默认',
     refresh: '刷新',
@@ -660,6 +664,8 @@ export const messages = {
     closeError: 'Close error message',
     closeSuccess: 'Close success message',
     loadingSettings: 'Loading settings...',
+    readTimeout: 'Request timed out',
+    retryRead: 'Retry',
     pf: {
       title: 'Print profiles',
       create: 'New profile',
@@ -850,6 +856,8 @@ export const messages = {
     printPdfAsImageHint:
       'Try this if text is garbled, content is missing, or pages are blank. Printing may take longer and use more memory.',
     defaultPrinter: 'Default printer',
+    suggestedPrinter: 'Suggested printer: {name}. Save to make it the default.',
+    refreshPapers: 'Refresh papers',
     selectPrinter: 'Select printer',
     systemDefault: 'System default',
     refresh: 'Refresh',

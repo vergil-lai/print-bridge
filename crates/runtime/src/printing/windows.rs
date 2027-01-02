@@ -84,6 +84,18 @@ pub(super) fn duplex_modes(
 
 pub(super) use gdi::check_profile;
 impl PrintBackend for WindowsPrintBackend {
+    /// 将不可中断的驱动调用限制在可终止的查询进程内。
+    fn settings_papers(&self, name: String) -> super::QueueQuery<PrintResult<Vec<PaperInfo>>> {
+        Box::pin(async move {
+            type Reply = (Result<Vec<PaperInfo>, String>, Vec<serde_json::Value>);
+            let (papers, events) = super::isolated_query::<Reply>("--papers-worker", &name)
+                .await
+                .ok_or_else(|| command_error("papers-worker", "no response".into()))?;
+            super::diagnostics::append_worker_events(events);
+            papers.map_err(|message| command_error("papers-worker", message))
+        })
+    }
+
     fn check_profile(&self, options: PrintOptions) -> super::QueueQuery<PrintResult<()>> {
         Box::pin(async move {
             use crate::protocol::ErrorCode;
@@ -963,6 +975,20 @@ mod tests {
             })
             .is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn settings_only_query_queue_names_and_default_flags() {
+        let backend = WindowsPrintBackend {
+            query_fixture: Some(|script| {
+                assert!(!script.contains("Get-PrintConfiguration"));
+                format!("function Get-CimInstance {{ [PSCustomObject]@{{ Name='标签机'; Default=$true }} }}; {script}")
+            }),
+            ..Default::default()
+        };
+        let printers = backend.settings_printers().await.unwrap();
+        assert_eq!(printers[0].name, "标签机");
+        assert!(printers[0].is_default);
     }
 
     #[test]

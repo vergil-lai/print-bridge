@@ -30,6 +30,13 @@ pub fn run_queue_worker_if_requested() {
         name
     };
     let output = match arg {
+        #[cfg(windows)]
+        Some("--papers-worker") => {
+            let papers = windows::WindowsPrintBackend::default()
+                .list_papers(&queue_name(input))
+                .map_err(|error| error.to_string());
+            serde_json::to_vec(&(papers, diagnostics::snapshot()))
+        }
         Some("--queue-status-worker") => serde_json::to_vec(&queue_snapshot(&queue_name(input))),
         #[cfg(unix)]
         Some("--color-worker") => serde_json::to_vec(&cups_query::color_modes(&queue_name(input))),

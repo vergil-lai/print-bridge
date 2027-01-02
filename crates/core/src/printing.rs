@@ -223,6 +223,14 @@ pub trait PrintBackend {
     fn list_queues(&self) -> QueueQuery<PrintResult<Vec<PrinterInfo>>> {
         Box::pin(async { Err(PrintError::UnsupportedPlatform) })
     }
+    /// 设置页只需队列和默认标记，不逐台查询驱动参数。
+    fn settings_printers(&self) -> QueueQuery<PrintResult<Vec<PrinterInfo>>> {
+        self.list_queues()
+    }
+    /// 可取消的纸张查询，避免阻塞桌面运行时。
+    fn settings_papers(&self, _name: String) -> QueueQuery<PrintResult<Vec<PaperInfo>>> {
+        Box::pin(async { Err(PrintError::UnsupportedPlatform) })
+    }
     /// Query the spooler without inferring physical device health.
     fn observe_queue(
         &self,

@@ -71,3 +71,4 @@ features = [
 
 [dev-dependencies]
 lopdf = { version = "0.48", default-features = false }
+tokio = { version = "1", features = ["test-util"] }

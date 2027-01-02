@@ -19,12 +19,39 @@ use std::{
 use tauri::State;
 use tauri_plugin_autostart::ManagerExt;
 
+/// 为桌面读取设置统一的截止时间，取消时释放查询进程，日志不包含配置或队列名。
+async fn settings_read<T, E: std::fmt::Display>(
+    stage: Option<&str>,
+    query: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, CommandError> {
+    use std::time::{Duration, Instant};
+    use tauri_plugin_log::log;
+    let start = Instant::now();
+    if let Some(stage) = stage {
+        log::info!("settings stage={stage} start");
+    }
+    let result = tokio::time::timeout(Duration::from_secs(15), query).await;
+    let elapsed = start.elapsed().as_millis();
+    let status = match &result {
+        Ok(Ok(_)) => "ok",
+        Ok(Err(_)) => "error",
+        Err(_) => "timeout",
+    };
+    if let Some(stage) = stage {
+        log::info!("settings stage={stage} end status={status} elapsed_ms={elapsed}");
+    }
+    let error = |message| CommandError::new(print_bridge_cli::CommandErrorKind::Runtime, message);
+    result
+        .map_err(|_| error("SETTINGS_TIMEOUT".to_string()))?
+        .map_err(|e| error(e.to_string()))
+}
+
 /// 返回当前 Agent 配置给 Tauri 前端。
 #[tauri::command]
 pub async fn get_config(
     service: State<'_, Arc<CommandService>>,
 ) -> Result<AgentConfig, CommandError> {
-    match service.execute(Command::GetConfig).await? {
+    match settings_read(Some("config"), service.execute(Command::GetConfig)).await? {
         CommandResult::Config(config) => Ok(*config),
         _ => unreachable!("GetConfig returned an unexpected result"),
     }
@@ -395,11 +422,35 @@ pub async fn get_task_history(
     state: State<'_, AgentState>,
     query: TaskHistoryQuery,
     limit: u32,
+    startup: Option<bool>,
 ) -> Result<Vec<TaskHistoryRow>, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || get_task_history_for_state(&state, &query, limit))
+    // 仅记录首次读取，避免日志页每五秒轮询刷屏。
+    read_history(
+        startup.unwrap_or(false).then_some("task_history"),
+        move || get_task_history_for_state(&state, &query, limit),
+    )
+    .await
+}
+
+/// 在线程中执行 SQLite 查询，等待时间也计入截止时间。
+async fn read_history<T: Send + 'static>(
+    stage: Option<&str>,
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    static HISTORY_READ: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    settings_read(stage, async move {
+        let permit = HISTORY_READ.acquire().await.map_err(|e| e.to_string())?;
+        tauri::async_runtime::spawn_blocking(move || {
+            // 请求超时不会停止已开始的 SQLite 调用，许可必须由实际读取线程持有。
+            let _permit = permit;
+            read()
+        })
         .await
         .map_err(|error| error.to_string())?
+    })
+    .await
+    .map_err(|error| error.message)
 }
 
 /// 返回指定任务的历史状态事件给 Tauri 前端。
@@ -410,11 +461,10 @@ pub async fn get_task_history_events(
     state: State<'_, AgentState>,
 ) -> Result<Vec<TaskHistoryEvent>, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    read_history(None, move || {
         get_task_history_events_for_state(&job_id, attempt_id.as_deref(), &state)
     })
     .await
-    .map_err(|error| error.to_string())?
 }
 
 /// 清空本地任务日志和任务历史。
@@ -480,28 +530,40 @@ pub async fn print_test(
 
 /// 返回系统打印机列表。
 #[tauri::command]
-pub async fn list_printers(
-    service: State<'_, Arc<CommandService>>,
-) -> Result<Vec<PrinterInfo>, CommandError> {
-    match service.execute(Command::ListPrinters).await? {
-        CommandResult::Printers(printers) => Ok(printers),
-        _ => unreachable!("ListPrinters returned an unexpected result"),
-    }
+pub async fn list_printers(state: State<'_, AgentState>) -> Result<Vec<PrinterInfo>, CommandError> {
+    settings_read(Some("printers"), state.printing.settings_printers()).await
 }
 
 /// 返回指定打印机支持的纸张。
 #[tauri::command]
 pub async fn list_papers(
     printer_name: String,
-    service: State<'_, Arc<CommandService>>,
+    state: State<'_, AgentState>,
 ) -> Result<Vec<PaperInfo>, CommandError> {
-    match service
-        .execute(Command::ListPapers { printer_name })
-        .await?
-    {
-        CommandResult::Papers(papers) => Ok(papers),
-        _ => unreachable!("ListPapers returned an unexpected result"),
-    }
+    read_papers(
+        &printer_name,
+        state.printing.settings_papers(printer_name.clone()),
+    )
+    .await
+}
+
+/// 纸张读取可能在子进程返回任何数据之前超时。
+async fn read_papers(
+    printer_name: &str,
+    query: crate::printing::QueueQuery<crate::printing::PrintResult<Vec<PaperInfo>>>,
+) -> Result<Vec<PaperInfo>, CommandError> {
+    use crate::printing::diagnostics::record_query;
+    let operation = uuid::Uuid::now_v7().to_string();
+    let start = tokio::time::Instant::now();
+    record_query(&operation, printer_name, "query_started", 0);
+    let result = settings_read(Some("papers"), query).await;
+    let stage = match &result {
+        Ok(_) => "query_completed",
+        Err(error) if error.message == "SETTINGS_TIMEOUT" => "query_timeout",
+        Err(_) => "query_failed",
+    };
+    record_query(&operation, printer_name, stage, start.elapsed().as_millis());
+    result
 }
 
 #[cfg(test)]
@@ -530,6 +592,83 @@ mod tests {
         fs,
         sync::{Arc, Mutex},
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn settings_timeout_drops_the_query_and_allows_retry() {
+        let (sender, mut receiver) = tokio::sync::oneshot::channel::<()>();
+        let query = async move {
+            let _sender = sender;
+            std::future::pending::<Result<(), String>>().await
+        };
+        let error = super::settings_read(Some("printers"), query)
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, "SETTINGS_TIMEOUT");
+        assert_eq!(
+            receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            super::settings_read(Some("printers"), async { Ok::<_, String>(1) })
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn history_timeout_holds_the_slot_until_the_blocking_read_exits() {
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let first = tokio::spawn(super::read_history(None, move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(())
+        }));
+        running.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(16)).await;
+        assert_eq!(first.await.unwrap().unwrap_err(), "SETTINGS_TIMEOUT");
+        let retry = tokio::spawn(super::read_history(None, || Ok(42)));
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(16)).await;
+        assert_eq!(retry.await.unwrap().unwrap_err(), "SETTINGS_TIMEOUT");
+        tokio::time::resume();
+        release.send(()).unwrap();
+        assert_eq!(super::read_history(None, || Ok(42)).await.unwrap(), 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paper_diagnostics_survive_an_unresponsive_or_failed_worker() {
+        let printer = uuid::Uuid::now_v7().to_string();
+        let timeout = super::read_papers(&printer, Box::pin(std::future::pending()))
+            .await
+            .unwrap_err();
+        assert_eq!(timeout.message, "SETTINGS_TIMEOUT");
+        let failed = Box::pin(async { Err(crate::printing::PrintError::UnsupportedPlatform) });
+        super::read_papers(&printer, failed).await.unwrap_err();
+        let events: Vec<_> = crate::printing::diagnostics::snapshot()
+            .into_iter()
+            .filter(|event| event["printer"] == printer)
+            .collect();
+        let stages: Vec<_> = events
+            .iter()
+            .map(|e| e["stage"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                "query_started",
+                "query_timeout",
+                "query_started",
+                "query_failed"
+            ]
+        );
+        assert_eq!(events[0]["operation"], events[1]["operation"]);
+        assert_eq!(events[2]["operation"], events[3]["operation"]);
+        assert_ne!(events[0]["operation"], events[2]["operation"]);
+        assert!(events[1]["details"]["elapsed_ms"].as_u64().unwrap() >= 15000);
+    }
 
     struct RecordingDoctorExecutor {
         calls: Arc<Mutex<Vec<Command>>>,

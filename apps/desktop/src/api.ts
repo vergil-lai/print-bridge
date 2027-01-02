@@ -121,8 +121,12 @@ export function getLogs(): Promise<TaskLogEntry[]> {
 }
 
 /** 读取最近任务历史。 */
-export function getTaskHistory(query: TaskHistoryQuery, limit: number): Promise<TaskHistoryJob[]> {
-  return invoke<TaskHistoryJob[]>('get_task_history', { query, limit });
+export function getTaskHistory(
+  query: TaskHistoryQuery,
+  limit: number,
+  startup = false,
+): Promise<TaskHistoryJob[]> {
+  return invoke<TaskHistoryJob[]>('get_task_history', { query, limit, startup });
 }
 
 /** 读取指定任务的历史事件。 */
@@ -138,7 +142,7 @@ export function clearTaskHistory(): Promise<void> {
   return invoke<void>('clear_task_history');
 }
 
-/** 通过共享命令服务读取打印机列表。 */
+/** 读取设置页所需的打印机队列和默认标记。 */
 export function fetchPrinters(): Promise<PrinterInfo[]> {
   return invoke<PrinterInfo[]>('list_printers');
 }

@@ -1,7 +1,11 @@
 use super::PrintBackend;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{collections::VecDeque, path::Path, sync::Mutex};
+use std::{
+    collections::{HashSet, VecDeque},
+    path::Path,
+    sync::Mutex,
+};
 
 const CAPACITY: usize = 2000;
 static EVENTS: Mutex<VecDeque<Value>> = Mutex::new(VecDeque::new());
@@ -9,13 +13,7 @@ static EVENTS: Mutex<VecDeque<Value>> = Mutex::new(VecDeque::new());
 /// 保留最近的结构化打印诊断；不记录文档地址、内容或认证配置。
 #[cfg(any(test, target_os = "windows"))]
 pub(super) fn record(operation: &str, printer: &str, stage: &str, details: Value) {
-    let entry = json!({
-        "time": super::submitted_at_rfc3339(),
-        "operation": operation,
-        "printer": printer,
-        "stage": stage,
-        "details": details,
-    });
+    let entry = event(operation, printer, stage, details);
     log::info!(target: "print_bridge::paper_diagnostics", "{entry}");
     push(
         &mut EVENTS.lock().unwrap_or_else(|error| error.into_inner()),
@@ -23,8 +21,32 @@ pub(super) fn record(operation: &str, printer: &str, stage: &str, details: Value
     );
 }
 
+/// 查询阶段保留在本地报告中，不把队列名写入启动日志。
+pub fn record_query(operation: &str, printer: &str, stage: &str, elapsed_ms: u128) {
+    let entry = event(
+        operation,
+        printer,
+        stage,
+        json!({ "elapsed_ms": elapsed_ms }),
+    );
+    push(
+        &mut EVENTS.lock().unwrap_or_else(|error| error.into_inner()),
+        entry,
+    );
+}
+
+/// 主进程和驱动进程共用报告中的事件格式。
+fn event(operation: &str, printer: &str, stage: &str, details: Value) -> Value {
+    json!({
+        "time": super::submitted_at_rfc3339(),
+        "operation": operation,
+        "printer": printer,
+        "stage": stage,
+        "details": details,
+    })
+}
+
 /// 按容量丢弃最早的诊断事件。
-#[cfg(any(test, target_os = "windows"))]
 fn push(events: &mut VecDeque<Value>, entry: Value) {
     events.push_back(entry);
     while events.len() > CAPACITY {
@@ -33,13 +55,22 @@ fn push(events: &mut VecDeque<Value>, entry: Value) {
 }
 
 /// 返回当前进程中保留的诊断快照。
-fn snapshot() -> Vec<Value> {
+pub fn snapshot() -> Vec<Value> {
     EVENTS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .iter()
         .cloned()
         .collect()
+}
+
+/// 将隔离进程中的驱动探测事件保留在桌面端的诊断报告中。
+#[cfg(windows)]
+pub(super) fn append_worker_events(entries: Vec<Value>) {
+    let mut events = EVENTS.lock().unwrap_or_else(|error| error.into_inner());
+    for entry in entries {
+        push(&mut events, entry);
+    }
 }
 
 /// 把平台探测结果转换为可序列化的成功或失败记录。
@@ -54,10 +85,31 @@ fn outcome<T: Serialize, E: std::fmt::Display>(result: Result<T, E>) -> Value {
 pub fn collect_report(backend: &dyn PrintBackend) -> Value {
     // 先保存现场，避免重新探测的事件淘汰导致失败的原始记录。
     let recent_events = snapshot();
+    // 报告中的同步探测无法中断，等设置页成功刷新后再访问曾经卡住的驱动。
+    let mut timed_out = HashSet::new();
+    for event in &recent_events {
+        let Some(printer) = event["printer"].as_str() else {
+            continue;
+        };
+        match event["stage"].as_str() {
+            Some("query_timeout") => {
+                timed_out.insert(printer);
+            }
+            Some("query_completed") => {
+                timed_out.remove(printer);
+            }
+            _ => {}
+        }
+    }
     let printers = backend.list_printers();
     let papers = printers.as_ref().map(|printers| {
         printers.iter().map(|printer| {
-            json!({ "printer": printer.name, "papers": outcome(backend.list_papers(&printer.name)) })
+            let papers = if timed_out.contains(printer.name.as_str()) {
+                json!({ "ok": false, "error": "Previous paper query timed out; skipped driver probe" })
+            } else {
+                outcome(backend.list_papers(&printer.name))
+            };
+            json!({ "printer": printer.name, "papers": papers })
         }).collect::<Vec<_>>()
     }).unwrap_or_default();
     #[cfg(target_os = "windows")]
@@ -162,6 +214,38 @@ mod tests {
         assert_eq!(report["paper_probes"], json!([]));
         assert!(report.get("app_version").is_some());
         assert!(report.get("config").is_none());
+    }
+
+    #[test]
+    fn exported_report_keeps_timeout_and_skips_that_driver_until_refresh_succeeds() {
+        let operation = uuid::Uuid::now_v7().to_string();
+        record_query(&operation, "broken", "query_started", 0);
+        record_query(&operation, "broken", "query_timeout", 15000);
+        let backend = FailingBackend {
+            discovery_failure: false,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timeout.json");
+        export_report(&path, &backend).unwrap();
+        let report: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(report["recent_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["operation"] == operation
+                && event["stage"] == "query_timeout"
+                && event["details"]["elapsed_ms"] == 15000));
+        assert!(report["paper_probes"][0]["papers"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("timed out"));
+        assert_eq!(report["paper_probes"][1]["papers"]["ok"], true);
+        record_query("retry", "broken", "query_completed", 10);
+        let retry = collect_report(&backend);
+        assert!(retry["paper_probes"][0]["papers"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("70 x 45 mm"));
     }
 
     #[test]

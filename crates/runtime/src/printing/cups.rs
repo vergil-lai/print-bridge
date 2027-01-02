@@ -59,6 +59,32 @@ impl CupsPrintBackend {
 }
 
 impl PrintBackend for CupsPrintBackend {
+    /// 包含发现的目标，并保留系统默认打印机。
+    fn settings_printers(&self) -> super::QueueQuery<PrintResult<Vec<PrinterInfo>>> {
+        Box::pin(async {
+            let (names, default) = tokio::join!(heartbeat_lpstat("-e"), heartbeat_lpstat("-d"));
+            Ok(parse_lpstat_destinations(
+                &names?,
+                default
+                    .ok()
+                    .and_then(|v| parse_default_destination(&v))
+                    .as_deref(),
+                &HashMap::new(),
+            ))
+        })
+    }
+
+    /// 超时取消时由 Tokio 终止 lpstat 或 lpoptions。
+    fn settings_papers(&self, name: String) -> super::QueueQuery<PrintResult<Vec<PaperInfo>>> {
+        Box::pin(async move {
+            let options = query_options(&name).await?;
+            if !options.status.success() {
+                return Err(PrintError::PrinterNotFound(name));
+            }
+            Ok(available_papers(&String::from_utf8_lossy(&options.stdout)))
+        })
+    }
+
     /// lpstat -e 与设置页一致，也包含已发现但没有固定端口的目标。
     fn profile_queues(&self) -> super::QueueQuery<PrintResult<Vec<PrinterInfo>>> {
         Box::pin(async {
@@ -920,26 +946,32 @@ async fn checked_media(options: &PrintOptions) -> PrintResult<(String, Option<St
 
 /// 纸张、单双面和色彩复用同一次 lpoptions 查询。
 async fn driver_options(name: &str) -> PrintResult<Vec<u8>> {
-    let names = heartbeat_lpstat("-e")
-        .await
-        .map_err(|_| PrintError::DuplexNotSupported)?;
+    let output = query_options(name).await.map_err(|error| match error {
+        PrintError::PrinterNotFound(_) => error,
+        _ => PrintError::DuplexNotSupported,
+    })?;
+    Ok(if output.status.success() {
+        output.stdout
+    } else {
+        Vec::new()
+    })
+}
+
+/// 先验证队列名，再读取驱动选项。
+async fn query_options(name: &str) -> PrintResult<std::process::Output> {
+    let names = heartbeat_lpstat("-e").await?;
     if !names
         .lines()
         .any(|line| !line.trim().is_empty() && line.trim() == name)
     {
         return Err(PrintError::PrinterNotFound(name.to_owned()));
     }
-    let output = tokio::process::Command::new("lpoptions")
+    tokio::process::Command::new("lpoptions")
         .args(["-p", name, "-l"])
         .kill_on_drop(true)
         .output()
         .await
-        .map_err(|_| PrintError::DuplexNotSupported)?;
-    Ok(if output.status.success() {
-        output.stdout
-    } else {
-        Vec::new()
-    })
+        .map_err(|e| command_error("lpoptions", e.to_string()))
 }
 
 /// 先检查驱动选项和双面单元，再用相同的介质关键字查询队列和 IPP 设备。

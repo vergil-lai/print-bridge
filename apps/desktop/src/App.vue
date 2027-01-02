@@ -173,7 +173,6 @@ function snapshot(value: AgentConfig): AgentConfig {
 }
 
 function loadSnapshot(value: AgentConfig) {
-  suggestedPrinter = null;
   baseline = normalizeConfig(snapshot(value));
   config.value = snapshot(baseline);
 }
@@ -215,7 +214,6 @@ const selectedTaskEvents = ref<TaskHistoryEvent[]>([]);
 const { themeMode } = useAppearance();
 const deviceStatus = ref<InstanceType<typeof DeviceStatus>>();
 const doctor = ref<InstanceType<typeof StatusDoctorSheet>>();
-let suggestedPrinter: string | null = null;
 const originDraft = ref('');
 const originErrorMessage = ref('');
 const ipDraft = ref('');
@@ -226,6 +224,9 @@ const loadingConfig = ref(true);
 const loadingPrinters = ref(false);
 const loadingPapers = ref(false);
 const loadingTaskHistory = ref(false);
+const printerError = ref('');
+const paperError = ref('');
+const historyError = ref('');
 const loadingTaskEvents = ref(false);
 const taskError = ref('');
 const clearingTaskHistory = ref(false);
@@ -281,6 +282,7 @@ const updateProgress = ref<UpdateProgress>({
   contentLength: null,
 });
 let taskHistoryRequestId = 0;
+let pollingHistory = false;
 let taskEventsRequestId = 0;
 
 const { t } = useI18n();
@@ -349,20 +351,30 @@ const updateButtonLabel = computed(() => {
 
   return t('downloadAndInstall');
 });
-/** 当前配置是否足够提交测试打印。 */
-const canTestPrint = computed(
-  () =>
-    Boolean(config.value?.printing.default_printer) &&
-    Boolean(config.value?.printing.default_paper),
+/** 推荐值只用于预览，后台枚举不能修改用户正在编辑的配置。 */
+const suggestedPrinter = computed(() =>
+  config.value?.printing.default_printer
+    ? ''
+    : (printers.value.find((printer) => printer.is_default)?.name ?? printers.value[0]?.name ?? ''),
 );
 /** 默认打印机选择项的双向计算值。 */
 const selectedPrinter = computed({
-  get: () => config.value?.printing.default_printer ?? '',
+  get: () => config.value?.printing.default_printer || suggestedPrinter.value,
   set: (value: string) => {
     if (!config.value) return;
     config.value.printing.default_printer = value || null;
   },
 });
+const canTestPrint = computed(() =>
+  Boolean(selectedPrinter.value && config.value?.printing.default_paper),
+);
+
+/** 测试打印和保存只使用点击时可见的打印机。 */
+function printDraft(value: AgentConfig) {
+  const draft = snapshot(value);
+  draft.printing.default_printer = selectedPrinter.value || null;
+  return draft;
+}
 
 /** 纸张预设或自定义纸张选择项的双向计算值。 */
 const selectedPaper = computed({
@@ -392,7 +404,7 @@ const currentLanguage = computed(() => config.value?.app.language ?? DEFAULT_APP
 
 watch(activeTab, (tab, _, onCleanup) => {
   if (tab !== 'logs') return;
-  if (!loadingConfig.value) void refreshTaskHistory();
+  if (!loadingConfig.value && !loadingTaskHistory.value) void refreshTaskHistory();
   const timer = window.setInterval(() => {
     if (
       !loadingTaskHistory.value &&
@@ -405,6 +417,7 @@ watch(activeTab, (tab, _, onCleanup) => {
   onCleanup(() => window.clearInterval(timer));
 });
 watch(currentLanguage, (language) => setI18nLocale(language), { immediate: true });
+watch(selectedPrinter, refreshPapers);
 
 /** 确保加载后的配置始终有可用的默认纸张对象。 */
 function normalizeConfig(value: AgentConfig): AgentConfig {
@@ -677,20 +690,43 @@ async function generateRemoteDeviceId(): Promise<void> {
   }
 }
 
-/** 加载配置、打印机、纸张和任务历史，初始化页面状态。 */
+/** 后端在 15 秒取消查询，额外留 2 秒给 IPC 返回结果。 */
+async function readSettings<T>(request: Promise<T>): Promise<T> {
+  let timer: number | undefined;
+  try {
+    return await Promise.race([
+      request,
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => reject(new Error('SETTINGS_TIMEOUT')), 17000);
+      }),
+    ]);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function readError(error: unknown, label: string): string {
+  const message = error && typeof error === 'object' && 'message' in error ? error.message : error;
+  if (message === 'SETTINGS_TIMEOUT') return `${label} · ${t('readTimeout')}`;
+  return typeof message === 'string' && message ? `${label} · ${message}` : label;
+}
+
+/** 只有配置决定页面是否可用，纸张由所选打印机驱动。 */
 async function loadConfig(): Promise<void> {
   loadingConfig.value = true;
   errorMessage.value = '';
 
   try {
-    loadSnapshot(await getConfig());
+    loadSnapshot(await readSettings(getConfig()));
     activePort.value ??= baseline.service.port;
-    await Promise.all([refreshPrinters(), refreshTaskHistory()]);
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : t('loadConfigFailed');
+    errorMessage.value = readError(error, t('loadConfigFailed'));
+    return;
   } finally {
     loadingConfig.value = false;
   }
+  void refreshPrinters();
+  void refreshTaskHistory('startup');
 }
 
 /** 从 Tauri 读取当前桌面应用版本。 */
@@ -723,55 +759,39 @@ async function persistProfiles(profiles: PrintProfile[]) {
   }
 }
 
-/** 刷新打印机列表，并在未配置时选择合适的默认打印机。 */
+/** 刷新打印机列表，保留已有选择。 */
 async function refreshPrinters(): Promise<void> {
-  if (!config.value) return;
+  if (!config.value || loadingPrinters.value) return;
   loadingPrinters.value = true;
-  errorMessage.value = '';
+  printerError.value = '';
 
   try {
-    printers.value = await fetchPrinters();
-    if (!config.value.printing.default_printer) {
-      suggestedPrinter =
-        printers.value.find((printer) => printer.is_default)?.name ??
-        printers.value[0]?.name ??
-        null;
-      config.value.printing.default_printer = suggestedPrinter;
-    }
-    await refreshPapers();
+    printers.value = await readSettings(fetchPrinters());
   } catch (error) {
-    printers.value = [];
-    papers.value = [];
-    errorMessage.value = error instanceof Error ? error.message : t('refreshPrintersFailed');
+    printerError.value = readError(error, t('refreshPrintersFailed'));
   } finally {
     loadingPrinters.value = false;
   }
 }
 
-/** 刷新当前选中打印机的纸张选项。 */
+let paperRequestId = 0;
+/** 切换打印机时丢弃旧请求的结果，包含错误和加载状态。 */
 async function refreshPapers(): Promise<void> {
-  if (!config.value?.printing.default_printer) {
-    papers.value = [];
-    return;
-  }
-
-  loadingPapers.value = true;
-  errorMessage.value = '';
+  const requestId = ++paperRequestId;
+  const name = selectedPrinter.value;
+  papers.value = [];
+  paperError.value = '';
+  loadingPapers.value = Boolean(name);
+  if (!name) return;
 
   try {
-    papers.value = await fetchPapers(config.value.printing.default_printer);
+    const rows = await readSettings(fetchPapers(name));
+    if (requestId === paperRequestId) papers.value = rows;
   } catch (error) {
-    papers.value = [];
-    errorMessage.value = error instanceof Error ? error.message : t('refreshPapersFailed');
+    if (requestId === paperRequestId) paperError.value = readError(error, t('refreshPapersFailed'));
   } finally {
-    loadingPapers.value = false;
+    if (requestId === paperRequestId) loadingPapers.value = false;
   }
-}
-
-/** 应用打印机选择，并重新加载对应纸张列表。 */
-async function handlePrinterChange(value: string): Promise<void> {
-  selectedPrinter.value = value;
-  await refreshPapers();
 }
 
 /** 通过 Tauri 保存当前设置；端口变化时重启应用让新监听端口生效。 */
@@ -783,7 +803,7 @@ async function persistConfig(): Promise<'saved' | 'restarting' | 'failed'> {
 
   try {
     const original = baseline;
-    const submitted = snapshot(config.value);
+    const submitted = printDraft(config.value);
     const current = await getConfig();
     const draft = mergeDraft(submitted, original, current);
     const savedPort = draft.service.port;
@@ -821,12 +841,13 @@ async function persistConfig(): Promise<'saved' | 'restarting' | 'failed'> {
         await testRemoteConnection(draft);
     }
     const saved = await saveConfig(draft, current);
-    if (JSON.stringify(config.value) === JSON.stringify(submitted)) {
+    const latest = printDraft(config.value);
+    if (JSON.stringify(latest) === JSON.stringify(submitted)) {
       loadSnapshot(saved);
     } else {
       baseline = normalizeConfig(saved);
       for (const key of Object.keys(submitted) as (keyof AgentConfig)[]) {
-        if (JSON.stringify(config.value[key]) === JSON.stringify(submitted[key])) {
+        if (JSON.stringify(latest[key]) === JSON.stringify(submitted[key])) {
           Object.assign(config.value, { [key]: snapshot(baseline)[key] });
         } else if (JSON.stringify(draft[key]) !== JSON.stringify(submitted[key])) {
           Object.assign(baseline, { [key]: original[key] });
@@ -880,7 +901,7 @@ async function handleTestPrint(continuous: boolean): Promise<void> {
   successMessage.value = '';
 
   try {
-    await printTestPage(config.value, continuous);
+    await printTestPage(printDraft(config.value), continuous);
     successMessage.value = t('testPrintSubmitted');
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : t('testPrintFailed');
@@ -957,7 +978,10 @@ function mergeTaskPage(rows: TaskHistoryJob[], append: boolean) {
     : null;
 }
 
-async function refreshTaskHistory(mode: 'refresh' | 'auto' | 'more' = 'refresh'): Promise<void> {
+async function refreshTaskHistory(
+  mode: 'startup' | 'refresh' | 'auto' | 'more' = 'refresh',
+): Promise<void> {
+  if (mode === 'auto' && (pollingHistory || loadingTaskHistory.value)) return;
   const list = taskList.value;
   const scrollTop = list?.scrollTop ?? 0;
   const visible = mode === 'auto' && list && scrollTop > 0 ? visibleTasks(list) : null;
@@ -966,11 +990,13 @@ async function refreshTaskHistory(mode: 'refresh' | 'auto' | 'more' = 'refresh')
   if (visible) query = { rows: [...visible.keys()] };
   confirmingClearTaskHistory.value = false;
   const requestId = ++taskHistoryRequestId;
+  if (mode === 'auto') pollingHistory = true;
   loadingTaskHistory.value = mode !== 'auto';
 
   try {
-    const rows = await getTaskHistory(query, TASK_PAGE_SIZE + 1);
+    const rows = await readSettings(getTaskHistory(query, TASK_PAGE_SIZE + 1, mode === 'startup'));
     if (requestId !== taskHistoryRequestId) return;
+    historyError.value = '';
     if (mode === 'auto' && (list !== taskList.value || list?.scrollTop !== scrollTop)) return;
 
     if (visible) {
@@ -996,8 +1022,9 @@ async function refreshTaskHistory(mode: 'refresh' | 'auto' | 'more' = 'refresh')
     }
   } catch (error) {
     if (requestId !== taskHistoryRequestId) return;
-    errorMessage.value = error instanceof Error ? error.message : t('taskHistoryLoadFailed');
+    historyError.value = readError(error, t('taskHistoryLoadFailed'));
   } finally {
+    if (mode === 'auto') pollingHistory = false;
     if (requestId === taskHistoryRequestId) {
       loadingTaskHistory.value = false;
     }
@@ -1489,10 +1516,8 @@ const closing = ref(false);
 type WindowAction = { navigate: 'settings' | 'logs' } | { close: number };
 
 function hasConfigDraft() {
-  if (!config.value) return false;
-  const draft = snapshot(config.value);
-  if (!baseline.printing.default_printer && draft.printing.default_printer === suggestedPrinter)
-    draft.printing.default_printer = null;
+  const draft = config.value;
+  if (!draft) return false;
   return (['printing', 'app', 'service', 'remote'] as const).some(
     (key) => JSON.stringify(draft[key]) !== JSON.stringify(baseline[key]),
   );
@@ -1668,6 +1693,9 @@ onBeforeUnmount(releaseUpdate);
         </CardContent>
       </Card>
 
+      <Button v-else-if="!config" variant="outline" @click="loadConfig">{{
+        t('retryRead')
+      }}</Button>
       <template v-else-if="config">
         <TabsContent v-show="activeTab === 'settings'" force-mount value="settings">
           <Card>
@@ -1684,10 +1712,12 @@ onBeforeUnmount(releaseUpdate);
                     >
                     <Select
                       :model-value="selectedPrinter"
-                      @update:model-value="handlePrinterChange(String($event))"
+                      @update:model-value="selectedPrinter = String($event)"
                     >
                       <SelectTrigger id="default-printer" class="w-full">
-                        <SelectValue :placeholder="t('selectPrinter')" />
+                        <SelectValue
+                          :placeholder="loadingPrinters ? t('loading') : t('selectPrinter')"
+                        />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem
@@ -1722,6 +1752,12 @@ onBeforeUnmount(releaseUpdate);
                     {{ testingPrint ? t('submitting') : t('testPrint') }}
                   </Button>
                 </div>
+                <p v-if="printerError" role="alert" class="text-xs text-destructive">
+                  {{ printerError }}
+                </p>
+                <p v-if="suggestedPrinter" role="status" class="text-xs text-muted-foreground">
+                  {{ t('suggestedPrinter', { name: suggestedPrinter }) }}
+                </p>
 
                 <div
                   class="grid grid-cols-2 items-start gap-4 md:grid-cols-[minmax(0,1.35fr)_minmax(140px,0.45fr)_minmax(140px,0.45fr)]"
@@ -1746,15 +1782,29 @@ onBeforeUnmount(releaseUpdate);
                         </SelectItem>
                       </SelectContent>
                     </Select>
-                    <p class="text-xs text-muted-foreground">
-                      {{
-                        loadingPapers
-                          ? t('loadingPapers')
-                          : papers.length
-                            ? t('paperListReady')
-                            : t('paperListEmpty')
-                      }}
-                    </p>
+                    <div class="flex items-center justify-between gap-2">
+                      <span v-if="paperError" role="alert" class="text-xs text-destructive">{{
+                        paperError
+                      }}</span>
+                      <span v-else class="text-xs text-muted-foreground">
+                        {{
+                          loadingPapers
+                            ? t('loadingPapers')
+                            : papers.length
+                              ? t('paperListReady')
+                              : t('paperListEmpty')
+                        }}
+                      </span>
+                      <Button
+                        v-if="selectedPrinter"
+                        variant="outline"
+                        size="sm"
+                        :disabled="loadingPapers"
+                        @click="refreshPapers"
+                      >
+                        {{ paperError ? t('retryRead') : t('refreshPapers') }}
+                      </Button>
+                    </div>
                   </div>
                   <div class="grid gap-2">
                     <Label for="paper-width">{{ t('widthMm') }}</Label>
@@ -2295,6 +2345,9 @@ onBeforeUnmount(releaseUpdate);
               </div>
             </CardHeader>
             <CardContent class="flex min-h-0 flex-1 flex-col">
+              <p v-if="historyError" role="alert" class="text-sm text-destructive">
+                {{ historyError }}
+              </p>
               <div
                 ref="taskList"
                 class="pb-tasks min-h-0 overflow-auto rounded-md border bg-background"
