@@ -1,6 +1,6 @@
 use crate::{
     config::AgentConfig,
-    document::{detect_format, image_to_pdf, DocumentError, DocumentFormat},
+    document::{detect_format, scaled_image_to_pdf, DocumentError, DocumentFormat},
     download::{download_to_temp, DownloadError},
     html::{HtmlRenderError, HtmlRenderRequest, HtmlSource},
     logs::TaskLogEntry,
@@ -267,6 +267,12 @@ async fn process_job_with_config(
             .await;
         } else {
             let code = match error {
+                ProcessJobError::Print(PrintError::PrinterNotFound(_)) => {
+                    Some(ErrorCode::PrinterNotFound)
+                }
+                ProcessJobError::Print(PrintError::PaperNotFound(_)) => {
+                    Some(ErrorCode::PaperNotFound)
+                }
                 ProcessJobError::Print(PrintError::DuplexNotSupported) => {
                     Some(ErrorCode::DuplexNotSupported)
                 }
@@ -578,7 +584,11 @@ fn resolve_print_options(
         return Err(ProcessJobError::CopiesOutOfRange);
     }
 
+    if let Some(p) = &queued_job.job.resolved_profile {
+        return Ok(crate::profiles::options(p, copies));
+    }
     Ok(PrintOptions {
+        profile: None,
         alignment_test: false,
         duplex: queued_job.job.duplex.unwrap_or_default(),
         color_mode: queued_job.job.color_mode.unwrap_or_default(),
@@ -698,10 +708,14 @@ async fn prepare_printable_pdf(
                 width_mm: paper.width_mm,
                 height_mm: paper.height_mm,
             };
+            let profile = queued_job.job.resolved_profile.as_deref();
+            let scale = profile.map(|p| p.scale).unwrap_or_default();
+            let auto = profile
+                .is_some_and(|p| p.orientation == print_bridge_core::profiles::Orientation::Auto);
             tokio::task::spawn_blocking(move || {
                 let _conversion = guard;
                 let path = input.with_extension("pdf");
-                image_to_pdf(&input, &paper, &path)?;
+                scaled_image_to_pdf(&input, &paper, &path, scale, auto)?;
                 Ok(PreparedPdf {
                     path,
                     office_converter: None,
@@ -911,7 +925,17 @@ async fn record_status(
     }
 
     if let Some(task_history) = &state.task_history {
-        let result = task_history.record_for(
+        let job = &queued_job.job;
+        let profile = job.resolved_profile.as_deref();
+        let snapshot = profile.filter(|_| status == JobStatus::Queued).map(|p| {
+            if job.format == SupportedFormat::Raw {
+                serde_json::json!({"id":p.id,"name":p.name,"printer_name":p.printer_name})
+                    .to_string()
+            } else {
+                serde_json::json!(p).to_string()
+            }
+        });
+        let result = task_history.record_for_profile(
             Some(&queued_job.attempt_id),
             &NewTaskHistoryEvent {
                 job_id: &queued_job.job.job_id,
@@ -924,11 +948,18 @@ async fn record_status(
                 } else {
                     Some(message)
                 },
-                printer_name: metadata.and_then(|value| value.printer_name),
+                printer_name: metadata
+                    .and_then(|value| value.printer_name)
+                    .or_else(|| profile.map(|p| p.printer_name.as_str())),
                 paper_name: metadata.and_then(|value| value.paper_name),
-                copies: metadata.and_then(|value| value.copies),
+                copies: metadata.and_then(|value| value.copies).or_else(|| {
+                    profile
+                        .filter(|_| job.format != SupportedFormat::Raw)
+                        .map(|_| job.copies.unwrap_or(1))
+                }),
                 occurred_at: &occurred_at,
             },
+            snapshot,
         );
         if let Err(error) = result {
             log::error!("failed to record task history event: {error}");
@@ -936,6 +967,8 @@ async fn record_status(
     }
 
     let remote_message = match error_code {
+        Some(ErrorCode::PrinterNotFound) => "PRINTER_NOT_FOUND",
+        Some(ErrorCode::PaperNotFound) => "PAPER_NOT_FOUND",
         Some(ErrorCode::DuplexNotSupported) => crate::tracking::DUPLEX_NOT_SUPPORTED,
         Some(ErrorCode::ColorModeNotSupported) => crate::tracking::COLOR_MODE_NOT_SUPPORTED,
         _ => message,
@@ -2073,6 +2106,57 @@ mod worker_tests {
     }
 
     #[tokio::test]
+    async fn profile_test_uses_unsaved_draft_and_preserves_local_config() {
+        let cfg = config_with_defaults(Some(default_paper()));
+        let backend = MockPrintBackend::default();
+        let calls = backend.calls.clone();
+        let state = AgentState::with_printing(cfg.clone(), Box::new(backend));
+        let draft=serde_json::from_str(r#"{"id":"a","name":"试印","printer_name":"Label","paper":{"width_mm":60,"height_mm":40},"orientation":"portrait","scale":"actual","color_mode":"color"}"#).unwrap();
+        crate::test_print::print_profile(&state, draft)
+            .await
+            .unwrap();
+        assert_eq!(state.config.read().await.printing, cfg.printing);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].options.printer_name, "Label");
+        assert_eq!(calls[0].options.color_mode, ColorMode::Color);
+        assert_eq!(calls[0].options.paper.width_mm, 40.);
+        assert!(!calls[0].path.exists());
+    }
+
+    #[tokio::test]
+    async fn profile_snapshot_reaches_pdf_backend_and_history_after_removal() {
+        use serde_json::json;
+        let mut cfg = config_with_defaults(Some(default_paper()));
+        cfg.printing.profiles=serde_json::from_value(json!([{"id":"label","name":"标签","printer_name":"Label","paper":{"width_mm":60,"height_mm":40},"color_mode":"monochrome","scale":"shrink"}])).unwrap();
+        let backend = MockPrintBackend::default();
+        let calls = backend.calls.clone();
+        let state = AgentState::with_printing(cfg, Box::new(backend))
+            .with_task_history_store(TaskHistoryStore::open_in_memory().unwrap());
+        let mut job = pdf_job();
+        job.profile = Some("Label".into());
+        job.copies = Some(3);
+        crate::profiles::prepare(&state, std::slice::from_mut(&mut job))
+            .await
+            .unwrap();
+        state.config.write().await.printing.profiles.clear();
+        process_job(&state, queued_job(job)).await;
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0].options.printer_name, "Label");
+        assert_eq!(calls[0].options.color_mode, ColorMode::Monochrome);
+        let jobs = state
+            .task_history
+            .as_ref()
+            .unwrap()
+            .recent_jobs(10)
+            .unwrap();
+        assert_eq!(jobs[0].copies, Some(3));
+        let profile = jobs[0].profile.as_ref().unwrap();
+        assert_eq!(profile["scale"], "shrink");
+        assert_eq!(profile["name"], "标签");
+    }
+
+    #[tokio::test]
     async fn process_downloaded_job_keeps_submitted_status_when_tracking_is_unsupported() {
         let pdf_path = temp_path("worker-history-source.tmp");
         let _ = fs::remove_file(&pdf_path);
@@ -2343,7 +2427,7 @@ mod worker_tests {
 
     impl PrintBackend for MockPrintBackend {
         fn list_printers(&self) -> PrintResult<Vec<PrinterInfo>> {
-            Ok(vec![])
+            Ok(vec![PrinterInfo::new("Label".into(), false)])
         }
 
         fn list_papers(&self, _printer_name: &str) -> PrintResult<Vec<PaperInfo>> {
@@ -2434,6 +2518,8 @@ mod worker_tests {
             wait_ms: None,
             duplex: None,
             color_mode: None,
+            profile: None,
+            resolved_profile: None,
             copies: Some(copies),
             paper,
         }
@@ -2463,6 +2549,8 @@ mod worker_tests {
             wait_ms: None,
             duplex: None,
             color_mode: None,
+            profile: None,
+            resolved_profile: None,
             copies: None,
             paper: None,
         }
@@ -2502,6 +2590,7 @@ mod worker_tests {
     fn config_with_defaults(default_paper: Option<EffectivePaper>) -> AgentConfig {
         AgentConfig {
             printing: PrintingConfig {
+                profiles: vec![],
                 track_jobs: true,
                 report_job_status: false,
                 default_printer: Some("Printer A".to_string()),

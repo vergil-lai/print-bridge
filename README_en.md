@@ -124,6 +124,19 @@ This is useful when the business system creates tasks and expects a specific loc
 
 Desktop and Headless support [job tracking and read-only printer status](./docs/printbridge-technical_en.md#job-tracking-and-device-status). Direct probes and detailed remote callbacks are opt-in.
 
+## Print profiles
+
+Create a profile in **Print profiles**, bind the local printer and page settings, then test the draft and save it. IDs accept 1–64 ASCII letters, digits, hyphens or underscores and are matched case-insensitively. Imports merge by ID and keep local bindings by default.
+
+```js
+const profiles = await client.getProfiles();
+await client.print({ profile: 'product-label', type: 'pdf', fileUrl: 'https://example.com/label.pdf' });
+```
+
+Check `pong.capabilities.printProfiles` before using `get_profiles` or sending a job with `profile`. Each batch item can use its own profile. The agent snapshots local settings at admission. File jobs retain the caller's copy count. RAW uses only the printer. An unavailable profile never falls back to another printer.
+
+Remote printing publishes a full `profiles` array with `id`, `name`, `available` and optional `error_code`. An empty list clears the published profiles. An omitted field leaves them unchanged. Startup and change notifications reach the task endpoint even with periodic heartbeats disabled. Only send profile jobs to devices that have confirmed support.
+
 ## Color mode
 
 Set `color_mode` on individual PDF, image, Office, `html` and `raw-html` jobs over WebSocket or remote polling, including each job in a batch. Omit it or use `"default"` to keep the printer setting. Use `"monochrome"` for black and white or `"color"` for color. The JavaScript SDK uses `colorMode`. Raw commands reject this field.

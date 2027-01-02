@@ -116,6 +116,8 @@ pub struct TaskHistoryJob {
     pub finished_at: Option<String>,
     #[serde(default)]
     pub tracking: Option<crate::tracking::JobEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<serde_json::Value>,
 }
 
 /// 任务历史中的单个状态事件。

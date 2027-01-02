@@ -107,6 +107,8 @@ fn input(id: &str, printer: &str) -> QueuedJob {
             wait_ms: None,
             duplex: None,
             color_mode: None,
+            profile: None,
+            resolved_profile: None,
             copies: None,
             paper: None,
         },

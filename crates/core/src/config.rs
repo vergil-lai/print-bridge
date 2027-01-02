@@ -127,6 +127,8 @@ pub struct SecurityConfig {
 /// 打印任务未提供覆盖项时使用的默认打印设置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrintingConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<crate::profiles::PrintProfile>,
     #[serde(default = "default_tracking", skip_serializing_if = "enabled")]
     pub track_jobs: bool,
     #[serde(default, skip_serializing_if = "disabled")]
@@ -354,6 +356,17 @@ impl RemoteConfig {
         Ok(target)
     }
 
+    /// 使用任务接口自己的凭证；旧版匿名设备保持原有身份。
+    pub fn task_profile_target(&self) -> Result<HeartbeatTarget<'_>, &'static str> {
+        Ok(HeartbeatTarget {
+            url: heartbeat_url(nonempty(&self.endpoint_url).ok_or("missing task URL")?)?,
+            token: nonempty(&self.bearer_token),
+            device_id: self.effective_device_id().unwrap_or_default(),
+            device_name: nonempty(&self.device_name),
+            inherited: true,
+        })
+    }
+
     /// Exclude credentials and URL parameters from command output.
     pub fn redacted(mut self) -> Self {
         self.bearer_token = None;
@@ -419,6 +432,7 @@ impl Default for AgentConfig {
                 allowed_ips: default_allowed_ips(),
             },
             printing: PrintingConfig {
+                profiles: vec![],
                 track_jobs: true,
                 report_job_status: false,
                 default_printer: None,
@@ -445,6 +459,9 @@ impl Default for AgentConfig {
 impl AgentConfig {
     /// 保持兼容字段为本机默认值；服务端实际监听地址由 server 模块决定。
     pub fn normalized(mut self) -> Self {
+        for profile in &mut self.printing.profiles {
+            profile.name = profile.name.trim().to_owned();
+        }
         self.remote.device_id = self.remote.effective_device_id().map(str::to_owned);
         let h = &mut self.remote.heartbeat;
         h.endpoint_url = nonempty(&h.endpoint_url).map(str::to_owned);
@@ -465,9 +482,11 @@ impl AgentConfig {
         }
 
         let content = fs::read_to_string(path)?;
-        serde_json::from_str::<Self>(&content)
-            .map(Self::normalized)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        let config = serde_json::from_str::<Self>(&content)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+            .normalized();
+        crate::profiles::validate_profiles(&config.printing.profiles)?;
+        Ok(config)
     }
 
     /// 把规范化后的配置保存到磁盘，必要时创建父目录。
@@ -477,6 +496,7 @@ impl AgentConfig {
         }
 
         let config = self.clone().normalized();
+        crate::profiles::validate_profiles(&config.printing.profiles)?;
         let content =
             serde_json::to_string_pretty(&config).expect("AgentConfig should always serialize");
         fs::write(path, content)

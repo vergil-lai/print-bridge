@@ -91,6 +91,7 @@ fn websocket_pong_contract_stays_stable() {
         time: 42,
         agent_status: "ready".to_string(),
         agent_version: None,
+        capabilities: None,
     };
 
     assert_eq!(
@@ -202,6 +203,8 @@ fn validates_html_field_combinations_and_wait_range() {
         wait_ms: Some(30_000),
         duplex: None,
         color_mode: None,
+        profile: None,
+        resolved_profile: None,
         copies: Some(1),
         paper: None,
     };
@@ -247,6 +250,8 @@ fn html_file_jobs_require_absolute_http_or_https_urls() {
         wait_ms: None,
         duplex: None,
         color_mode: None,
+        profile: None,
+        resolved_profile: None,
         copies: Some(1),
         paper: None,
     };
@@ -285,6 +290,8 @@ fn validates_raw_html_and_non_html_field_combinations() {
         wait_ms: Some(0),
         duplex: None,
         color_mode: None,
+        profile: None,
+        resolved_profile: None,
         copies: Some(1),
         paper: None,
     };
@@ -335,6 +342,8 @@ fn validates_raw_html_and_non_html_field_combinations() {
         wait_ms: None,
         duplex: None,
         color_mode: None,
+        profile: None,
+        resolved_profile: None,
         copies: Some(1),
         paper: None,
     };
@@ -361,6 +370,8 @@ fn validates_raw_html_and_non_html_field_combinations() {
         wait_ms: None,
         duplex: None,
         color_mode: None,
+        profile: None,
+        resolved_profile: None,
         copies: None,
         paper: None,
     };

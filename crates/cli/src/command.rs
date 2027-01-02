@@ -39,10 +39,14 @@ pub enum Command {
         options: ExportConfigOptions,
     },
     PreviewConfigImport {
+        #[serde(default)]
+        replace_profile_bindings: bool,
         path: PathBuf,
         password: String,
     },
     ImportConfig {
+        #[serde(default)]
+        replace_profile_bindings: bool,
         path: PathBuf,
         password: String,
         expected_file_hash: String,

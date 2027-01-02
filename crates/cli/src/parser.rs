@@ -93,6 +93,7 @@ enum ConfigCommand {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ExportField {
+    Profiles,
     ServicePort,
     AllowedOrigins,
     AllowedIps,
@@ -110,6 +111,7 @@ fn export_options(fields: &[ExportField]) -> ExportConfigOptions {
         return ExportConfigOptions::all();
     }
     ExportConfigOptions {
+        profiles: fields.iter().any(|f| matches!(f, ExportField::Profiles)),
         heartbeat: fields.iter().any(|f| matches!(f, ExportField::Heartbeat)),
         heartbeat_token: fields
             .iter()
@@ -725,6 +727,7 @@ async fn config(
             }
             let import_preview = match service
                 .execute(Command::PreviewConfigImport {
+                    replace_profile_bindings: false,
                     path: path.clone(),
                     password: password.clone(),
                 })
@@ -742,6 +745,7 @@ async fn config(
             }
             service
                 .execute(Command::ImportConfig {
+                    replace_profile_bindings: false,
                     path,
                     password,
                     expected_file_hash: import_preview.file_hash,

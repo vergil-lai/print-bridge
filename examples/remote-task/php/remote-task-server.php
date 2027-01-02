@@ -47,18 +47,35 @@ if ($test && $method === 'GET') {
 }
 
 if ($method === 'GET') {
-    send_json(200, [
+    $job = [
         'type' => 'print',
         'request_id' => 'REQ-PHP-IMAGE',
         'job_id' => 'JOB-PHP-IMAGE',
         'format' => $format,
         'file_url' => $fileUrl,
         'copies' => 1,
-    ]);
+    ];
+    $target = getenv('PRINT_PROFILE');
+    if ($target !== false && $target !== '') {
+        if (($_SERVER['HTTP_X_PRINTBRIDGE_DEVICE_ID'] ?? '') !== $device) {
+            send_json(403, ['error' => 'wrong_device']);
+        }
+        foreach (load_state(database(), $device)['profiles'] ?? [] as $profile) {
+            if ($profile['available'] && strcasecmp($profile['id'], $target) === 0) {
+                $job['profile'] = $profile['id'];
+                $job['job_id'] .= '-' . strtolower($target);
+                send_json(200, $job);
+            }
+        }
+        http_response_code(204);
+        exit;
+    }
+    send_json(200, $job);
 }
 
 if ($method === 'POST') {
-    $report = json_decode(file_get_contents('php://input') ?: 'null', true);
+    $body = file_get_contents('php://input') ?: 'null';
+    $report = json_decode($body, true);
     if ($separate || ($report['event'] ?? '') === 'heartbeat') {
         if (($report['event'] ?? '') !== 'heartbeat' || ($report['schema_version'] ?? null) !== 1
             || ($report['device_id'] ?? '') !== $device || ($_SERVER['HTTP_X_PRINTBRIDGE_DEVICE_ID'] ?? '') !== $device
@@ -76,6 +93,24 @@ if ($method === 'POST') {
                     || !is_array($p['queue'] ?? null) || !is_array($p['device'] ?? null)) {
                     send_json(400, ['error' => 'invalid_printer']);
                 }
+            }
+        }
+        if (array_key_exists('profiles', $report)) {
+            if (!is_array(json_decode($body)->profiles)) {
+                send_json(400, ['error' => 'invalid_profiles']);
+            }
+            $ids = [];
+            foreach ($report['profiles'] as $profile) {
+                if (!is_string($profile['id'] ?? null) || !preg_match('/^[A-Za-z0-9_-]{1,64}$/D', $profile['id'])
+                    || isset($ids[strtolower($profile['id'])])
+                    || !is_string($profile['name'] ?? null) || trim($profile['name']) === ''
+                    || !is_bool($profile['available'] ?? null)
+                    || ($profile['available'] ? array_key_exists('error_code', $profile)
+                        : !is_string($profile['error_code'] ?? null) || trim($profile['error_code']) === '')
+                    || array_diff(array_keys($profile), ['id', 'name', 'available', 'error_code'])) {
+                    send_json(400, ['error' => 'invalid_profile']);
+                }
+                $ids[strtolower($profile['id'])] = true;
             }
         }
         if (!$test) {
@@ -143,6 +178,9 @@ function receive(PDO $db, string $device, array $event, int $now): void
     $state['ttl'] = 3 * max(10, min(3600, $event['interval_seconds'])) + 10;
     $state['session'] = $session;
     $state['seq'] = $event['seq'];
+    if (isset($event['profiles'])) {
+        $state['profiles'] = $event['profiles'];
+    }
     if ($event['printers_included']) {
         $seen = [];
         foreach ($event['printers'] as $p) {

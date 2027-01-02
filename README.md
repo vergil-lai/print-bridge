@@ -124,6 +124,19 @@ PrintBridge 可以作为工位、门店或仓库终端上的本地代理，定�
 
 桌面端和 Headless 支持[系统作业追踪与只读设备状态查询](./docs/printbridge-technical.md#打印追踪与设备状态)。直连和远程详细回调默认关闭。
 
+## 打印方案
+
+在「打印方案」中绑定打印机、纸张、方向、色彩、缩放、单双面和 Windows 兼容模式，先打印测试页，再保存。方案标识由 1–64 个英文字母、数字、短横线或下划线组成，本机忽略大小写。导入时按标识更新，默认保留本机绑定。黄色警告表示需要检查设备或调整设置。
+
+```js
+const profiles = await client.getProfiles();
+await client.print({ profile: 'product-label', type: 'pdf', fileUrl: 'https://example.com/label.pdf' });
+```
+
+WebSocket 通过 `pong.capabilities.printProfiles` 声明支持，`get_profiles` 返回 `profiles`。单任务及批量子任务均可传 `profile`。入队时固定本机设置，文件任务可覆盖份数，RAW 仅选机。无法使用方案时请求失败，禁止回退到默认打印机。
+
+开启远程打印后，设备信息携带完整的 `profiles` 摘要，每项含 `id`、`name`、`available` 和可选的 `error_code`。空数组表示清空，缺少字段时保留上一次结果。即使关闭周期心跳，启动和变更时仍向任务接口上报。远程服务应仅对已确认支持的设备下发方案任务。
+
 ## 色彩模式
 
 WebSocket 和远程任务均可在 PDF、图片、Office、`html`、`raw-html` 任务中设置 `color_mode`。省略或传 `"default"` 跟随打印机，`"monochrome"` 请求黑白输出，`"color"` 请求彩色输出。批量打印按每个任务独立设置。JSSDK 使用 `colorMode`。`raw` 不接受该字段。

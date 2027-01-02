@@ -102,6 +102,8 @@ https://raw.githubusercontent.com/vergil-lai/print-bridge-jssdk/main/examples/as
 
 需要修改 Token、文件 URL 或格式时，直接改示例代码里的变量。
 
+可在启动 PHP 前设置 `PRINT_PROFILE=product-label`。只有对应的 `DEVICE_ID` 上报该方案可用时才返回方案任务，否则返回 204。未设置时仍返回原示例任务。正式上报的 `profiles` 全量替换该设备的列表，空数组清空，缺少字段保留原列表。
+
 ## Go
 
 运行：

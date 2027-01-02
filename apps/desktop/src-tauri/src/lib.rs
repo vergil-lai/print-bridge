@@ -151,6 +151,8 @@ pub fn run() {
             commands::get_cli_integration_status,
             commands::install_cli_integration,
             commands::uninstall_cli_integration,
+            commands::inspect_profiles,
+            commands::print_profile_test,
             commands::print_test
         ])
         .build(tauri::generate_context!())

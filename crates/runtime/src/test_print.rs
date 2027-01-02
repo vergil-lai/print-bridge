@@ -43,6 +43,45 @@ pub async fn print_calibration_page_with_config(
     result
 }
 
+/// 测试临时方案与正常任务共用设备检查和打印参数，不修改本机配置。
+pub async fn print_profile(
+    state: &AgentState,
+    profile: print_bridge_core::profiles::PrintProfile,
+) -> Result<(), String> {
+    profile.validate()?;
+    let p = crate::profiles::snapshot(&profile, &state.config.read().await.printing);
+    let code = |e| {
+        serde_json::json!(e)
+            .as_str()
+            .unwrap_or("PRINT_FAILED")
+            .to_owned()
+    };
+    let infos = crate::profiles::inspect(state, std::slice::from_ref(&p))
+        .await
+        .map_err(code)?;
+    if let Some(error) = infos[0].error_code {
+        return Err(code(error));
+    }
+    let path = calibration_temp_path();
+    let result = async {
+        crate::document::calibration_pdf(
+            &p.effective_paper(),
+            &p.printer_name,
+            false,
+            p.duplex.is_double_sided(),
+            &path,
+        )
+        .map_err(|e| e.to_string())?;
+        crate::queue::submit_pdf(state, &path, &crate::profiles::options(&p, 1))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_file(path);
+    result
+}
+
 /// 使用传入的设置快照打印校准页，允许测试尚未保存的渲染选项。
 async fn print_calibration_page_inner(
     state: &AgentState,
@@ -63,6 +102,7 @@ async fn print_calibration_page_inner(
     test_pages_to_pdf(paper, printer_name, continuous, path)?;
 
     let options = PrintOptions {
+        profile: None,
         alignment_test: continuous,
         duplex: Default::default(),
         color_mode: Default::default(),

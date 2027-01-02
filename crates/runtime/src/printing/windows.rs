@@ -82,7 +82,28 @@ pub(super) fn duplex_modes(
     gdi::duplex_modes(&open_printer(name)?, paper)
 }
 
+pub(super) use gdi::check_profile;
 impl PrintBackend for WindowsPrintBackend {
+    fn check_profile(&self, options: PrintOptions) -> super::QueueQuery<PrintResult<()>> {
+        Box::pin(async move {
+            use crate::protocol::ErrorCode;
+            match super::isolated_query::<Result<(), ErrorCode>>("--profile-worker", &options).await
+            {
+                Some(Ok(())) => Ok(()),
+                Some(Err(ErrorCode::PrinterNotFound)) => {
+                    Err(PrintError::PrinterNotFound(options.printer_name))
+                }
+                Some(Err(ErrorCode::PaperNotFound)) => {
+                    Err(PrintError::PaperNotFound(options.paper.name))
+                }
+                Some(Err(ErrorCode::DuplexNotSupported)) => Err(PrintError::DuplexNotSupported),
+                Some(Err(ErrorCode::ColorModeNotSupported)) => {
+                    Err(PrintError::ColorModeNotSupported)
+                }
+                _ => Err(PrintError::UnsupportedPlatform),
+            }
+        })
+    }
     /// 在独立进程中验证驱动配置。
     fn duplex_modes(
         &self,

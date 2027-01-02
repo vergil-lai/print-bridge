@@ -437,6 +437,7 @@ async fn switches_hot_reload_backoff_and_receipts_are_independent() {
     assert_eq!(method, Method::POST);
     assert_eq!(headers["authorization"], "Bearer token-a");
     assert!(!headers.contains_key("x-printbridge-test"));
+    assert!(first.get("profiles").is_none());
     settle().await;
     a.empty();
     c.remote.heartbeat.endpoint_url = Some(format!("{}/monitor", b.url));
@@ -489,8 +490,24 @@ async fn switches_hot_reload_backoff_and_receipts_are_independent() {
         )
         .unwrap();
     s.save_config(c.clone()).await.unwrap();
-    assert_eq!(a.next().await.0, Method::GET);
-    let Request(_, _, h, receipt) = a.next().await;
+    // 开启远程打印后，独立心跳和任务接口各收到一次全量列表。
+    let monitor = b.next().await.3;
+    assert_eq!(monitor["profiles"], json!([]));
+    let mut requests = vec![a.next().await, a.next().await, a.next().await];
+    assert_eq!(requests.iter().filter(|r| r.0 == Method::GET).count(), 1);
+    let task = &requests
+        .iter()
+        .find(|r| r.3["profiles"] == json!([]))
+        .unwrap()
+        .3;
+    assert_eq!(task["session_id"], monitor["session_id"]);
+    assert_ne!(task["seq"], monitor["seq"]);
+    let Request(_, _, h, receipt) = requests.swap_remove(
+        requests
+            .iter()
+            .position(|r| r.3["event"] == "status")
+            .unwrap(),
+    );
     assert_eq!(h["authorization"], "Bearer token-a");
     assert_eq!(receipt["event"], "status");
     settle().await;
@@ -523,6 +540,7 @@ async fn switches_hot_reload_backoff_and_receipts_are_independent() {
     settle().await;
     c.remote.heartbeat.enabled = false;
     s.save_config(c).await.unwrap();
+    assert_eq!(a.next().await.3["profiles"], json!([]));
     settle().await;
     advance(Duration::from_secs(30)).await;
     assert_eq!(a.next().await.0, Method::GET);
@@ -706,6 +724,96 @@ async fn cli_uses_live_ipc_and_test_does_not_save_or_start_worker() {
     handle.shutdown().await.unwrap();
     assert!(!socket.exists());
     b.empty();
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_anonymous_remote_sync_does_not_change_identity() {
+    let mut server = Server::start(String::new()).await;
+    let mut cfg = config(&server);
+    cfg.remote.enabled = true;
+    cfg.remote.device_id = None;
+    cfg.remote.heartbeat.enabled = false;
+    let state = AgentState::new(cfg);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(run(state.clone(), stop.clone()));
+    let Request(_, _, headers, body) = server.next().await;
+    assert!(!headers.contains_key("x-printbridge-device-id"));
+    assert!(body.get("device_id").is_none());
+    assert_eq!(body["profiles"], json!([]));
+    assert!(state.config.read().await.remote.device_id.is_none());
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn profiles_sync_without_periodic_heartbeat_and_retry_only_latest() {
+    let mut server = Server::start(String::new()).await;
+    let mut c = config(&server);
+    c.remote.enabled = true;
+    c.remote.heartbeat.enabled = false;
+    let mode = Arc::new(AtomicUsize::new(3));
+    let state = AgentState::with_printing(c.clone(), Box::new(Fake(mode.clone())));
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn(run(state.clone(), stop.clone()));
+    assert_eq!(server.next().await.3["profiles"], json!([]));
+    settle().await;
+    advance(Duration::from_secs(90)).await;
+    settle().await;
+    server.empty();
+    c.printing.profiles=serde_json::from_value(json!([{"id":"label","name":"标签","printer_name":"Label","paper":{"width_mm":60,"height_mm":40}}])).unwrap();
+    state.save_config(c.clone()).await.unwrap();
+    let body = server.next().await.3;
+    assert_eq!(
+        body["profiles"],
+        json!([{"id":"label","name":"标签","available":false,"error_code":"PRINTER_NOT_FOUND"}])
+    );
+    assert!(body.get("printers").is_none());
+    settle().await;
+    state.refresh_profile_status();
+    settle().await;
+    server.empty();
+    mode.store(0, SeqCst);
+    state.refresh_profile_status();
+    assert_eq!(server.next().await.3["profiles"][0]["available"], true);
+    settle().await;
+    mode.store(3, SeqCst);
+    advance(Duration::from_secs(15)).await;
+    assert_eq!(server.next().await.3["profiles"][0]["available"], false);
+    server.code.store(500, SeqCst);
+    c.printing.profiles[0].name = "changed".into();
+    state.save_config(c.clone()).await.unwrap();
+    assert_eq!(server.next().await.3["profiles"][0]["name"], "changed");
+    c.printing.profiles.clear();
+    state.save_config(c.clone()).await.unwrap();
+    assert_eq!(server.next().await.3["profiles"], json!([]));
+    settle().await;
+    server.code.store(204, SeqCst);
+    advance(Duration::from_secs(10)).await;
+    assert_eq!(server.next().await.3["profiles"], json!([]));
+    settle().await;
+    advance(Duration::from_secs(120)).await;
+    settle().await;
+    server.empty();
+    c.remote.heartbeat.enabled = true;
+    state.save_config(c.clone()).await.unwrap();
+    let regular = server.next().await.3;
+    assert_eq!(regular["profiles"], json!([]));
+    assert_eq!(regular["session_id"], body["session_id"]);
+    assert!(regular["seq"].as_u64() > body["seq"].as_u64());
+    settle().await;
+    server.empty();
+    advance(Duration::from_secs(10)).await;
+    let mut last = server.next().await.3;
+    for enabled in [false, true] {
+        c.remote.heartbeat.enabled = enabled;
+        state.save_config(c.clone()).await.unwrap();
+        let next = server.next().await.3;
+        assert_eq!(next["session_id"], regular["session_id"]);
+        assert!(next["seq"].as_u64() > last["seq"].as_u64());
+        last = next;
+    }
+    stop.cancel();
+    worker.await.unwrap();
 }
 
 #[test]

@@ -10,6 +10,8 @@ import type {
   ImportPreview,
   PaperInfo,
   PrinterInfo,
+  PrintProfile,
+  ProfileInfo,
   TaskHistoryEvent,
   TaskHistoryJob,
   TaskHistoryQuery,
@@ -68,8 +70,12 @@ export function exportConfigFile(
 }
 
 /** 预览加密配置文件导入后的变更。 */
-export function previewConfigImport(path: string, password: string): Promise<ImportPreview> {
-  return invoke<ImportPreview>('preview_config_import', { path, password });
+export function previewConfigImport(
+  path: string,
+  password: string,
+  replaceProfileBindings = false,
+): Promise<ImportPreview> {
+  return invoke<ImportPreview>('preview_config_import', { path, password, replaceProfileBindings });
 }
 
 /** 导入加密配置文件并返回保存后的 Agent 配置。 */
@@ -77,8 +83,14 @@ export function importConfigFile(
   path: string,
   password: string,
   expectedFileHash: string,
+  replaceProfileBindings = false,
 ): Promise<AgentConfig> {
-  return invoke<AgentConfig>('import_config_file', { path, password, expectedFileHash });
+  return invoke<AgentConfig>('import_config_file', {
+    path,
+    password,
+    expectedFileHash,
+    replaceProfileBindings,
+  });
 }
 
 /** 使用当前远程任务配置执行连接测试。 */
@@ -137,6 +149,14 @@ export function fetchPapers(printerName: string): Promise<PaperInfo[]> {
 }
 
 /** 使用当前表单设置提交标准测试页或连续定位页。 */
+export function inspectProfiles(profiles: PrintProfile[], refresh = false): Promise<ProfileInfo[]> {
+  return invoke('inspect_profiles', { profiles, refresh });
+}
+
+export function printProfileTest(profile: PrintProfile): Promise<void> {
+  return invoke('print_profile_test', { profile });
+}
+
 export function printTestPage(config: AgentConfig, continuous: boolean): Promise<void> {
   return invoke<void>('print_test', { config, continuous });
 }

@@ -228,15 +228,44 @@ pub async fn export_config_file(
     Ok(())
 }
 
+/// 共用 WebSocket、远程接口的设备能力检查，支持未保存草稿。
+#[tauri::command]
+pub async fn inspect_profiles(
+    state: State<'_, AgentState>,
+    profiles: Vec<print_bridge_core::profiles::PrintProfile>,
+    refresh: Option<bool>,
+) -> Result<Vec<print_bridge_core::profiles::ProfileInfo>, String> {
+    for p in &profiles {
+        p.validate()?;
+    }
+    if refresh == Some(true) {
+        state.refresh_profile_status();
+    }
+    print_bridge_runtime::profiles::inspect(&state, &profiles)
+        .await
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// 仅打印指定草稿，不持久化。
+#[tauri::command]
+pub async fn print_profile_test(
+    state: State<'_, AgentState>,
+    profile: print_bridge_core::profiles::PrintProfile,
+) -> Result<(), String> {
+    crate::test_print::print_profile(&state, profile).await
+}
+
 /// 解密配置文件并返回导入前差异预览。
 #[tauri::command]
 pub async fn preview_config_import(
+    replace_profile_bindings: Option<bool>,
     path: String,
     password: String,
     service: State<'_, Arc<CommandService>>,
 ) -> Result<ImportPreview, CommandError> {
     match service
         .execute(Command::PreviewConfigImport {
+            replace_profile_bindings: replace_profile_bindings.unwrap_or_default(),
             path: PathBuf::from(path),
             password,
         })
@@ -250,6 +279,7 @@ pub async fn preview_config_import(
 /// 解密并导入配置文件，要求文件哈希和预览时一致。
 #[tauri::command]
 pub async fn import_config_file(
+    replace_profile_bindings: Option<bool>,
     path: String,
     password: String,
     expected_file_hash: String,
@@ -257,6 +287,7 @@ pub async fn import_config_file(
 ) -> Result<AgentConfig, CommandError> {
     match service
         .execute(Command::ImportConfig {
+            replace_profile_bindings: replace_profile_bindings.unwrap_or_default(),
             path: PathBuf::from(path),
             password,
             expected_file_hash,

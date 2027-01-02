@@ -14,6 +14,64 @@ use std::{
 };
 
 #[tokio::test]
+async fn missing_remote_profile_rejects_whole_batch_and_records_receipts() {
+    let server = TestServer::start(response(
+        "200 OK",
+        r#"[{"type":"print","request_id":"r","job_id":"a","profile":"deleted","format":"raw","data_base64":"QQ=="},
+      {"type":"print_batch","batch_id":"batch","request_id":"b","jobs":[{"job_id":"1","format":"raw","data_base64":"QQ=="},{"job_id":"2","format":"raw","profile":"deleted","data_base64":"QQ=="}]}]"#,
+    ));
+    let state = state(server.url());
+    let outcome = poll_once(&state, &RemoteClient::default()).await.unwrap();
+    assert_eq!(outcome.enqueued, 0);
+    assert!(state.queue.lock().await.snapshot().is_empty());
+    let pending = state
+        .remote_store
+        .as_ref()
+        .unwrap()
+        .pending_status_events("9999-01-01T00:00:00Z", 10)
+        .unwrap();
+    assert_eq!(pending.len(), 3);
+    assert!(pending
+        .iter()
+        .all(|event| event.status == RemoteReportStatus::Failed
+            && event.message.as_deref() == Some("PROFILE_NOT_FOUND")));
+}
+
+#[tokio::test]
+async fn invalid_legacy_copies_fail_every_job_in_a_remote_profile_batch() {
+    let server = TestServer::start(response(
+        "200 OK",
+        r#"{
+        "type":"print_batch","request_id":"b","batch_id":"batch","jobs":[
+            {"job_id":"1","format":"pdf","file_url":"https://example.com/a.pdf","profile":"label","color_mode":null},
+            {"job_id":"2","format":"pdf","file_url":"https://example.com/b.pdf","copies":101}
+        ]}"#,
+    ));
+    let state = state(server.url());
+    state.config.write().await.printing.profiles = serde_json::from_value(serde_json::json!([
+        {"id":"label","name":"标签","printer_name":"Label","paper":{"width_mm":60,"height_mm":40}}
+    ]))
+    .unwrap();
+    assert_eq!(
+        poll_once(&state, &RemoteClient::default())
+            .await
+            .unwrap()
+            .enqueued,
+        0
+    );
+    assert!(state.queue.lock().await.snapshot().is_empty());
+    let events = state
+        .remote_store
+        .as_ref()
+        .unwrap()
+        .pending_status_events("9999-01-01T00:00:00Z", 10)
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| e.status == RemoteReportStatus::Failed
+        && e.message.as_deref() == Some("COPIES_OUT_OF_RANGE")));
+}
+
+#[tokio::test]
 async fn poll_once_enqueues_new_remote_jobs() {
     let server = TestServer::start(response(
         "200 OK",

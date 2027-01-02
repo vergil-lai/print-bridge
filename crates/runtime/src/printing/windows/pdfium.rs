@@ -829,6 +829,7 @@ mod tests {
                     (297., 210.)
                 };
                 let options = PrintOptions {
+                    profile: None,
                     alignment_test: false,
                     duplex: Default::default(),
                     color_mode: Default::default(),

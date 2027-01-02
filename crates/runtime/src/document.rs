@@ -100,6 +100,18 @@ pub fn image_to_pdf(
     paper: &EffectivePaper,
     output_path: &Path,
 ) -> DocumentResult<()> {
+    scaled_image_to_pdf(image_path, paper, output_path, Default::default(), false)
+}
+
+/// 按标签 DPI 确定原始物理尺寸，仅缩小时限制最大比例。
+pub(crate) fn scaled_image_to_pdf(
+    image_path: &Path,
+    paper: &EffectivePaper,
+    output_path: &Path,
+    scale: print_bridge_core::profiles::Scale,
+    auto: bool,
+) -> DocumentResult<()> {
+    use print_bridge_core::profiles::Scale;
     let image_format = match detect_format(image_path)? {
         Some(DocumentFormat::Png) => ImageFormat::Png,
         Some(DocumentFormat::Jpeg) => ImageFormat::Jpeg,
@@ -118,21 +130,40 @@ pub fn image_to_pdf(
         return Err(DocumentError::InvalidImageDimensions);
     }
 
-    let fit = fit_contain(
-        image_width as f64,
-        image_height as f64,
-        paper.width_mm,
-        paper.height_mm,
-    )?;
+    let natural_width_mm = image_width as f64 * 25.4 / f64::from(DEFAULT_DPI);
+    let natural_height_mm = image_height as f64 * 25.4 / f64::from(DEFAULT_DPI);
+    let mut paper = paper.clone();
+    if scale == Scale::Shrink {
+        // 让驱动按可打印区域仅缩小一次，避免纸张白边带着小图一起缩小。
+        paper.width_mm = natural_width_mm;
+        paper.height_mm = natural_height_mm;
+    } else if auto
+        && image_width != image_height
+        && (image_width > image_height) != (paper.width_mm > paper.height_mm)
+    {
+        std::mem::swap(&mut paper.width_mm, &mut paper.height_mm);
+    }
     let raw_image = raw_image_from_dynamic_image(image);
 
     // PDF 打印坐标使用物理单位，所以先把图片像素映射到稳定的
     // 标签打印机 DPI，再缩放进计算好的排版矩形。
     let mut doc = PdfDocument::new("print-bridge-document");
     let image_id = doc.add_image(&raw_image);
-    let natural_width_mm = image_width as f64 * 25.4 / f64::from(DEFAULT_DPI);
-    let natural_height_mm = image_height as f64 * 25.4 / f64::from(DEFAULT_DPI);
-
+    let fit = if scale != Scale::Fit {
+        FitRect {
+            x: (paper.width_mm - natural_width_mm) / 2.,
+            y: (paper.height_mm - natural_height_mm) / 2.,
+            width: natural_width_mm,
+            height: natural_height_mm,
+        }
+    } else {
+        fit_contain(
+            image_width as f64,
+            image_height as f64,
+            paper.width_mm,
+            paper.height_mm,
+        )?
+    };
     let page = PdfPage::new(
         Mm(paper.width_mm as f32),
         Mm(paper.height_mm as f32),
@@ -165,6 +196,17 @@ pub fn test_pages_to_pdf(
     continuous: bool,
     output_path: &Path,
 ) -> DocumentResult<()> {
+    calibration_pdf(paper, printer, continuous, false, output_path)
+}
+
+/// 双面校准增加有方向标识的背页，方便对照翻转边。
+pub(crate) fn calibration_pdf(
+    paper: &EffectivePaper,
+    printer: &str,
+    continuous: bool,
+    duplex: bool,
+    output_path: &Path,
+) -> DocumentResult<()> {
     let (w, h) = (paper.width_mm, paper.height_mm);
     if !is_positive_finite(w) || !is_positive_finite(h) {
         return Err(DocumentError::InvalidImageDimensions);
@@ -181,7 +223,11 @@ pub fn test_pages_to_pdf(
         let font = printpdf::ParsedFont::from_bytes(crate::fonts::SANS, 0, &mut Vec::new())
             .ok_or(DocumentError::TestPageFont)?;
         let sans = PdfFontHandle::External(doc.add_font(&font));
-        vec![page(standard_ops(w, h, &dimensions, printer, sans))]
+        let mut pages = vec![page(standard_ops(w, h, &dimensions, printer, sans.clone()))];
+        if duplex {
+            pages.push(page(standard_ops(w, h, "BACK / TOP", printer, sans)))
+        }
+        pages
     };
     let bytes = doc
         .with_pages(pages)
@@ -454,6 +500,45 @@ fn is_positive_finite(value: f64) -> bool {
 mod tests {
     use super::{test_pages_to_pdf, EffectivePaper, PdfDocument};
     use printpdf::PdfParseOptions;
+
+    #[test]
+    fn shrink_image_pdf_has_natural_dimensions_even_on_larger_paper() {
+        use print_bridge_core::profiles::Scale;
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("label.png");
+        image::RgbImage::new(406, 203).save(&image).unwrap();
+        let out = dir.path().join("label.pdf");
+        let paper = EffectivePaper {
+            width_mm: 210.,
+            height_mm: 297.,
+        };
+        for auto in [false, true] {
+            super::scaled_image_to_pdf(&image, &paper, &out, Scale::Shrink, auto).unwrap();
+            let doc = PdfDocument::parse(
+                &std::fs::read(&out).unwrap(),
+                &PdfParseOptions::default(),
+                &mut Vec::new(),
+            )
+            .unwrap();
+            let page = &doc.pages[0].media_box;
+            assert!((page.width.0 - 144.).abs() < 0.001);
+            assert!((page.height.0 - 72.).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn duplex_test_page_identifies_the_back_and_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.pdf");
+        let paper = EffectivePaper {
+            width_mm: 210.,
+            height_mm: 297.,
+        };
+        super::calibration_pdf(&paper, "Label", false, true, &path).unwrap();
+        let doc = lopdf::Document::load(path).unwrap();
+        assert_eq!(doc.get_pages().len(), 2);
+        assert!(doc.extract_text(&[2]).unwrap().contains("BACK / TOP"));
+    }
 
     #[test]
     fn calibration_pdf_preserves_requested_paper_dimensions() {

@@ -15,6 +15,7 @@ pub mod ipc;
 pub mod logs;
 pub mod office;
 pub mod printing;
+pub mod profiles;
 pub mod queue;
 pub mod remote_client;
 pub mod remote_store;

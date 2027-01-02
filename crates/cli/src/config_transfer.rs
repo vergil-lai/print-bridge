@@ -31,6 +31,8 @@ const GCM_TAG_BYTES: u8 = 16;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportConfigOptions {
     #[serde(default)]
+    pub profiles: bool,
+    #[serde(default)]
     pub heartbeat: bool,
     #[serde(default)]
     pub heartbeat_token: bool,
@@ -57,6 +59,7 @@ impl ExportConfigOptions {
             remote_endpoint_url: true,
             remote_bearer_token: true,
             remote_poll_interval_seconds: true,
+            profiles: true,
             remote_max_report_retries: true,
         }
     }
@@ -95,6 +98,9 @@ pub struct ConfigTransferPayload {
 /// 配置迁移载荷中按模块拆分的可选配置。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PartialTransferConfig {
+    // 单独解码各项，保留其余有效方案。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<PartialServiceTransferConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -169,6 +175,17 @@ pub struct PartialRemoteTransferConfig {
 pub struct ImportPreview {
     pub file_hash: String,
     pub items: Vec<ImportPreviewItem>,
+    #[serde(default)]
+    pub profiles: Vec<ProfilePreview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilePreview {
+    pub id: String,
+    pub name: String,
+    pub printer_name: String,
+    pub action: String,
+    pub error: Option<String>,
 }
 
 /// 导入预览中的单个配置项变化。
@@ -289,6 +306,16 @@ pub fn build_transfer_payload(
         format: PAYLOAD_FORMAT.to_string(),
         version: TRANSFER_VERSION,
         config: PartialTransferConfig {
+            profiles: if options.profiles {
+                config
+                    .printing
+                    .profiles
+                    .iter()
+                    .map(|p| serde_json::json!(p))
+                    .collect()
+            } else {
+                vec![]
+            },
             service,
             security,
             remote,
@@ -406,6 +433,97 @@ pub fn merge_payload(
     current: &AgentConfig,
     payload: &ConfigTransferPayload,
 ) -> Result<AgentConfig, ConfigTransferError> {
+    plan_import(current, payload, false).map(|v| v.0)
+}
+
+/// 对文件中的重复项全部跳过，避免依赖文件顺序。未出现的本地方案保持原样。
+fn merge_profiles(
+    next: &mut AgentConfig,
+    rows: &[serde_json::Value],
+    replace: bool,
+) -> Vec<ProfilePreview> {
+    use print_bridge_core::profiles::PrintProfile;
+    use std::collections::HashMap;
+    let mut ids = HashMap::new();
+    let mut names = HashMap::new();
+    let mut items: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let field = |k: &str| row[k].as_str().unwrap_or("").to_owned();
+            let id = field("id");
+            let name = field("name").trim().to_owned();
+            *ids.entry(id.to_ascii_lowercase()).or_insert(0) += 1;
+            *names.entry(name.clone()).or_insert(0) += 1;
+            ProfilePreview {
+                id,
+                name,
+                printer_name: field("printer_name"),
+                action: "skip".into(),
+                error: None,
+            }
+        })
+        .collect();
+    let profiles = &mut next.printing.profiles;
+    let existing: HashMap<_, _> = profiles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id.to_ascii_lowercase(), i))
+        .collect();
+    let owners: HashMap<_, _> = profiles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.clone(), i))
+        .collect();
+    for (row, item) in rows.iter().zip(&mut items) {
+        let id = item.id.to_ascii_lowercase();
+        let index = existing.get(&id);
+        let result = (|| -> Result<(), String> {
+            let mut p: PrintProfile =
+                serde_json::from_value(row.clone()).map_err(|e| e.to_string())?;
+            p.name.clone_from(&item.name);
+            p.validate()?;
+            if ids[&id] > 1 {
+                return Err("Duplicate ID".into());
+            }
+            if names[&p.name] > 1 || owners.get(&p.name).is_some_and(|i| Some(i) != index) {
+                return Err("Duplicate name".into());
+            }
+            if let Some(&i) = index {
+                if !replace {
+                    p.printer_name.clone_from(&profiles[i].printer_name);
+                }
+                item.printer_name.clone_from(&p.printer_name);
+                item.action = "update".into();
+                profiles[i] = p;
+            } else {
+                item.action = "add".into();
+                profiles.push(p);
+            }
+            Ok(())
+        })();
+        item.error = result.err();
+    }
+    items
+}
+
+/// 预览和实际导入共用同一个合并结果。
+pub fn plan_import(
+    current: &AgentConfig,
+    payload: &ConfigTransferPayload,
+    replace: bool,
+) -> Result<(AgentConfig, ImportPreview), ConfigTransferError> {
+    let mut next = merge_settings(current, payload)?;
+    let profiles = merge_profiles(&mut next, &payload.config.profiles, replace);
+    let mut preview = preview_settings(current, payload, &next);
+    preview.profiles = profiles;
+    Ok((next, preview))
+}
+
+/// 合并原有设置分组。
+fn merge_settings(
+    current: &AgentConfig,
+    payload: &ConfigTransferPayload,
+) -> Result<AgentConfig, ConfigTransferError> {
     validate_payload(payload)?;
     let mut next = current.clone();
 
@@ -519,7 +637,15 @@ pub fn preview_payload(
     current: &AgentConfig,
     payload: &ConfigTransferPayload,
 ) -> Result<ImportPreview, ConfigTransferError> {
-    let next = merge_payload(current, payload)?;
+    plan_import(current, payload, false).map(|v| v.1)
+}
+
+/// 构建原有分组的差异。
+fn preview_settings(
+    current: &AgentConfig,
+    payload: &ConfigTransferPayload,
+    next: &AgentConfig,
+) -> ImportPreview {
     let mut items = Vec::new();
 
     if payload
@@ -578,7 +704,7 @@ pub fn preview_payload(
                     display_token_current(c.remote.heartbeat.bearer_token.as_deref())
                 )
             };
-            let mut after = summary(&next);
+            let mut after = summary(next);
             if patch.bearer_token.is_some() && next.remote.heartbeat.bearer_token.is_some() {
                 after.push_str("（将覆盖）");
             }
@@ -640,10 +766,11 @@ pub fn preview_payload(
         }
     }
 
-    Ok(ImportPreview {
+    ImportPreview {
         file_hash: String::new(),
         items,
-    })
+        profiles: vec![],
+    }
 }
 
 fn normalize_endpoint_url(value: Option<&str>) -> Result<Option<String>, ConfigTransferError> {
@@ -762,6 +889,62 @@ mod tests {
     use super::*;
     use print_bridge_core::config::{AgentConfig, RemoteConfig, UiLanguage};
 
+    #[test]
+    fn profiles_only_merge_checks_conflicts_and_preserves_local_bindings() {
+        use serde_json::json;
+        let mut local = sample_config();
+        let profile = |id: &str, name: &str| json!({"id":id,"name":name,"printer_name":"Local","paper":{"width_mm":60,"height_mm":40}});
+        local.printing.profiles =
+            serde_json::from_value(json!([profile("label", "标签"), profile("stay", "保留")]))
+                .unwrap();
+        let mut options = ExportConfigOptions::all();
+        let mut flags = json!(options);
+        for (k, v) in flags.as_object_mut().unwrap() {
+            *v = json!(k == "profiles");
+        }
+        options = serde_json::from_value(flags).unwrap();
+        let mut payload = build_transfer_payload(&local, &options);
+        let config = json!(payload.config);
+        assert_eq!(config.as_object().unwrap().len(), 1);
+        assert_eq!(config["profiles"][0]["color_mode"], "default");
+        let mut update = profile("LABEL", "总部");
+        update["printer_name"] = json!("HQ");
+        update["color_mode"] = json!("color");
+        payload.config.profiles = vec![
+            update,
+            profile("new", " 新增 "),
+            profile("another", "保留"),
+            profile("bad!", "X"),
+            profile("dupe", "A"),
+            profile("DUPE", "B"),
+            profile("a", "Same"),
+            profile("b", " Same "),
+            json!({}),
+        ];
+        let encrypted = encrypt_payload(&payload, "pass").unwrap();
+        let payload = decrypt_payload(&encrypted, "pass").unwrap();
+        let (merged, preview) = plan_import(&local, &payload, false).unwrap();
+        assert_eq!(preview.profiles[0].action, "update");
+        assert_eq!(preview.profiles[0].printer_name, "Local");
+        assert_eq!(preview.profiles[1].action, "add");
+        assert!(preview.profiles[2..]
+            .iter()
+            .all(|r| r.action == "skip" && r.error.is_some()));
+        assert_eq!(merged.printing.profiles.len(), 3);
+        assert_eq!(merged.printing.profiles[0].printer_name, "Local");
+        assert_eq!(json!(merged.printing.profiles[0].color_mode), "color");
+        assert_eq!(merged.printing.profiles[2].name, "新增");
+        let (merged, preview) = plan_import(&local, &payload, true).unwrap();
+        assert_eq!(merged.printing.profiles[0].printer_name, "HQ");
+        assert_eq!(preview.profiles[0].printer_name, "HQ");
+        let mut old = payload;
+        old.config.profiles.clear();
+        assert_eq!(
+            merge_payload(&local, &old).unwrap().printing.profiles,
+            local.printing.profiles
+        );
+    }
+
     fn sample_config() -> AgentConfig {
         let mut config = AgentConfig::default();
         config.service.port = 19090;
@@ -794,6 +977,7 @@ mod tests {
             remote_endpoint_url: false,
             remote_bearer_token: false,
             remote_poll_interval_seconds: true,
+            profiles: false,
             remote_max_report_retries: false,
         };
 

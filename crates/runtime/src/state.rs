@@ -44,6 +44,11 @@ pub struct AgentState {
 }
 
 impl AgentState {
+    /// 手动刷新时立即检查已保存方案，仅在可用状态变化后上报。
+    pub fn refresh_profile_status(&self) {
+        self.heartbeat.refresh_profiles.notify_one();
+    }
+
     /// 使用当前平台默认打印后端创建应用状态。
     pub fn new(config: AgentConfig) -> Self {
         Self::with_printing(config, default_backend())
@@ -177,6 +182,7 @@ impl AgentState {
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         }
         let mut config = config.normalized();
+        print_bridge_core::profiles::validate_profiles(&config.printing.profiles)?;
         let mut current = self.config.write().await;
         if expected.is_some_and(|snapshot| snapshot != &*current) {
             return Err(io::Error::new(
@@ -268,7 +274,12 @@ impl AgentState {
             temp.persist(path).map_err(|error| error.error)?;
         }
 
-        let changed = !previous.same_heartbeat_settings(&config.remote);
+        let changed = !previous.same_heartbeat_settings(&config.remote)
+            || previous.enabled != config.remote.enabled
+            || (config.remote.enabled
+                && (current.printing.profiles != config.printing.profiles
+                    || previous.endpoint_url != config.remote.endpoint_url
+                    || previous.bearer_token != config.remote.bearer_token));
         let tasks_changed = !previous.same_task_settings(&config.remote);
         *current = config.clone();
         if changed {

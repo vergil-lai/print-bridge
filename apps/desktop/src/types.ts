@@ -50,6 +50,7 @@ export interface AgentConfig {
     allowed_ips: string[];
   };
   printing: {
+    profiles?: PrintProfile[];
     default_printer: string | null;
     default_paper: EffectivePaper | null;
     default_copies: number;
@@ -88,6 +89,25 @@ export interface AgentConfig {
 }
 
 /** 本地服务返回的打印机摘要。 */
+export interface PrintProfile {
+  id: string;
+  name: string;
+  printer_name: string;
+  paper: EffectivePaper;
+  orientation: 'auto' | 'portrait' | 'landscape';
+  scale: 'actual' | 'fit' | 'shrink';
+  duplex: 'default' | 'simplex' | 'long-edge' | 'short-edge';
+  color_mode: 'default' | 'monochrome' | 'color';
+  compatibility: 'default' | 'hdc' | 'bitmap';
+}
+
+export interface ProfileInfo {
+  id: string;
+  name: string;
+  available: boolean;
+  error_code?: string;
+}
+
 export interface PrinterInfo {
   name: string;
   is_default: boolean;
@@ -133,6 +153,7 @@ export type TaskCursor = Pick<TaskHistoryJob, 'updated_at' | 'job_id' | 'row_key
 export type TaskHistoryQuery = 'latest' | { before: TaskCursor } | { rows: string[] };
 
 export interface TaskHistoryJob {
+  profile?: Pick<PrintProfile, 'id' | 'name' | 'printer_name'> & Partial<PrintProfile>;
   row_key: string;
   tracking?: JobEvent | null;
   job_id: string;
@@ -158,6 +179,7 @@ export interface TaskHistoryEvent {
 }
 
 export interface ExportConfigOptions {
+  profiles: boolean;
   service_port: boolean;
   allowed_origins: boolean;
   allowed_ips: boolean;
@@ -178,6 +200,13 @@ export interface ImportPreviewItem {
 }
 
 export interface ImportPreview {
+  profiles: Array<{
+    id: string;
+    name: string;
+    printer_name: string;
+    action: 'add' | 'update' | 'skip';
+    error: string | null;
+  }>;
   file_hash: string;
   items: ImportPreviewItem[];
 }

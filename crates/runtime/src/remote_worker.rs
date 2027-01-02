@@ -120,7 +120,7 @@ pub async fn poll_once(
     };
 
     for task in tasks {
-        let (request_id, batch_id, jobs) = match task {
+        let (request_id, batch_id, mut jobs) = match task {
             RemoteTask::Print { request_id, job } => (request_id, None, vec![job]),
             RemoteTask::PrintBatch {
                 request_id,
@@ -128,7 +128,13 @@ pub async fn poll_once(
                 jobs,
             } => (request_id, Some(batch_id), jobs),
         };
-        validate_remote_jobs(state, &jobs).await?;
+        let failure = crate::profiles::prepare(state, &mut jobs)
+            .await
+            .err()
+            .map(|code| serde_json::json!(code));
+        if failure.is_none() {
+            validate_remote_jobs(state, &jobs).await?;
+        }
         let count = jobs.len();
         // 持锁到入队完成，避免本地请求在预检和事务提交之间抢占容量。
         let mut queue = state.queue.lock().await;
@@ -142,15 +148,33 @@ pub async fn poll_once(
                     first_seen_at: &now,
                 };
                 if RemoteStore::insert_job(conn, &record, Some(&target))? {
+                    if let Some(code) = &failure {
+                        RemoteStore::insert_status_locked(
+                            conn,
+                            &crate::remote_store::NewRemoteStatusEvent {
+                                job_id: &job.job_id,
+                                request_id: &request_id,
+                                batch_id: batch_id.as_deref(),
+                                status: crate::remote_store::RemoteReportStatus::Failed,
+                                message: code.as_str(),
+                                occurred_at: &now,
+                                next_retry_at: &now,
+                            },
+                            &target,
+                        )?;
+                    }
                     fresh.push(job);
                 }
             }
-            if !fresh.is_empty() {
+            if failure.is_none() && !fresh.is_empty() {
                 queue.check_acceptance(&request_id, batch_id.as_deref(), &fresh, &target)?;
             }
             Ok(fresh)
         })?;
         outcome.duplicated += count - new_jobs.len();
+        if failure.is_some() {
+            continue;
+        }
         outcome.enqueued += new_jobs.len();
         let device = config.effective_device_id();
         if new_jobs.is_empty() {

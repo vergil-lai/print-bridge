@@ -120,6 +120,8 @@ impl Attempt {
             .find_map(|reason| match reason.as_str() {
                 DUPLEX_NOT_SUPPORTED => Some(DUPLEX_NOT_SUPPORTED),
                 COLOR_MODE_NOT_SUPPORTED => Some(COLOR_MODE_NOT_SUPPORTED),
+                "printer_not_found" => Some("PRINTER_NOT_FOUND"),
+                "paper_not_found" => Some("PAPER_NOT_FOUND"),
                 _ => None,
             })
     }

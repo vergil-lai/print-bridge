@@ -50,6 +50,7 @@ impl CommandExecutor for Recorder {
             Command::ExportConfig { .. } | Command::ImportConfig { .. } => Ok(CommandResult::Empty),
             Command::PreviewConfigImport { .. } => {
                 Ok(CommandResult::ImportPreview(ImportPreview {
+                    profiles: vec![],
                     file_hash: "preview-hash".into(),
                     items: vec![ImportPreviewItem {
                         key: "service.port".into(),

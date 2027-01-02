@@ -59,6 +59,16 @@ impl CupsPrintBackend {
 }
 
 impl PrintBackend for CupsPrintBackend {
+    /// lpstat -e 与设置页一致，也包含已发现但没有固定端口的目标。
+    fn profile_queues(&self) -> super::QueueQuery<PrintResult<Vec<PrinterInfo>>> {
+        Box::pin(async {
+            let output = heartbeat_lpstat("-e").await?;
+            Ok(parse_lpstat_destinations(&output, None, &HashMap::new()))
+        })
+    }
+    fn check_profile(&self, options: PrintOptions) -> super::QueueQuery<PrintResult<()>> {
+        Box::pin(async move { checked_media(&options).await.map(|_| ()) })
+    }
     /// 详情和入队预检共享可取消的能力查询。
     fn duplex_modes(
         &self,
@@ -158,8 +168,16 @@ impl PrintBackend for CupsPrintBackend {
         options: &PrintOptions,
         ctx: &SubmitContext<'_>,
     ) -> PrintResult<PrintSubmission> {
-        let (token, mut color) = if options.duplex.is_double_sided() {
-            timed_query(checked_media(options)).ok_or(PrintError::DuplexNotSupported)??
+        let (token, color) = if options.profile.is_some() || options.duplex.is_double_sided() {
+            timed_query(checked_media(options)).ok_or_else(|| {
+                if options.duplex.is_double_sided() {
+                    PrintError::DuplexNotSupported
+                } else if options.color_mode != ColorMode::Default {
+                    PrintError::ColorModeNotSupported
+                } else {
+                    command_error("lpoptions", "profile check timed out".into())
+                }
+            })??
         } else {
             ensure_printer_exists(&options.printer_name)?;
             let output = read_lpoptions(&options.printer_name)?;
@@ -167,31 +185,28 @@ impl PrintBackend for CupsPrintBackend {
                 &available_papers(&output),
                 &options.paper,
             ));
-            (media, color_option(&output, options.color_mode)?)
+            let mut color = color_option(&output, options.color_mode)?;
+            if color.is_none() && options.color_mode != ColorMode::Default {
+                color = Some(
+                    timed_query(confirmed_color(options))
+                        .ok_or(PrintError::ColorModeNotSupported)??,
+                );
+            }
+            (media, color)
         };
-        if color.is_none() && options.color_mode != ColorMode::Default {
-            let query =
-                super::isolated_query::<Vec<String>>("--color-worker", &options.printer_name);
-            let modes = timed_query(query)
-                .flatten()
-                .ok_or(PrintError::ColorModeNotSupported)?;
-            color = Some(ipp_color_option(&modes, options.color_mode)?);
-        }
         let copies = options.copies.max(1).to_string();
         let media = format!("media={token}");
-        run_lp(
-            &options.printer_name,
-            &pdf_args(
-                &copies,
-                &media,
-                options.duplex,
-                options.alignment_test,
-                color.as_deref(),
-            ),
-            path,
-            self.backend_name(),
-            ctx,
-        )
+        let mut args = pdf_args(
+            &copies,
+            &media,
+            options.duplex,
+            options.alignment_test,
+            color.as_deref(),
+        );
+        if let Some(profile) = options.profile.as_deref() {
+            profile_args(&mut args, profile);
+        }
+        run_lp(&options.printer_name, &args, path, self.backend_name(), ctx)
     }
 
     /// 使用 CUPS raw 模式把原始打印指令提交给打印机。
@@ -537,15 +552,24 @@ fn parse_default_destination(output: &str) -> Option<String> {
     })
 }
 
-/// 从 `lpoptions -l` 输出中提取页面或介质选项。
-fn parse_lpoptions_papers(output: &str) -> Vec<PaperInfo> {
+/// CUPS 选项可以省略斜杠后的本地化说明。
+fn paper_tokens(output: &str) -> impl Iterator<Item = &str> {
     output
         .lines()
-        .filter(|line| {
-            let option = line.to_ascii_lowercase();
-            option.starts_with("pagesize/") || option.starts_with("media/")
+        .filter_map(|line| {
+            let (option, choices) = line.split_once(':')?;
+            let key = option.split('/').next()?.trim();
+            (key.eq_ignore_ascii_case("pagesize") || key.eq_ignore_ascii_case("media"))
+                .then_some(choices)
         })
-        .flat_map(parse_paper_line)
+        .flat_map(str::split_whitespace)
+        .map(|s| s.trim_start_matches('*'))
+}
+
+/// 自定义尺寸上下限不属于可选纸型。
+fn parse_lpoptions_papers(output: &str) -> Vec<PaperInfo> {
+    paper_tokens(output)
+        .filter_map(parse_paper_choice)
         .collect()
 }
 
@@ -630,20 +654,12 @@ fn parse_dpi_choice(choice: &str) -> Option<u32> {
         .max()
 }
 
-/// 把一行 CUPS 选项解析为该行中的所有纸张选项。
-fn parse_paper_line(line: &str) -> Vec<PaperInfo> {
-    let Some((_, choices)) = line.split_once(':') else {
-        return Vec::new();
-    };
-
-    choices
-        .split_whitespace()
-        .filter_map(|choice| parse_paper_choice(choice.trim_start_matches('*')))
-        .collect()
-}
-
 /// 把一个 CUPS 介质 token 解析为毫米纸张尺寸。
 fn parse_paper_choice(choice: &str) -> Option<PaperInfo> {
+    let token = choice.to_ascii_lowercase();
+    if token.starts_with("custom_min_") || token.starts_with("custom_max_") {
+        return None;
+    }
     if let Some((name, width_mm, height_mm)) = known_paper_size(choice) {
         return Some(PaperInfo {
             id: choice.to_string(),
@@ -811,16 +827,95 @@ fn timed_query<T: Send>(query: impl std::future::Future<Output = T> + Send) -> O
     })
 }
 
-/// 双面任务使用同一份驱动选项确认纸张、翻转方式和色彩。
+/// 在队列未提供 PPD 色彩选项时读取 IPP 能力。
+async fn confirmed_color(options: &PrintOptions) -> PrintResult<String> {
+    let modes = super::isolated_query::<Vec<String>>("--color-worker", &options.printer_name)
+        .await
+        .ok_or(PrintError::ColorModeNotSupported)?;
+    ipp_color_option(&modes, options.color_mode)
+}
+
+/// 优先使用驱动声明的纸型，其次检查自定义尺寸范围。未声明纸型的标签机仍可用。
+fn check_profile_paper(output: &str, paper: &PaperInfo) -> PrintResult<String> {
+    let choices = parse_lpoptions_papers(output);
+    if let Some(found) = super::find_matching_paper(&choices, paper) {
+        return Ok(found.id.clone());
+    }
+    let mut custom = choices.is_empty();
+    for token in paper_tokens(output) {
+        let token = token.to_ascii_lowercase();
+        let outside = if let Some(min) = token.strip_prefix("custom_min_") {
+            parse_dimension_pair(min)
+                .is_some_and(|(w, h)| paper.width_mm < w || paper.height_mm < h)
+        } else if let Some(max) = token.strip_prefix("custom_max_") {
+            parse_dimension_pair(max)
+                .is_some_and(|(w, h)| paper.width_mm > w || paper.height_mm > h)
+        } else {
+            custom |= matches!(token.as_str(), "custom" | "custom.widthxheight");
+            continue;
+        };
+        if outside {
+            return Err(PrintError::PaperNotFound(paper.name.clone()));
+        }
+        custom = true;
+    }
+    if !custom {
+        return Err(PrintError::PaperNotFound(paper.name.clone()));
+    }
+    Ok(super::custom_media_option(paper.width_mm, paper.height_mm))
+}
+
+/// 方向只作用于内容，纸型匹配始终使用方案保存的物理尺寸。
+fn profile_args(args: &mut Vec<&str>, p: &print_bridge_core::profiles::PrintProfile) {
+    use print_bridge_core::profiles::{Orientation, Scale};
+    if !args.contains(&"ipp-attribute-fidelity=true") {
+        args.extend(["-o", "ipp-attribute-fidelity=true"]);
+    }
+    match p.orientation {
+        Orientation::Auto => {}
+        Orientation::Portrait => args.extend(["-o", "orientation-requested=3"]),
+        Orientation::Landscape => args.extend(["-o", "orientation-requested=4"]),
+    }
+    args.extend([
+        "-o",
+        match p.scale {
+            Scale::Actual => "print-scaling=none",
+            Scale::Fit => "print-scaling=fit",
+            Scale::Shrink => "print-scaling=auto-fit",
+        },
+    ]);
+}
+
+/// 预检与提交复用相同的介质、翻转和色彩检查。
 async fn checked_media(options: &PrintOptions) -> PrintResult<(String, Option<String>)> {
     let name = &options.printer_name;
     let bytes = driver_options(name).await?;
     let output = String::from_utf8_lossy(&bytes);
-    let (modes, media) = checked_duplex(name, Some(options.paper.clone()), &output).await?;
-    let media = media
-        .filter(|_| modes.is_some_and(|m| m.contains(&options.duplex)))
-        .ok_or(PrintError::DuplexNotSupported)?;
-    Ok((media, color_option(&output, options.color_mode)?))
+    let paper = options
+        .profile
+        .as_ref()
+        .map(|p| crate::queue::paper_info_from_effective(&p.paper))
+        .unwrap_or_else(|| options.paper.clone());
+    let profile_media = options
+        .profile
+        .as_ref()
+        .map(|_| check_profile_paper(&output, &paper))
+        .transpose()?;
+    let media = if options.duplex.is_double_sided() {
+        let (modes, media) = checked_duplex(name, Some(paper), &output).await?;
+        media
+            .filter(|_| modes.is_some_and(|m| m.contains(&options.duplex)))
+            .ok_or(PrintError::DuplexNotSupported)?
+    } else if let Some(media) = profile_media {
+        media
+    } else {
+        cups_media_option(&resolve_paper_for_print(&available_papers(&output), &paper))
+    };
+    let mut color = color_option(&output, options.color_mode)?;
+    if color.is_none() && options.color_mode != ColorMode::Default {
+        color = Some(confirmed_color(options).await?);
+    }
+    Ok((media, color))
 }
 
 /// 纸张、单双面和色彩复用同一次 lpoptions 查询。
@@ -977,6 +1072,39 @@ mod tests {
         parse_lpstat_destinations, parse_lpstat_devices, CupsPrintBackend,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn profile_media_and_scaling_respect_driver_options() {
+        let p = super::parse_paper_choice("Custom.60x40mm").unwrap();
+        assert!(super::check_profile_paper("PageSize/Paper: *A4 Letter", &p).is_err());
+        assert!(super::check_profile_paper("PageSize/Paper: *A4 Custom.WIDTHxHEIGHT", &p).is_ok());
+        assert!(super::check_profile_paper("PageSize/Paper: *Custom.60x40mm", &p).is_ok());
+        assert!(super::check_profile_paper("PageSize/Paper: *Custom.50x30mm", &p).is_err());
+        assert!(super::check_profile_paper("PageSize: *A4 Letter", &p).is_err());
+        let output = "media: *A4 custom_min_50x30mm custom_max_100x150mm";
+        assert_eq!(parse_lpoptions_papers(output).len(), 1);
+        for (size, token) in [
+            ("210x297mm", "A4"),
+            ("50x30mm", "Custom.50x30mm"),
+            ("100x150mm", "Custom.100x150mm"),
+        ] {
+            let paper = super::parse_paper_choice(size).unwrap();
+            assert_eq!(super::check_profile_paper(output, &paper).unwrap(), token);
+        }
+        for size in ["49x40mm", "60x29mm", "101x40mm", "60x151mm"] {
+            assert!(
+                super::check_profile_paper(output, &super::parse_paper_choice(size).unwrap())
+                    .is_err()
+            );
+        }
+        for (mode, arg) in [("actual", "none"), ("fit", "fit"), ("shrink", "auto-fit")] {
+            let profile=serde_json::from_value(serde_json::json!({"id":"x","name":"x","printer_name":"Label","paper":{"width_mm":60,"height_mm":40},"orientation":"landscape","scale":mode})).unwrap();
+            let mut args = vec![];
+            super::profile_args(&mut args, &profile);
+            assert!(args.contains(&"orientation-requested=4"));
+            assert!(args.contains(&format!("print-scaling={arg}").as_str()));
+        }
+    }
 
     #[test]
     fn duplex_ipp_modes_take_precedence_over_generated_options() {

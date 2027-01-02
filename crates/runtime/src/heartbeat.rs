@@ -10,7 +10,13 @@ use print_bridge_cli::HeartbeatStatus;
 use print_bridge_core::tracking::PrinterSnapshot;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
 use tokio::{
     sync::watch,
     time::{sleep_until, timeout, Instant},
@@ -24,6 +30,9 @@ mod tests;
 
 pub(crate) struct Heartbeat {
     pub changed: watch::Sender<()>,
+    pub refresh_profiles: tokio::sync::Notify,
+    session: Uuid,
+    sequence: AtomicU64,
     pub status: Mutex<HeartbeatStatus>,
     request: tokio::sync::Mutex<()>,
 }
@@ -33,6 +42,9 @@ impl Default for Heartbeat {
     fn default() -> Self {
         Self {
             changed: watch::channel(()).0,
+            refresh_profiles: Default::default(),
+            session: Uuid::now_v7(),
+            sequence: AtomicU64::new(0),
             status: Mutex::default(),
             request: Default::default(),
         }
@@ -147,44 +159,64 @@ async fn collect(
     complete
 }
 
+/// 同一轮上报共用一次设备检查，避免独立地址和心跳同时创建驱动查询进程。
+#[derive(Default)]
+struct Inventory<'a> {
+    entries: Vec<Value>,
+    profiles: Option<&'a Value>,
+}
+
 /// Serialize only the wire contract, never configuration or printer metadata.
 async fn send(
     state: &AgentState,
     client: &RemoteClient,
     cfg: &RemoteConfig,
     target: &HeartbeatTarget<'_>,
-    session: Uuid,
-    seq: u64,
-    entries: &mut Vec<Value>,
+    round: u64,
+    inventory: &mut Inventory<'_>,
 ) -> Result<(), Failure> {
-    let _guard = if seq == 0 {
-        timeout(Duration::from_secs(9), state.heartbeat.request.lock())
-            .await
-            .map_err(|_| Failure::Transient("heartbeat busy, retry shortly".into(), None))?
+    let _guard = if round == 0 {
+        Some(
+            timeout(Duration::from_secs(9), state.heartbeat.request.lock())
+                .await
+                .map_err(|_| Failure::Transient("heartbeat busy, retry shortly".into(), None))?,
+        )
+    } else if cfg.heartbeat.enabled {
+        Some(state.heartbeat.request.lock().await)
     } else {
-        state.heartbeat.request.lock().await
+        None
     };
     let h = &cfg.heartbeat;
     let mut body = json!({
         "event":"heartbeat",
         "schema_version":1,
         "event_id":Uuid::now_v7(),
-        "session_id":session,
-        "seq":seq,
+        "session_id":if round == 0 {Uuid::now_v7()} else {state.heartbeat.session},
         "interval_seconds":h.interval_seconds,
-        "device_id":target.device_id,
         "printers_included":h.include_printers
     });
+    if !target.device_id.is_empty() {
+        body["device_id"] = json!(target.device_id);
+    }
     if let Some(name) = target.device_name {
         body["device_name"] = json!(name);
     }
     if h.include_printers {
         body["snapshot_complete"] =
-            json!(collect(state, cfg, target.device_id, seq, entries).await);
-        body["printers"] = Value::Array(entries.clone());
+            json!(collect(state, cfg, target.device_id, round, &mut inventory.entries).await);
+        body["printers"] = Value::Array(inventory.entries.clone());
+    }
+    if let Some(profiles) = inventory.profiles {
+        body["profiles"] = profiles.clone();
     }
     body["occurred_at"] = json!(now());
-    client.report_heartbeat(target, &body, seq == 0).await
+    // 独立地址也可能共用同一设备表，在采集结束后按发送顺序编号。
+    body["seq"] = json!(if round == 0 {
+        0
+    } else {
+        state.heartbeat.sequence.fetch_add(1, Ordering::Relaxed) + 1
+    });
+    client.report_heartbeat(target, &body, round == 0).await
 }
 
 /// Test an unsaved draft with a disposable identity if necessary.
@@ -192,13 +224,13 @@ pub(crate) async fn test(state: &AgentState, mut cfg: RemoteConfig) -> Result<()
     let mut changes = state.heartbeat.changed.subscribe();
     cfg.ensure_device_id();
     let target = cfg.resolve_heartbeat_target()?;
-    let mut entries = vec![];
+    let mut entries = Inventory::default();
     let client = RemoteClient::default();
     tokio::select! {
         biased;
         _=state.monitor.stop.cancelled()=>Err("agent stopped".into()),
         _=changes.changed()=>Err("heartbeat configuration changed".into()),
-        result=send(state,&client,&cfg,&target,Uuid::now_v7(),0,&mut entries)=>result.map_err(|e| match e{Failure::Transient(msg,_)|Failure::Paused(msg)=>msg})
+        result=send(state,&client,&cfg,&target,0,&mut entries)=>result.map_err(|e| match e{Failure::Transient(msg,_)|Failure::Paused(msg)=>msg})
     }
 }
 
@@ -206,11 +238,23 @@ pub(crate) async fn test(state: &AgentState, mut cfg: RemoteConfig) -> Result<()
 pub(crate) async fn run(state: AgentState, stop: CancellationToken) {
     let mut changes = state.heartbeat.changed.subscribe();
     let client = RemoteClient::default();
-    let session = Uuid::now_v7();
     let mut seq = 0;
     loop {
         changes.borrow_and_update();
-        let cfg = state.config.read().await.remote.clone();
+        let (cfg, profiles) = {
+            let current = state.config.read().await;
+            (current.remote.clone(), current.printing.profiles.clone())
+        };
+        let snapshot = if cfg.enabled {
+            tokio::select! {
+                biased;
+                _=stop.cancelled()=>return,
+                _=changes.changed()=>continue,
+                result=crate::profiles::inspect(&state,&profiles)=>result.ok().map(|infos|json!(infos))
+            }
+        } else {
+            None
+        };
         {
             let mut status = state.heartbeat.status.lock().unwrap();
             status.last_error = None;
@@ -220,11 +264,71 @@ pub(crate) async fn run(state: AgentState, stop: CancellationToken) {
             biased;
             _=stop.cancelled()=>return,
             _=changes.changed()=>continue,
-            _=schedule(&state,&client,&cfg,session,&mut seq)=>{
-                tokio::select!{
-                    _=stop.cancelled()=>return,
-                    _=changes.changed()=>continue
-                }
+            _=monitor_profiles(&state,&profiles,snapshot.as_ref()),if cfg.enabled && !profiles.is_empty()=>continue,
+            _=async {
+                tokio::join!(
+                    sync_task_profiles(&state,&client,&cfg,snapshot.as_ref()),
+                    schedule(&state,&client,&cfg,&mut seq,snapshot.as_ref())
+                );
+                std::future::pending::<()>().await;
+            }=>return,
+        }
+    }
+}
+
+/// 只在绑定可用性变化时唤醒上报循环，不为关闭心跳的设备开启定时网络请求。
+async fn monitor_profiles(
+    state: &AgentState,
+    profiles: &[print_bridge_core::profiles::PrintProfile],
+    first: Option<&Value>,
+) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {},
+            _ = state.heartbeat.refresh_profiles.notified() => {},
+        }
+        // 枚举失败不代表绑定被删除，恢复后再上报完整列表。
+        if let Ok(infos) = crate::profiles::inspect(state, profiles).await {
+            if Some(&json!(infos)) != first {
+                return;
+            }
+        }
+    }
+}
+
+/// 独立任务地址也需要方案列表。配置变化取消旧重试，重新读取最新快照。
+async fn sync_task_profiles(
+    state: &AgentState,
+    client: &RemoteClient,
+    cfg: &RemoteConfig,
+    profiles: Option<&Value>,
+) {
+    let Some(profiles) = profiles else { return };
+    let Ok(target) = cfg.task_profile_target() else {
+        return;
+    };
+    let mut task = cfg.clone();
+    task.heartbeat = Default::default();
+    task.heartbeat.include_printers = false;
+    let mut inventory = Inventory {
+        profiles: Some(profiles),
+        ..Default::default()
+    };
+    if cfg.heartbeat.enabled
+        && cfg
+            .resolve_heartbeat_target()
+            .is_ok_and(|h| h.url == target.url)
+    {
+        return;
+    }
+    for seq in 1_u64.. {
+        match send(state, client, &task, &target, seq, &mut inventory).await {
+            Ok(()) | Err(Failure::Paused(_)) => return,
+            Err(Failure::Transient(_, delay)) => {
+                tokio::time::sleep(Duration::from_secs(
+                    delay.unwrap_or((5 << seq.min(6)).min(300)),
+                ))
+                .await
             }
         }
     }
@@ -235,8 +339,8 @@ async fn schedule(
     state: &AgentState,
     client: &RemoteClient,
     cfg: &RemoteConfig,
-    session: Uuid,
     seq: &mut u64,
+    profiles: Option<&Value>,
 ) {
     if !cfg.heartbeat.enabled {
         return;
@@ -251,13 +355,16 @@ async fn schedule(
         }
         Ok(target) => target,
     };
-    let mut entries = vec![];
+    let mut entries = Inventory {
+        profiles,
+        ..Default::default()
+    };
     let mut failures = 0;
     let period = cfg.heartbeat.interval_seconds;
     loop {
         let start = Instant::now();
         *seq += 1;
-        let result = send(state, client, cfg, &target, session, *seq, &mut entries).await;
+        let result = send(state, client, cfg, &target, *seq, &mut entries).await;
         let due = {
             let mut status = status.lock().unwrap();
             match result {

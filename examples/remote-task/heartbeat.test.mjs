@@ -18,6 +18,7 @@ for (const language of ['php', 'node', 'go']) {
     await once(socket, 'close');
     const address = '127.0.0.1:' + port;
     const env = { ...process.env, PORT: String(port), DEVICE_ID: 'warehouse-01', HEARTBEAT_DB: join(tmp, 'demo.db') };
+    if (language === 'php') env.PRINT_PROFILE = 'product-label';
     const options = { cwd: import.meta.dirname, env };
     const php = 'php/remote-task-server.php';
     const binary = join(tmp, 'server');
@@ -46,7 +47,7 @@ for (const language of ['php', 'node', 'go']) {
       await wait(30);
     }
     assert.equal(await send('/print-task', 'dev-token', undefined, true), 204);
-    assert.equal(await send('/print-task', 'dev-token'), 200);
+    assert.equal(await send('/print-task', 'dev-token'), language === 'php' ? 204 : 200);
     assert.equal(await send('/heartbeat', 'monitor-token'), 405);
     for (const event of ['connection_test', 'status', 'job_status']) {
       assert.equal(await send('/print-task', 'dev-token', { event, event_id: 'p', seq: 1, attempt_id: 'x' }, event === 'connection_test'), 204);
@@ -86,5 +87,29 @@ for (const language of ['php', 'node', 'go']) {
     await post({ ...current, event_id: 'j', seq: 5, interval_seconds: 3600, printers_included: false });
     assert.equal(status().online, 'online');
     assert.equal(status().printers.q.device.stale, true);
+
+    const profile = { id: 'Product-Label', name: '商品标签', available: true };
+    const snapshot = { ...current, printers_included: false, seq: 6, event_id: 'k', profiles: [profile] };
+    for (const profiles of [null, {}, [profile, { ...profile, id: 'product-label' }],
+        [{ ...profile, available: 'true' }], [{ ...profile, printer_name: 'private' }],
+        [{ ...profile, error_code: {} }], [{ ...profile, available: false }]]) {
+      assert.equal(await post({ ...snapshot, profiles }), 400);
+    }
+    assert.equal(await send('/print-task', 'dev-token', snapshot), 204);
+    await post({ ...current, seq: 7, event_id: 'l', printers_included: false });
+    assert.deepEqual(status().profiles, [profile]);
+    const poll = id => fetch('http://' + address + '/print-task', {
+      headers: { Authorization: 'Bearer dev-token', 'X-PrintBridge-Device-Id': id },
+    });
+    assert.equal((await poll('other')).status, 403);
+    assert.equal((await (await poll(env.DEVICE_ID)).json()).profile, profile.id);
+    const missing = { ...profile, available: false, error_code: 'PRINTER_NOT_FOUND' };
+    await post({ ...snapshot, seq: 8, event_id: 'm', profiles: [missing] });
+    await post({ ...snapshot, event_id: 'late' });
+    assert.deepEqual(status().profiles, [missing]);
+    assert.equal(await send('/print-task', 'dev-token'), 204);
+    await post({ ...snapshot, seq: 9, event_id: 'n', profiles: [] });
+    assert.deepEqual(status().profiles, []);
+    assert.equal(await send('/print-task', 'dev-token'), 204);
   });
 }

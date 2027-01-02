@@ -25,9 +25,15 @@ pub(super) struct Device {
     pub dpi: [i32; 2],
 }
 
+use print_bridge_core::profiles::Scale;
 impl Device {
     /// 根据 PDF 点数和各轴 DPI 计算布局，定位测试按原尺寸输出。
-    pub fn layout(self, [mut w, mut h]: [f64; 2], actual_size: bool) -> Option<Layout> {
+    pub fn layout(
+        self,
+        [mut w, mut h]: [f64; 2],
+        mode: Scale,
+        auto_rotate: bool,
+    ) -> Option<Layout> {
         if self
             .physical
             .into_iter()
@@ -44,17 +50,21 @@ impl Device {
         let [dx, dy] = self.dpi.map(f64::from);
         let [pw, ph] = self.physical.map(f64::from);
         let [aw, ah] = self.printable.map(f64::from);
-        let rotate = if w != h && (pw / dx - ph / dy).abs() > 0.01 && (w > h) != (pw / dx > ph / dy)
+        let rotate = if auto_rotate
+            && w != h
+            && (pw / dx - ph / dy).abs() > 0.01
+            && (w > h) != (pw / dx > ph / dy)
         {
             std::mem::swap(&mut w, &mut h);
             1
         } else {
             0
         };
-        let scale = if actual_size {
-            1.0 / 72.0
-        } else {
-            (aw / dx / w).min(ah / dy / h)
+        let fit = (aw / dx / w).min(ah / dy / h);
+        let scale = match mode {
+            Scale::Actual => 1.0 / 72.0,
+            Scale::Fit => fit,
+            Scale::Shrink => fit.min(1.0 / 72.0),
         };
         let width = (w * scale * dx).round() as i32;
         let height = (h * scale * dy).round() as i32;
@@ -64,7 +74,7 @@ impl Device {
         // 定位页允许硬边距裁切，不能为避开边距而移动十字中心。
         let origin = |axis: usize, size: i32| {
             let center = (self.physical[axis] - size) / 2 - self.offset[axis];
-            if actual_size {
+            if mode == Scale::Actual {
                 center
             } else {
                 center.clamp(0, self.printable[axis] - size)
@@ -113,7 +123,7 @@ mod tests {
     #[test]
     fn alignment_keeps_physical_size_and_center_despite_hard_margins() {
         let points = [210., 297.].map(|mm| mm * 72. / 25.4);
-        let portrait = A4.layout(points, true).unwrap();
+        let portrait = A4.layout(points, Scale::Actual, true).unwrap();
         assert_eq!(
             portrait,
             Layout {
@@ -125,7 +135,7 @@ mod tests {
             }
         );
         assert_eq!(
-            A4.layout([points[1], points[0]], true),
+            A4.layout([points[1], points[0]], Scale::Actual, true),
             Some(Layout {
                 rotate: 1,
                 ..portrait
@@ -136,12 +146,30 @@ mod tests {
             dpi: [508, 254],
             ..A4
         };
-        assert_eq!(device.layout(points, true).unwrap().width, 4200);
+        assert_eq!(
+            device.layout(points, Scale::Actual, true).unwrap().width,
+            4200
+        );
     }
 
     #[test]
+    fn shrink_never_enlarges() {
+        let forced = A4.layout([144., 72.], Scale::Shrink, false).unwrap();
+        assert_eq!((forced.width, forced.height, forced.rotate), (508, 254, 0));
+        let auto = A4.layout([144., 72.], Scale::Shrink, true).unwrap();
+        assert_eq!((auto.width, auto.height, auto.rotate), (254, 508, 1));
+        assert_eq!(
+            A4.layout([72., 72.], Scale::Shrink, true),
+            A4.layout([72., 72.], Scale::Actual, true)
+        );
+        assert_eq!(
+            A4.layout([2000., 3000.], Scale::Shrink, true),
+            A4.layout([2000., 3000.], Scale::Fit, true)
+        );
+    }
+    #[test]
     fn rotates_only_when_effective_orientation_differs() {
-        let portrait = A4.layout([210., 297.], false).unwrap();
+        let portrait = A4.layout([210., 297.], Scale::Fit, true).unwrap();
         assert_eq!(
             portrait,
             Layout {
@@ -153,13 +181,13 @@ mod tests {
             }
         );
         assert_eq!(
-            A4.layout([297., 210.], false),
+            A4.layout([297., 210.], Scale::Fit, true),
             Some(Layout {
                 rotate: 1,
                 ..portrait
             })
         );
-        assert_eq!(A4.layout([50., 50.], false).unwrap().rotate, 0);
+        assert_eq!(A4.layout([50., 50.], Scale::Fit, true).unwrap().rotate, 0);
     }
 
     #[test]
@@ -171,7 +199,7 @@ mod tests {
             dpi: [508, 254],
         };
         assert_eq!(
-            d.layout([100., 100.], false),
+            d.layout([100., 100.], Scale::Fit, true),
             Some(Layout {
                 x: 0,
                 y: 400,
@@ -180,15 +208,15 @@ mod tests {
                 rotate: 0
             })
         );
-        assert_eq!(d.layout([210., 297.], false).unwrap().rotate, 0);
-        assert_eq!(A4.layout([0., 1.], false), None);
-        assert_eq!(A4.layout([1., f64::NAN], false), None);
+        assert_eq!(d.layout([210., 297.], Scale::Fit, true).unwrap().rotate, 0);
+        assert_eq!(A4.layout([0., 1.], Scale::Fit, true), None);
+        assert_eq!(A4.layout([1., f64::NAN], Scale::Fit, true), None);
         assert_eq!(
             Device {
                 dpi: [0, 300],
                 ..A4
             }
-            .layout([1., 1.], false),
+            .layout([1., 1.], Scale::Fit, true),
             None
         );
     }

@@ -159,9 +159,27 @@ impl EffectivePaper {
     }
 }
 
+/// 显式 null 或非字符串不能降级到传统打印，留给请求层返回关联错误码。
+fn deserialize_profile<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Some(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => s,
+        _ => String::new(),
+    }))
+}
+
 /// 从浏览器客户端收到的单个打印任务。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct PrintJobInput {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_profile",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub profile: Option<String>,
+    /// 仅 Agent 可写，客户端不能伪造已解析的快照。
+    #[serde(skip)]
+    pub resolved_profile: Option<Box<crate::profiles::PrintProfile>>,
     pub job_id: String,
     pub format: SupportedFormat,
     #[serde(default)]
@@ -196,6 +214,29 @@ pub struct PrintJobInput {
     pub color_mode: Option<ColorMode>,
     #[serde(default)]
     pub paper: Option<EffectivePaper>,
+}
+
+impl Serialize for PrintJobInput {
+    /// 使用派生的协议字段定义。
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for PrintJobInput {
+    /// 在类型校验前移除方案覆盖的参数，RAW 仍须拒绝页面参数。
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut job = serde_json::Map::deserialize(d)?;
+        if job.contains_key("profile") {
+            job.remove("printer_name");
+            if job.get("format").and_then(|v| v.as_str()) != Some("raw") {
+                for key in ["paper", "duplex", "color_mode"] {
+                    job.remove(key);
+                }
+            }
+        }
+        Self::deserialize(serde_json::Value::Object(job)).map_err(serde::de::Error::custom)
+    }
 }
 
 impl PrintJobInput {
@@ -349,6 +390,8 @@ pub enum ClientMessage {
     SubscribeJobTracking { request_id: String, enabled: bool },
     #[serde(rename = "ping")]
     Ping { time: i64 },
+    #[serde(rename = "get_profiles")]
+    GetProfiles { request_id: String },
     #[serde(rename = "get_printers_list")]
     GetPrintersList { request_id: String },
     #[serde(rename = "get_printer_info")]
@@ -389,6 +432,13 @@ pub enum ServerMessage {
         agent_status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capabilities: Option<serde_json::Value>,
+    },
+    #[serde(rename = "profiles")]
+    Profiles {
+        request_id: String,
+        profiles: Vec<crate::profiles::ProfileInfo>,
     },
     #[serde(rename = "printers_list")]
     PrintersList {
@@ -466,6 +516,9 @@ pub enum JobStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
+    InvalidProfile,
+    ProfileNotFound,
+    ProfileNotSupported,
     OriginNotAllowed,
     InvalidMessage,
     PrinterNotConfigured,
@@ -627,6 +680,31 @@ mod tests {
     }
 
     #[test]
+    fn profile_overrides_are_ignored_before_decoding_local_and_remote_jobs() {
+        let mut job = serde_json::json!({"type":"print","request_id":"r","format":"pdf","job_id":"j",
+            "profile":"label","printer_name":false,"duplex":123,"color_mode":null,"paper":"invalid","copies":3});
+        let parse = |v| serde_json::from_value::<super::ClientMessage>(v);
+        let super::ClientMessage::Print { job: parsed, .. } = parse(job.clone()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(parsed.copies, Some(3));
+        assert!(
+            parsed.printer_name.is_none()
+                && parsed.color_mode.is_none()
+                && parsed.duplex.is_none()
+                && parsed.paper.is_none()
+        );
+        let batch =
+            serde_json::json!({"type":"print_batch","request_id":"r","batch_id":"b","jobs":[job]});
+        assert!(crate::remote_protocol::parse_remote_tasks(&batch.to_string()).is_ok());
+        job["format"] = "raw".into();
+        assert!(parse(job.clone()).is_err());
+        job["format"] = "pdf".into();
+        job.as_object_mut().unwrap().remove("profile");
+        assert!(parse(job).is_err());
+    }
+
+    #[test]
     fn color_mode_is_optional_strict_and_forbidden_on_raw() {
         let mut input = serde_json::json!({
             "job_id":"PDF", "format":"pdf", "file_url":"https://example.com/a.pdf"
@@ -704,6 +782,8 @@ mod tests {
             copies: None,
             duplex: None,
             color_mode: None,
+            profile: None,
+            resolved_profile: None,
             paper: None,
         };
 

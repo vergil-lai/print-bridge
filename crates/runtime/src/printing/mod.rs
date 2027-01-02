@@ -33,6 +33,18 @@ pub fn run_queue_worker_if_requested() {
         Some("--queue-status-worker") => serde_json::to_vec(&queue_snapshot(&queue_name(input))),
         #[cfg(unix)]
         Some("--color-worker") => serde_json::to_vec(&cups_query::color_modes(&queue_name(input))),
+        #[cfg(windows)]
+        Some("--profile-worker") => {
+            let Ok(options) = serde_json::from_reader::<_, PrintOptions>(input) else {
+                std::process::exit(2)
+            };
+            if options.printer_name.trim().is_empty() || options.printer_name.contains('\0') {
+                std::process::exit(2)
+            }
+            serde_json::to_vec(
+                &windows::check_profile(&options).map_err(crate::profiles::error_code),
+            )
+        }
         Some("--duplex-worker") => {
             let Ok((name, paper)) =
                 serde_json::from_reader::<_, (String, Option<PaperInfo>)>(input)

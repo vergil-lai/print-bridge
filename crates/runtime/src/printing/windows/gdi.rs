@@ -149,6 +149,7 @@ pub(super) fn duplex_modes(
         let mut modes = Vec::new();
         for duplex in [Duplex::LongEdge, Duplex::ShortEdge] {
             let options = PrintOptions {
+                profile: None,
                 printer_name: String::new(),
                 paper: paper.clone(),
                 alignment_test: false,
@@ -253,7 +254,8 @@ fn configure(
                 return Err(PrintError::DuplexNotSupported);
             }
         }
-        if options.alignment_test && fields.dmFields & DM_SCALE != 0 {
+        if (options.alignment_test || options.profile.is_some()) && fields.dmFields & DM_SCALE != 0
+        {
             fields.Anonymous1.Anonymous1.dmScale = 100;
         }
         if direction == paper::Match::Rotated {
@@ -281,7 +283,7 @@ fn configure(
                     "driver rejected the requested duplex setting".into(),
                 ));
             }
-            if options.alignment_test
+            if (options.alignment_test || options.profile.is_some())
                 && actual.dmFields & DM_SCALE != 0
                 && unsafe { actual.Anonymous1.Anonymous1.dmScale } != 100
             {
@@ -369,6 +371,12 @@ fn matching_forms(
         .collect();
     matches.sort_by_key(|(kind, _)| *kind);
     Ok(matches)
+}
+
+/// 只验证驱动返回的设置，不调用 StartDocW。
+pub(crate) fn check_profile(options: &PrintOptions) -> PrintResult<()> {
+    let printer = open_printer(&options.printer_name)?;
+    select(&printer, options, false, &mut |_, _| Ok(())).map(|_| ())
 }
 
 /// 先试同向纸张，再尝试需要驱动翻转方向的表单。
@@ -519,7 +527,20 @@ pub(super) fn print_to(
         };
         let page = document.page(index)?;
         let size = page.size();
-        let layout = device.layout(size, options.alignment_test).ok_or_else(|| {
+        let scale = if options.alignment_test {
+            print_bridge_core::profiles::Scale::Actual
+        } else {
+            options
+                .profile
+                .as_ref()
+                .map(|p| p.scale)
+                .unwrap_or_default()
+        };
+        let auto_rotate = options
+            .profile
+            .as_ref()
+            .is_none_or(|p| p.orientation == print_bridge_core::profiles::Orientation::Auto);
+        let layout = device.layout(size, scale, auto_rotate).ok_or_else(|| {
             command_error(
                 "layout",
                 format!("invalid dimensions for page {}", index + 1),

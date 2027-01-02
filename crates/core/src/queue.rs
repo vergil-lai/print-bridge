@@ -53,7 +53,11 @@ fn job_bytes(job: &PrintJobInput, request: &str, batch: Option<&str>, target: &s
         + batch.map_or(0, str::len)
         + target.len()
         + job.job_id.len()
+        + job.resolved_profile.as_ref().map_or(0, |p| {
+            std::mem::size_of_val(&**p) + p.id.len() + p.name.len() + p.printer_name.len()
+        })
         + [
+            &job.profile,
             &job.printer_name,
             &job.file_url,
             &job.data_base64,
@@ -114,6 +118,9 @@ impl QueueState {
         let mut ids = HashSet::new();
         let mut bytes = 0usize;
         for job in jobs {
+            if job.profile.is_some() && job.resolved_profile.is_none() {
+                return Err(QueueError::InvalidMessage);
+            }
             validate_html_source(job)?;
             if self
                 .seen_job_ids

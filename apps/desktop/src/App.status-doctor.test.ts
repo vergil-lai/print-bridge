@@ -470,6 +470,39 @@ describe('App integration', () => {
       );
     });
 
+    it('rechecks the selected binding before applying a profiles-only import', async () => {
+      await start();
+      vi.mocked(open).mockResolvedValueOnce('profiles.json');
+      const item = { id: 'label', name: '标签', action: 'update', printer_name: 'Local' };
+      api.previewConfigImport
+        .mockResolvedValueOnce({ file_hash: 'hash', items: [], profiles: [item] })
+        .mockResolvedValueOnce({
+          file_hash: 'hash',
+          items: [],
+          profiles: [{ ...item, printer_name: 'HQ', error: 'PRINTER_NOT_FOUND' }],
+        });
+      api.importConfigFile.mockResolvedValueOnce(structuredClone(config));
+      await action('导入配置').trigger('click');
+      await action('选择').trigger('click');
+      await flushPromises();
+      await action('预览').trigger('click');
+      await flushPromises();
+      expect(app.text()).toContain('Local');
+      const checkbox = app
+        .findAll('label')
+        .find((l) => l.text().includes('保留已有方案'))!
+        .get('input');
+      expect(checkbox.element.checked).toBe(true);
+      await checkbox.setValue(false);
+      await flushPromises();
+      expect(api.previewConfigImport).toHaveBeenLastCalledWith('profiles.json', '', true);
+      expect(app.text()).toContain('未找到绑定的打印机');
+      expect(app.text()).toContain('HQ');
+      await action('确认导入').trigger('click');
+      await flushPromises();
+      expect(api.importConfigFile).toHaveBeenCalledWith('profiles.json', '', 'hash', true);
+    });
+
     it('blocks close during import and uses the persisted result as the new baseline', async () => {
       await start();
       edit('paper-width', 77);
@@ -966,7 +999,14 @@ describe('App integration', () => {
     const tokens = wrapper.get('[aria-labelledby="export-credentials"]').findAll('input');
     expect(tokens).toHaveLength(2);
     expect(wrapper.text()).toContain('已选择 2 项凭证');
-    await groups[0].findAll('input')[3].setValue(false);
+    const profiles = groups.find((g) => g.text().includes('全部打印方案'))!;
+    expect(profiles.get('input').element.checked).toBe(true);
+    const heartbeat = groups
+      .flatMap((g) => g.findAll('label'))
+      .find(
+        (l) => l.find('input').exists() && l.text().includes('心跳') && !l.text().includes('Token'),
+      )!;
+    await heartbeat.get('input').setValue(false);
     expect(wrapper.text()).toContain('已选择 1 项凭证');
     await tokens[0].setValue(false);
     expect(wrapper.text()).toContain('未选择认证凭证');

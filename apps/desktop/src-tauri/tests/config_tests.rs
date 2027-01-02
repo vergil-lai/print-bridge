@@ -72,6 +72,7 @@ fn agent_config_json_roundtrips() {
             allowed_ips: vec!["127.0.0.1".to_string(), "192.168.1.0/24".to_string()],
         },
         printing: PrintingConfig {
+            profiles: vec![],
             track_jobs: true,
             report_job_status: false,
             default_printer: Some("TSC TE244".to_string()),
@@ -187,9 +188,15 @@ fn agent_config_save_and_load_roundtrips() {
         std::process::id()
     ));
     let _ = fs::remove_file(&path);
-    let config = AgentConfig::default();
-
+    let mut config = AgentConfig::default();
+    config.printing.profiles=serde_json::from_str(r#"[{"id":"label","name":"标签","printer_name":"XP","paper":{"width_mm":60,"height_mm":40},"compatibility":"bitmap","duplex":"simplex","color_mode":"monochrome","orientation":"landscape","scale":"shrink"}]"#).unwrap();
     config.save(&path).unwrap();
+    let mut invalid = config.clone();
+    invalid
+        .printing
+        .profiles
+        .push(config.printing.profiles[0].clone());
+    assert!(invalid.save(&path).is_err());
     let loaded = AgentConfig::load(&path).unwrap();
 
     assert_eq!(loaded, config);

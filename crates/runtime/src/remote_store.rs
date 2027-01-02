@@ -210,8 +210,17 @@ impl RemoteStore {
         event: &NewRemoteStatusEvent<'_>,
         target: &str,
     ) -> rusqlite::Result<Option<RemoteStatusEvent>> {
-        let event_id = Uuid::now_v7().to_string();
         let conn = self.conn.lock().expect("remote store mutex poisoned");
+        Self::insert_status_locked(&conn, event, target)
+    }
+
+    /// 允许接收失败与去重记录在同一事务中持久化。
+    pub(crate) fn insert_status_locked(
+        conn: &Connection,
+        event: &NewRemoteStatusEvent<'_>,
+        target: &str,
+    ) -> rusqlite::Result<Option<RemoteStatusEvent>> {
+        let event_id = Uuid::now_v7().to_string();
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO remote_status_events (
                 event_id, job_id, request_id, batch_id, status, message, occurred_at,
@@ -234,7 +243,7 @@ impl RemoteStore {
             return Ok(None);
         }
 
-        Self::find_status_event_locked(&conn, &event_id)
+        Self::find_status_event_locked(conn, &event_id)
     }
 
     /// 读取到达重试时间的待投递状态事件。

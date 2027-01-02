@@ -93,6 +93,8 @@ pub enum ColorMode {
 /// 后端提交单个 PDF 打印任务所需的选项。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrintOptions {
+    #[serde(default)]
+    pub profile: Option<Box<crate::profiles::PrintProfile>>,
     /// 连续定位测试必须单面、原尺寸输出。
     #[serde(default)]
     pub alignment_test: bool,
@@ -162,6 +164,25 @@ pub type QueueQuery<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> +
 
 /// 队列 worker 和功能入口使用的平台打印抽象。
 pub trait PrintBackend {
+    /// 方案绑定必须与本地设备选择器使用同一命名空间。
+    fn profile_queues(&self) -> QueueQuery<PrintResult<Vec<PrinterInfo>>> {
+        self.list_queues()
+    }
+
+    /// 只读检查方案与设备的兼容性，平台可进一步验证驱动设置。
+    fn check_profile(&self, options: PrintOptions) -> QueueQuery<PrintResult<()>> {
+        let duplex = options.duplex;
+        if duplex.is_double_sided() {
+            let query = self.duplex_modes(options.printer_name, Some(options.paper));
+            return Box::pin(async move {
+                if !query.await?.is_some_and(|m| m.contains(&duplex)) {
+                    return Err(PrintError::DuplexNotSupported);
+                }
+                Ok(())
+            });
+        }
+        Box::pin(async { Ok(()) })
+    }
     /// 返回已确认的翻转方向。空列表表示仅单面，None 表示无法判断。
     fn duplex_modes(
         &self,

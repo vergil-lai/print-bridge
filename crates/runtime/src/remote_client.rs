@@ -52,7 +52,7 @@ impl RemoteClient {
         let response = headers(
             self.client.post(target.url.clone()),
             target.token,
-            Some(target.device_id),
+            (!target.device_id.is_empty()).then_some(target.device_id),
             target.device_name,
             test,
         )
@@ -234,6 +234,23 @@ impl<'a> StatusReportBody<'a> {
                     crate::remote_store::RemoteReportStatus::Failed,
                     Some(crate::tracking::COLOR_MODE_NOT_SUPPORTED),
                 ) => Some(crate::protocol::ErrorCode::ColorModeNotSupported),
+                (crate::remote_store::RemoteReportStatus::Failed, Some(code)) => {
+                    use crate::protocol::ErrorCode::*;
+                    serde_json::from_value(serde_json::json!(code))
+                        .ok()
+                        .filter(|c| {
+                            matches!(
+                                c,
+                                InvalidProfile
+                                    | ProfileNotFound
+                                    | BatchTooLarge
+                                    | CopiesOutOfRange
+                                    | PrinterNotFound
+                                    | PaperNotFound
+                                    | PrintFailed
+                            )
+                        })
+                }
                 _ => None,
             },
             // Pending events from older versions may contain a URL or a driver error.
@@ -355,4 +372,10 @@ fn legacy_failure_does_not_forward_sensitive_pending_errors() {
     };
     let body = serde_json::to_value(StatusReportBody::new(&cfg.remote, &event)).unwrap();
     assert_eq!(body["error_code"], "COLOR_MODE_NOT_SUPPORTED");
+    let event = RemoteStatusEvent {
+        message: Some("PROFILE_NOT_FOUND".into()),
+        ..event
+    };
+    let body = serde_json::to_value(StatusReportBody::new(&cfg.remote, &event)).unwrap();
+    assert_eq!(body["error_code"], "PROFILE_NOT_FOUND");
 }

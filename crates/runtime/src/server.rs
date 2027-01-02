@@ -285,6 +285,30 @@ async fn handle_client_text(
         }
     };
 
+    let request_id = match &message {
+        ClientMessage::GetProfiles { request_id }
+        | ClientMessage::Print { request_id, .. }
+        | ClientMessage::PrintBatch { request_id, .. } => request_id.clone(),
+        _ => return handle_message(state, message, origin).await,
+    };
+    // 枚举、等待驱动槽位以及混合批次的全部预检共用一次 SDK 时间预算。
+    tokio::time::timeout_at(preflight_deadline(), handle_message(state, message, origin))
+        .await
+        .unwrap_or_else(|_| {
+            ClientTextOutcome::response(ServerMessage::Error {
+                request_id: Some(request_id),
+                error_code: ErrorCode::PrintFailed,
+                message: "Printer preflight timed out".into(),
+            })
+        })
+}
+
+/// 处理已解析的请求，取得队列锁后同步完成入队和响应。
+async fn handle_message(
+    state: &AgentState,
+    message: ClientMessage,
+    origin: Option<&str>,
+) -> ClientTextOutcome {
     match message {
         ClientMessage::SubscribeJobTracking {
             request_id,
@@ -297,7 +321,22 @@ async fn handle_client_text(
             time,
             agent_status: "ready".to_string(),
             agent_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            capabilities: Some(serde_json::json!({"printProfiles":true})),
         }),
+        ClientMessage::GetProfiles { request_id } => {
+            let profiles = state.config.read().await.printing.profiles.clone();
+            ClientTextOutcome::response(match crate::profiles::inspect(state, &profiles).await {
+                Ok(profiles) => ServerMessage::Profiles {
+                    request_id,
+                    profiles,
+                },
+                Err(error_code) => ServerMessage::Error {
+                    request_id: Some(request_id),
+                    error_code,
+                    message: "Cannot enumerate printers".into(),
+                },
+            })
+        }
         ClientMessage::GetPrintersList { request_id } => match state.printing.list_printers() {
             Ok(mut printers) => {
                 if let Some(default_printer) =
@@ -368,7 +407,7 @@ async fn handle_client_text(
                 }
             };
 
-            let duplex_modes = query_duplex_modes(state, &printer.name, None, duplex_deadline())
+            let duplex_modes = query_duplex_modes(state, &printer.name, None, preflight_deadline())
                 .await
                 .unwrap_or_default();
             ClientTextOutcome::response(ServerMessage::PrinterInfo {
@@ -393,7 +432,19 @@ async fn handle_client_text(
 
             ClientTextOutcome::response(ServerMessage::PrintQueue { request_id, jobs })
         }
-        ClientMessage::Print { request_id, job } => {
+        ClientMessage::Print {
+            request_id,
+            mut job,
+        } => {
+            if let Err(error_code) =
+                crate::profiles::prepare(state, std::slice::from_mut(&mut job)).await
+            {
+                return ClientTextOutcome::response(ServerMessage::Error {
+                    request_id: Some(request_id),
+                    error_code,
+                    message: format!("Print preflight: {error_code:?}"),
+                });
+            }
             let max_file_size_mb = state.config.read().await.limits.max_file_size_mb;
             if let Err(error) = job.validate_for_acceptance(max_file_size_mb) {
                 return ClientTextOutcome::response(job_validation_error_response(
@@ -441,7 +492,7 @@ async fn handle_client_text(
         ClientMessage::PrintBatch {
             request_id,
             batch_id,
-            jobs,
+            mut jobs,
         } => {
             let max_batch_jobs = state.config.read().await.limits.max_batch_jobs;
             if jobs.len() > max_batch_jobs {
@@ -452,6 +503,13 @@ async fn handle_client_text(
                 });
             }
             let max_file_size_mb = state.config.read().await.limits.max_file_size_mb;
+            if let Err(error_code) = crate::profiles::prepare(state, &mut jobs).await {
+                return ClientTextOutcome::response(ServerMessage::Error {
+                    request_id: Some(request_id),
+                    error_code,
+                    message: format!("Print preflight: {error_code:?}"),
+                });
+            }
             for job in &jobs {
                 if let Err(error) = job.validate_for_acceptance(max_file_size_mb) {
                     return ClientTextOutcome::response(job_validation_error_response(
@@ -548,7 +606,7 @@ fn html_local_origin(
 }
 
 /// 为 SDK 的默认请求超时留出收发消息的时间。
-fn duplex_deadline() -> tokio::time::Instant {
+fn preflight_deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + std::time::Duration::from_secs(2)
 }
 
@@ -584,8 +642,11 @@ async fn check_duplex(state: &AgentState, jobs: &[PrintJobInput]) -> Result<(), 
         )
     };
     let mut checked = HashMap::new();
-    let deadline = duplex_deadline();
+    let deadline = preflight_deadline();
     for job in jobs {
+        if job.resolved_profile.is_some() {
+            continue;
+        }
         let Some(duplex) = job.duplex.filter(|mode| mode.is_double_sided()) else {
             continue;
         };
@@ -748,7 +809,7 @@ mod tests {
         );
         let capacity = state.duplex_slots.available_permits();
         let result =
-            super::query_duplex_modes(&state, "Stalled", None, super::duplex_deadline()).await;
+            super::query_duplex_modes(&state, "Stalled", None, super::preflight_deadline()).await;
         assert_eq!(result.unwrap(), None);
         assert_eq!(state.duplex_slots.available_permits(), capacity);
     }
@@ -1045,6 +1106,118 @@ mod tests {
         assert!(!json.contains(r#""status":"success""#));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn stalled_profile_checks_time_out_before_sdk_without_late_admission() {
+        let mut config = AgentConfig::default();
+        config.printing.profiles = serde_json::from_value(serde_json::json!([
+            {"id":"label","name":"标签","printer_name":"Mono","paper":{"width_mm":60,"height_mm":40}}
+        ])).unwrap();
+        let state = AgentState::with_printing(
+            config,
+            Box::new(ListingPrintBackend {
+                printers: vec![PrinterInfo::new("Mono".into(), false)],
+                ..Default::default()
+            }),
+        );
+        let slots = state
+            .duplex_slots
+            .acquire_many(state.duplex_slots.available_permits() as u32)
+            .await
+            .unwrap();
+        for request in [
+            r#"{"type":"get_profiles","request_id":"q"}"#,
+            r#"{"type":"print","request_id":"q","job_id":"a","format":"raw-html","html":"a","profile":"label"}"#,
+            r#"{"type":"print_batch","request_id":"q","batch_id":"b","jobs":[{"job_id":"a","format":"raw-html","html":"a","profile":"label"}]}"#,
+        ] {
+            let start = tokio::time::Instant::now();
+            let result = super::handle_client_text(&state, request, None).await;
+            assert!(start.elapsed().as_millis() < 3000);
+            let response = serde_json::json!(result.response);
+            assert_eq!(response["request_id"], "q");
+            assert_eq!(response["error_code"], "PRINT_FAILED");
+        }
+        drop(slots);
+        assert!(state.queue.lock().await.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn profile_routing_is_atomic_and_raw_uses_only_device() {
+        use serde_json::json;
+        let mut config = AgentConfig::default();
+        config.printing.default_printer = Some("Other".into());
+        config.printing.profiles=serde_json::from_value(json!([
+          {"id":"Label","name":"标签","printer_name":if cfg!(windows) {"MONO"} else {"Mono"},"paper":{"width_mm":60,"height_mm":40},"color_mode":"monochrome","orientation":"portrait","scale":"actual"},
+          {"id":"lost","name":"丢失","printer_name":"Removed","paper":{"width_mm":60,"height_mm":40}},
+          {"id":"two","name":"双面","printer_name":"Mono","paper":{"width_mm":60,"height_mm":40},"duplex":"long-edge"}
+        ])).unwrap();
+        let state = AgentState::with_printing(
+            config,
+            Box::new(ListingPrintBackend {
+                printers: vec![PrinterInfo::new("Mono".into(), false)],
+                ..Default::default()
+            }),
+        );
+        let response =
+            super::handle_client_text(&state, r#"{"type":"get_profiles","request_id":"q"}"#, None)
+                .await;
+        let data = json!(response.response);
+        assert_eq!(
+            data["profiles"][0],
+            json!({"id":"Label","name":"标签","available":true})
+        );
+        assert_eq!(data["profiles"][1]["error_code"], "PRINTER_NOT_FOUND");
+        assert_eq!(data["profiles"][2]["error_code"], "DUPLEX_NOT_SUPPORTED");
+        let mut request = json!({"type":"print_batch","request_id":"r","batch_id":"b","jobs":[
+            {"job_id":"1","format":"raw-html","html":"abc","printer_name":"Other","profile":"LABEL","paper":{"width_mm":210,"height_mm":297},"copies":3,"color_mode":"color","duplex":"long-edge"},
+            {"job_id":"2","format":"raw","data_base64":"QQ==","profile":"two"},
+            {"job_id":"3","format":"raw","data_base64":"Qg==","printer_name":"Other"}
+        ]});
+        for (id, code) in [
+            (json!(null), "INVALID_PROFILE"),
+            (json!(3), "INVALID_PROFILE"),
+            (json!(""), "INVALID_PROFILE"),
+            (json!("missing"), "PROFILE_NOT_FOUND"),
+            (json!("lost"), "PRINTER_NOT_FOUND"),
+        ] {
+            request["jobs"][1]["profile"] = id;
+            let out = super::handle_client_text(&state, &request.to_string(), None).await;
+            assert_eq!(json!(out.response)["error_code"], code);
+            assert!(state.queue.lock().await.snapshot().is_empty());
+        }
+        request["jobs"][1]["profile"] = json!("two");
+        let mut mixed = request.clone();
+        for n in [0, 101] {
+            mixed["jobs"][2] = json!({"job_id":"3","format":"raw-html","html":"legacy","copies":n});
+            let out = super::handle_client_text(&state, &mixed.to_string(), None).await;
+            assert_eq!(json!(out.response)["error_code"], "COPIES_OUT_OF_RANGE");
+            assert!(state.queue.lock().await.snapshot().is_empty());
+        }
+        for n in [1, 99, 100] {
+            mixed["jobs"][2]["copies"] = json!(n);
+            let mut jobs: Vec<crate::protocol::PrintJobInput> =
+                serde_json::from_value(mixed["jobs"].clone()).unwrap();
+            crate::profiles::prepare(&state, &mut jobs).await.unwrap();
+        }
+        let out = super::handle_client_text(&state, &request.to_string(), None).await;
+        assert_eq!(out.attempts.len(), 3);
+        state.config.write().await.printing.profiles.clear();
+        let mut q = state.queue.lock().await;
+        let doc = q.pop_next().unwrap().job;
+        assert_eq!(doc.printer_name.as_deref(), Some("Mono"));
+        assert_eq!(doc.copies, Some(3));
+        assert_eq!(doc.paper.unwrap().width_mm, 40.);
+        assert_eq!(json!(doc.color_mode), "monochrome");
+        assert_eq!(json!(doc.duplex), "default");
+        assert_eq!(doc.resolved_profile.unwrap().name, "标签");
+        let raw = q.pop_next().unwrap().job;
+        assert_eq!(raw.printer_name.as_deref(), Some("Mono"));
+        assert!(raw.color_mode.is_none() && raw.paper.is_none() && raw.duplex.is_none());
+        assert_eq!(
+            q.pop_next().unwrap().job.printer_name.as_deref(),
+            Some("Other")
+        );
+    }
+
     #[tokio::test]
     async fn pong_reports_the_running_agent_version() {
         let state = AgentState::new(AgentConfig::default());
@@ -1053,7 +1226,7 @@ mod tests {
             serde_json::to_value(reply.response).unwrap(),
             serde_json::json!({
                 "type": "pong", "time": 42, "agent_status": "ready",
-                "agent_version": env!("CARGO_PKG_VERSION")
+                "agent_version": env!("CARGO_PKG_VERSION"),"capabilities":{"printProfiles":true}
             })
         );
     }
@@ -1247,6 +1420,8 @@ mod tests {
                     wait_ms: None,
                     duplex: None,
                     color_mode: None,
+                    profile: None,
+                    resolved_profile: None,
                     copies: Some(1),
                     paper: None,
                 },

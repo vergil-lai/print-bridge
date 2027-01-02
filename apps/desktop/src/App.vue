@@ -26,6 +26,7 @@ import {
   Monitor,
   Moon,
   Printer,
+  Layers,
   RefreshCw,
   RotateCw,
   Save,
@@ -70,6 +71,7 @@ import type {
   ImportPreview,
   PaperInfo,
   PrinterInfo,
+  PrintProfile,
   JobEvent,
   TaskHistoryEvent,
   TaskHistoryJob,
@@ -118,6 +120,8 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import DeviceStatus from '@/components/DeviceStatus.vue';
 import TrackingSummary from '@/components/TrackingSummary.vue';
+import PrintProfiles from '@/components/PrintProfiles.vue';
+import ProfileSettings from '@/components/ProfileSettings.vue';
 import PrinterCompatibility from '@/components/PrinterCompatibility.vue';
 import CliIntegrationRow from '@/components/CliIntegrationRow.vue';
 import StatusDoctorSheet from '@/components/StatusDoctorSheet.vue';
@@ -189,6 +193,7 @@ function mergeDraft(draft: AgentConfig, original: AgentConfig, current: AgentCon
 }
 const pages = [
   { value: 'settings', label: 'settings', icon: Settings2 },
+  { value: 'profiles', label: 'pf.title', icon: Layers },
   { value: 'remote', label: 'remote', icon: Cloud },
   { value: 'website-whitelist', label: 'websiteWhitelist', icon: Globe },
   { value: 'ip-whitelist', label: 'ipWhitelist', icon: Network },
@@ -237,6 +242,9 @@ const showEmptyPasswordTokenConfirm = ref(false);
 const exportPassword = ref('');
 const importPassword = ref('');
 const importPath = ref('');
+const keepBindings = ref(true);
+const savingProfiles = ref(false);
+const savedProfiles = computed(() => config.value?.printing.profiles ?? []);
 const importPreview = ref<ImportPreview | null>(null);
 const importErrorMessage = ref('');
 const exportOptions = ref<ExportConfigOptions>(defaultExportOptions());
@@ -429,6 +437,7 @@ function normalizeConfig(value: AgentConfig): AgentConfig {
 
 function defaultExportOptions(): ExportConfigOptions {
   return {
+    profiles: true,
     service_port: true,
     allowed_origins: true,
     allowed_ips: true,
@@ -585,6 +594,7 @@ async function runExportConfig(): Promise<void> {
 }
 
 function openImportDialog(): void {
+  keepBindings.value = true;
   importPassword.value = '';
   importPath.value = '';
   importPreview.value = null;
@@ -616,7 +626,11 @@ async function handlePreviewConfigImport(): Promise<void> {
   successMessage.value = '';
 
   try {
-    importPreview.value = await previewConfigImport(importPath.value, importPassword.value);
+    importPreview.value = await previewConfigImport(
+      importPath.value,
+      importPassword.value,
+      !keepBindings.value,
+    );
   } catch (error) {
     importPreview.value = null;
     importErrorMessage.value = error instanceof Error ? error.message : t('importPreviewFailed');
@@ -634,7 +648,12 @@ async function handleImportConfig(): Promise<void> {
 
   try {
     loadSnapshot(
-      await importConfigFile(importPath.value, importPassword.value, importPreview.value.file_hash),
+      await importConfigFile(
+        importPath.value,
+        importPassword.value,
+        importPreview.value.file_hash,
+        !keepBindings.value,
+      ),
     );
     showImportDialog.value = false;
     successMessage.value = t('configImported');
@@ -680,6 +699,27 @@ async function loadAppVersion(): Promise<void> {
     appVersion.value = await getVersion();
   } catch {
     appVersion.value = null;
+  }
+}
+
+/** 只保存方案，不把设置页的未保存内容或建议打印机一并写回。 */
+async function persistProfiles(profiles: PrintProfile[]) {
+  if (!config.value || busy.value) throw new Error(t('configConflict'));
+  savingProfiles.value = true;
+  try {
+    const current = await getConfig();
+    if (
+      JSON.stringify(current.printing.profiles ?? []) !==
+      JSON.stringify(baseline.printing.profiles ?? [])
+    )
+      throw new Error(t('configConflict'));
+    const next = snapshot(current);
+    next.printing.profiles = profiles;
+    const saved = await saveConfig(next, current);
+    baseline.printing.profiles = snapshot(saved).printing.profiles;
+    config.value.printing.profiles = saved.printing.profiles;
+  } finally {
+    savingProfiles.value = false;
   }
 }
 
@@ -1428,6 +1468,7 @@ const busy = computed(
   () =>
     restarting.value ||
     saving.value ||
+    savingProfiles.value ||
     savingWhitelist.value ||
     importingConfig.value ||
     exportingConfig.value ||
@@ -1889,6 +1930,14 @@ onBeforeUnmount(releaseUpdate);
           </Card>
         </TabsContent>
 
+        <TabsContent value="profiles">
+          <PrintProfiles
+            v-if="config"
+            :profiles="savedProfiles"
+            :windows="!!config.printing.bitmap_printers"
+            :persist="persistProfiles"
+          />
+        </TabsContent>
         <TabsContent value="remote">
           <Card>
             <CardContent
@@ -2356,7 +2405,23 @@ onBeforeUnmount(releaseUpdate);
                   </div>
                   <DialogDescription class="mt-2 grid gap-1 border-b pb-3 text-sm wrap-anywhere">
                     <span class="font-mono">{{ selectedTask.job_id }}</span>
-                    <span
+                    <template v-if="selectedTask.profile">
+                      <strong
+                        >{{ selectedTask.profile.name }} · {{ selectedTask.profile.id }}</strong
+                      >
+                      <ProfileSettings
+                        v-if="selectedTask.profile.paper"
+                        :profile="selectedTask.profile"
+                        :windows="!!config?.printing.bitmap_printers"
+                      />
+                    </template>
+                    <span v-if="selectedTask.profile"
+                      >{{ selectedTask.profile.printer_name
+                      }}<template v-if="selectedTask.profile.paper">
+                        · {{ selectedTask.copies }} {{ t('copiesUnit') }}</template
+                      ></span
+                    >
+                    <span v-else
                       >{{ selectedTask.printer_name ?? '-' }} ·
                       {{ selectedTask.paper_name ?? '-' }} · {{ selectedTask.copies ?? '-' }}
                       {{ t('copiesUnit') }}</span
@@ -2477,6 +2542,14 @@ onBeforeUnmount(releaseUpdate);
             <DialogTitle class="text-base font-semibold">{{ t('exportConfig') }}</DialogTitle>
           </CardHeader>
           <CardContent class="grid gap-4">
+            <fieldset class="grid gap-2 text-sm">
+              <legend class="mb-2 font-semibold">{{ t('pf.title') }}</legend>
+              <label class="flex items-center gap-2"
+                ><input type="checkbox" v-model="exportOptions.profiles" />{{
+                  t('pf.all', { count: config?.printing.profiles?.length ?? 0 })
+                }}</label
+              >
+            </fieldset>
             <div class="grid gap-4 sm:grid-cols-2">
               <fieldset class="grid content-start gap-3">
                 <legend class="mb-3 text-sm font-semibold">{{ t('exportLocal') }}</legend>
@@ -2607,6 +2680,7 @@ onBeforeUnmount(releaseUpdate);
               <Input
                 id="import-password"
                 v-model="importPassword"
+                :disabled="previewingConfigImport || importingConfig"
                 type="password"
                 @update:model-value="resetImportPreview"
               />
@@ -2623,10 +2697,32 @@ onBeforeUnmount(releaseUpdate);
               class="flex min-h-0 flex-col gap-2 rounded-md border bg-muted/20 p-3"
             >
               <div class="shrink-0 text-sm font-medium">{{ t('importChanges') }}</div>
-              <div v-if="importPreview.items.length === 0" class="text-sm text-muted-foreground">
+              <label v-if="importPreview.profiles?.length" class="flex items-center gap-2 text-sm"
+                ><input
+                  v-model="keepBindings"
+                  type="checkbox"
+                  :disabled="previewingConfigImport || importingConfig"
+                  @change="handlePreviewConfigImport"
+                />{{ t('pf.keep') }}</label
+              >
+              <div
+                v-if="!importPreview.profiles?.length && importPreview.items.length === 0"
+                class="text-sm text-muted-foreground"
+              >
                 {{ t('noImportChanges') }}
               </div>
               <div v-else class="grid max-h-[35vh] min-h-0 gap-2 overflow-y-auto pr-1">
+                <div
+                  v-for="(item, index) in importPreview.profiles"
+                  :key="index"
+                  class="grid gap-1 text-sm wrap-anywhere"
+                >
+                  <strong>{{ t('pf.' + item.action) }} · {{ item.name }} ({{ item.id }})</strong>
+                  <span>{{ item.printer_name }}</span>
+                  <span v-if="item.error" class="text-amber-700 dark:text-amber-400">{{
+                    t('pf.' + item.error, item.error)
+                  }}</span>
+                </div>
                 <div v-for="item in importPreview.items" :key="item.key" class="grid gap-1 text-sm">
                   <div class="font-medium">{{ item.label }}</div>
                   <div class="wrap-anywhere text-muted-foreground">
@@ -2654,7 +2750,8 @@ onBeforeUnmount(releaseUpdate);
               <Button
                 :disabled="
                   !importPreview ||
-                  importPreview.items.length === 0 ||
+                  (!importPreview.items.length &&
+                    !importPreview.profiles?.some((p) => p.action !== 'skip')) ||
                   previewingConfigImport ||
                   importingConfig
                 "

@@ -86,6 +86,16 @@ impl TaskHistoryStore {
         attempt: Option<&str>,
         event: &NewTaskHistoryEvent<'_>,
     ) -> rusqlite::Result<()> {
+        self.record_for_profile(attempt, event, None)
+    }
+
+    /// 只在首次入队写入生效的方案，状态更新不能覆盖历史快照。
+    pub(crate) fn record_for_profile(
+        &self,
+        attempt: Option<&str>,
+        event: &NewTaskHistoryEvent<'_>,
+        profile: Option<String>,
+    ) -> rusqlite::Result<()> {
         let key = attempt
             .map(str::to_owned)
             .unwrap_or_else(|| format!("legacy/{}", event.job_id));
@@ -121,8 +131,8 @@ impl TaskHistoryStore {
         transaction.execute(
             "INSERT INTO task_history_jobs (
                 job_id, request_id, batch_id, source, current_status, current_message,
-                printer_name, paper_name, copies, created_at, updated_at, finished_at, row_key
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)
+                printer_name, paper_name, copies, created_at, updated_at, finished_at, row_key, profile_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)
             ON CONFLICT(row_key) DO UPDATE SET
                 request_id = COALESCE(excluded.request_id, task_history_jobs.request_id),
                 batch_id = COALESCE(excluded.batch_id, task_history_jobs.batch_id),
@@ -145,7 +155,7 @@ impl TaskHistoryStore {
                 event.paper_name,
                 event.copies,
                 event.occurred_at,
-                finished_at,key,
+                finished_at,key,profile,
             ],
         )?;
 
@@ -158,7 +168,7 @@ impl TaskHistoryStore {
         let mut stmt = conn.prepare(
             "SELECT
                 job_id, request_id, batch_id, source, current_status, current_message,
-                printer_name, paper_name, copies, created_at, updated_at, finished_at, tracking_json
+                printer_name, paper_name, copies, created_at, updated_at, finished_at, tracking_json, profile_json
             FROM task_history_jobs WHERE hidden=0
             ORDER BY updated_at DESC, job_id DESC
             LIMIT ?1",
@@ -176,13 +186,13 @@ impl TaskHistoryStore {
     ) -> rusqlite::Result<Vec<TaskHistoryRow>> {
         const SELECT: &str = "SELECT
             job_id, request_id, batch_id, source, current_status, current_message,
-            printer_name, paper_name, copies, created_at, updated_at, finished_at, tracking_json,
+            printer_name, paper_name, copies, created_at, updated_at, finished_at, tracking_json, profile_json,
             row_key FROM task_history_jobs WHERE hidden=0";
         const ORDER: &str = "ORDER BY updated_at DESC, job_id DESC, row_key DESC LIMIT ?1";
         let conn = self.lock_conn()?;
         let read = |row: &rusqlite::Row<'_>| {
             Ok(TaskHistoryRow {
-                row_key: row.get(13)?,
+                row_key: row.get(14)?,
                 job: Self::row_to_job(row)?,
             })
         };
@@ -328,6 +338,17 @@ impl TaskHistoryStore {
               payload TEXT NOT NULL, retries INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0,
               UNIQUE(attempt_id,seq));
             CREATE INDEX IF NOT EXISTS idx_job_outbox_due ON job_outbox(target,due);")?;
+        if !conn
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('task_history_jobs') WHERE name='profile_json'",
+            )?
+            .exists([])?
+        {
+            conn.execute(
+                "ALTER TABLE task_history_jobs ADD COLUMN profile_json TEXT",
+                [],
+            )?;
+        }
         if !conn
             .prepare("SELECT 1 FROM pragma_table_info('task_history_jobs') WHERE name='hidden'")?
             .exists([])?
@@ -555,6 +576,9 @@ impl TaskHistoryStore {
             created_at: row.get(9)?,
             updated_at: row.get(10)?,
             finished_at: row.get(11)?,
+            profile: row
+                .get::<_, Option<String>>(13)?
+                .and_then(|s| serde_json::from_str(&s).ok()),
             tracking: row
                 .get::<_, Option<String>>(12)?
                 .and_then(|v| serde_json::from_str::<Attempt>(&v).ok())
