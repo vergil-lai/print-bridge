@@ -34,22 +34,13 @@ vi.mock('@/api', () => api);
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: vi.fn().mockResolvedValue('0.2.6') }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }));
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }));
-vi.mock('@/updater', () => ({
-  checkForAppUpdate: vi.fn(),
-  downloadAndInstallAppUpdate: vi.fn(),
-  relaunchApp: vi.fn(),
-  toUpdateInfo: vi.fn(),
-}));
+vi.mock('@tauri-apps/plugin-process', () => ({ relaunch: vi.fn() }));
 vi.mock('@/onboarding', () => ({
   useOnboarding: () => ({ replayOnboarding: vi.fn(), stopOnboarding: vi.fn() }),
 }));
 
-import {
-  checkForAppUpdate,
-  downloadAndInstallAppUpdate,
-  relaunchApp,
-  toUpdateInfo,
-} from '@/updater';
+import type { UpdateState } from '@/updater';
+import { relaunch as relaunchApp } from '@tauri-apps/plugin-process';
 import { open } from '@tauri-apps/plugin-dialog';
 import App from './App.vue';
 import HeartbeatSettings from '@/components/HeartbeatSettings.vue';
@@ -252,7 +243,8 @@ describe('App integration', () => {
 
   describe('window and appearance', () => {
     const invoke = vi.fn().mockResolvedValue(undefined);
-    let send: (action: { close: number } | { navigate: string }) => void;
+    const release = { version: '0.3.1', currentVersion: '0.2.6', body: '改进打印效果' };
+    let send: (action: { close: number } | { navigate: string } | { update: UpdateState }) => void;
     let app: ReturnType<typeof mountApp>;
     const choice = (text: string) => app.findAll('button').find((b) => b.text() === text)!;
     const action = (text: string) => app.findAllComponents(Button).find((b) => b.text() === text)!;
@@ -694,30 +686,90 @@ describe('App integration', () => {
       resolved(true, 2);
     });
 
+    it('shows background releases in the sidebar and About until withdrawn', async () => {
+      await start();
+      const nav = app.get('.pb-nav');
+      expect(nav.text()).not.toContain('新版本');
+      send({ update: { available: release } });
+      await nextTick();
+      expect(nav.text()).toContain('新版本');
+      expect(app.get('[data-tour="about"]').text()).toContain('检测到新版本：0.3.1');
+      expect(app.text()).toContain(release.body);
+      expect(action('更新到 v0.3.1')).toBeDefined();
+      expect(invoke.mock.calls.map(([cmd]) => cmd)).not.toContain('check_for_update');
+
+      send({ update: 'current' });
+      await nextTick();
+      expect(nav.text()).not.toContain('新版本');
+      expect(app.text()).not.toContain('更新到 v0.3.1');
+      expect(app.text()).not.toContain(release.body);
+    });
+
+    it('keeps a release received during a failed manual check and revalidates on install', async () => {
+      await start();
+      invoke.mockImplementationOnce(async () => {
+        send({ update: { available: release } });
+        throw new Error('offline');
+      });
+      await action('检查更新').trigger('click');
+      await flushPromises();
+      expect(app.text()).toContain('offline');
+      expect(app.get('.pb-nav').text()).toContain('新版本');
+      invoke.mockImplementationOnce(async () => {
+        send({ update: { available: { ...release, version: '0.3.2' } } });
+      });
+      await action('更新到 v0.3.1').trigger('click');
+      await flushPromises();
+      expect(invoke).toHaveBeenLastCalledWith(
+        'install_update',
+        { version: '0.3.1', progress: expect.anything() },
+        undefined,
+      );
+      expect(action('更新到 v0.3.2')).toBeDefined();
+      expect(action('重启应用')).toBeUndefined();
+    });
+
+    it('restores pending restart on reopen and keeps it after a restart failure', async () => {
+      await start();
+      send({ update: 'installed' });
+      await nextTick();
+      vi.mocked(relaunchApp).mockRejectedValueOnce(new Error('restart failed'));
+      await action('重启应用').trigger('click');
+      await flushPromises();
+      expect(app.text()).toContain('restart failed');
+      expect(action('重启应用')).toBeDefined();
+      expect(action('检查更新')).toBeUndefined();
+      expect(app.get('.pb-nav').text()).not.toContain('新版本');
+    });
+
     it('blocks close during installation and restarts only once', async () => {
       await start();
-      const update = { version: 'test', close: vi.fn().mockResolvedValue(undefined) };
-      vi.mocked(checkForAppUpdate, { partial: true }).mockResolvedValueOnce(update);
-      vi.mocked(toUpdateInfo).mockReturnValueOnce({ version: 'test', currentVersion: 'old' });
+      invoke.mockImplementationOnce(async () => {
+        send({ update: { available: release } });
+      });
       let finish!: () => void;
-      vi.mocked(downloadAndInstallAppUpdate).mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            finish = () => resolve({ downloadedBytes: 10, contentLength: 10 });
+      invoke.mockImplementationOnce(
+        (_, { progress }) =>
+          new Promise<void>((resolve) => {
+            progress.onmessage({ downloadedBytes: 50, contentLength: 100 });
+            finish = resolve;
           }),
       );
       await action('检查更新').trigger('click');
       await flushPromises();
-      await action('更新到 vtest').trigger('click');
+      expect(invoke).toHaveBeenLastCalledWith('check_for_update', {}, undefined);
+      expect(app.get('.pb-nav').text()).toContain('新版本');
+      await action('更新到 v0.3.1').trigger('click');
+      expect(app.find('[style*="width: 50%"]').exists()).toBe(true);
       send({ close: 1 });
       resolved(false);
+      send({ update: 'installed' });
       finish();
       await flushPromises();
+      expect(app.get('.pb-nav').text()).not.toContain('新版本');
       await action('重启应用').trigger('click');
       await action('重启应用').trigger('click');
       expect(relaunchApp).toHaveBeenCalledOnce();
-      app.unmount();
-      expect(update.close).toHaveBeenCalledOnce();
     });
 
     it('hands a changed port to relaunch without destroying the window again', async () => {

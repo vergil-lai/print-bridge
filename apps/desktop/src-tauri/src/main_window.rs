@@ -1,3 +1,4 @@
+use crate::update_check::{UpdateState, Updates};
 use std::sync::Mutex;
 use tauri::{
     ipc::Channel, AppHandle, Manager, RunEvent, WebviewWindow, WebviewWindowBuilder, WindowEvent,
@@ -34,6 +35,7 @@ pub(crate) struct Lifecycle {
 pub(crate) enum Action {
     Navigate(&'static str),
     Close(u32),
+    Update(UpdateState),
 }
 
 enum Open {
@@ -219,6 +221,16 @@ fn build(app: &AppHandle, generation: u32) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// 已打开的窗口直接接收新状态，重建窗口时由 main_ready 读取最新状态。
+pub(crate) fn set_update(app: &AppHandle, update: UpdateState) {
+    let channel = app.state::<Controller>().lock().unwrap().channel.clone();
+    if let Some(channel) = channel {
+        if let Err(err) = channel.send(Action::Update(update)) {
+            error!("cannot refresh main window update: {err}");
+        }
+    }
+}
+
 /// 仅接受当前主页面建立的单向事件通道。
 #[tauri::command]
 pub(crate) async fn main_ready(
@@ -237,6 +249,12 @@ pub(crate) async fn main_ready(
             )
         {
             return Err("unexpected main window");
+        }
+        let update = window.state::<Updates>().current();
+        if !matches!(update, UpdateState::Idle) {
+            if let Err(err) = channel.send(Action::Update(update)) {
+                error!("cannot restore main window update: {err}");
+            }
         }
         state.phase = Phase::Ready;
         state.channel.replace(channel)

@@ -13,7 +13,6 @@
     "dialog:default",
     "log:default",
     "opener:default",
-    "updater:default",
     "process:default"
   ]
 }

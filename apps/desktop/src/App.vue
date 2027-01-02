@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, onMounted, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import {
   Settings2,
@@ -84,12 +84,9 @@ import {
   checkForAppUpdate,
   downloadAndInstallAppUpdate,
   relaunchApp,
-  toUpdateInfo,
-  type UpdateInfo,
   type UpdateProgress,
-  type UpdateStatus,
+  type UpdateState,
 } from '@/updater';
-import type { Update } from '@tauri-apps/plugin-updater';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import HeartbeatSettings from '@/components/HeartbeatSettings.vue';
@@ -273,10 +270,13 @@ const webviewLabel = webview ?? 'WebView -';
 const activePort = ref<number | null>(listeningPort ?? null);
 const appVersion = ref<string | null>();
 const manualCopyInfo = ref('');
-const updateStatus = ref<UpdateStatus>('idle');
-const updateMessage = ref('');
-const availableUpdate = shallowRef<Update | null>(null);
-const updateInfo = ref<UpdateInfo | null>(null);
+const updateState = ref<UpdateState>('idle');
+const updateError = ref('');
+const checkingUpdate = ref(false);
+const installingUpdate = ref(false);
+const updateInfo = computed(() =>
+  typeof updateState.value === 'object' ? updateState.value.available : null,
+);
 const updateProgress = ref<UpdateProgress>({
   downloadedBytes: 0,
   contentLength: null,
@@ -317,10 +317,7 @@ const statusLabel = computed(() => {
 const showsSaveButton = computed(
   () => activeTab.value === 'settings' || activeTab.value === 'remote',
 );
-/** 更新器当前是否正在检查新版本。 */
-const checkingUpdate = computed(() => updateStatus.value === 'checking');
-/** 当前是否正在下载或安装更新。 */
-const installingUpdate = computed(() => updateStatus.value === 'downloading');
+const hasUpdate = computed(() => !!updateInfo.value);
 /** 更新安装下载进度百分比。 */
 const updateProgressPercent = computed(() => {
   const contentLength = updateProgress.value.contentLength;
@@ -1371,54 +1368,32 @@ function formatPaperLabel(paper: PaperInfo): string {
 
 /** 检查是否有可用的桌面应用更新。 */
 async function checkForUpdate(): Promise<void> {
-  if (checkingUpdate.value || busy.value) return;
-  updateStatus.value = 'checking';
-  updateMessage.value = '';
-  releaseUpdate();
-  updateInfo.value = null;
-  updateProgress.value = {
-    downloadedBytes: 0,
-    contentLength: null,
-  };
-
+  if (checkingUpdate.value || busy.value || updateState.value === 'installed') return;
+  checkingUpdate.value = true;
+  updateError.value = '';
   try {
-    const update = await checkForAppUpdate();
-    if (!update) {
-      updateStatus.value = 'not-available';
-      updateMessage.value = t('latestVersion');
-      return;
-    }
-
-    availableUpdate.value = update;
-    updateInfo.value = toUpdateInfo(update);
-    updateStatus.value = 'available';
-    updateMessage.value = `${t('updateAvailablePrefix')}${update.version}`;
+    await checkForAppUpdate();
   } catch (error) {
-    updateStatus.value = 'error';
-    updateMessage.value = error instanceof Error ? error.message : t('checkUpdateFailed');
+    updateError.value = error instanceof Error ? error.message : t('checkUpdateFailed');
+  } finally {
+    checkingUpdate.value = false;
   }
 }
 
-/** 下载并安装当前可用的更新。 */
+/** 下载并安装用户确认的版本。 */
 async function installAvailableUpdate(): Promise<void> {
-  if (busy.value || !availableUpdate.value) return;
-
-  updateStatus.value = 'downloading';
-  updateMessage.value = t('downloadingInstallingUpdate');
-  updateProgress.value = {
-    downloadedBytes: 0,
-    contentLength: null,
-  };
-
+  if (busy.value || checkingUpdate.value || !updateInfo.value) return;
+  installingUpdate.value = true;
+  updateError.value = '';
+  updateProgress.value = { downloadedBytes: 0, contentLength: null };
   try {
-    updateProgress.value = await downloadAndInstallAppUpdate(availableUpdate.value, (progress) => {
+    await downloadAndInstallAppUpdate(updateInfo.value.version, (progress) => {
       updateProgress.value = progress;
     });
-    updateStatus.value = 'installed';
-    updateMessage.value = t('updateInstalled');
   } catch (error) {
-    updateStatus.value = 'error';
-    updateMessage.value = error instanceof Error ? error.message : t('installUpdateFailed');
+    updateError.value = error instanceof Error ? error.message : t('installUpdateFailed');
+  } finally {
+    installingUpdate.value = false;
   }
 }
 
@@ -1430,8 +1405,7 @@ async function restartAfterUpdate(): Promise<void> {
     await relaunchApp();
   } catch (error) {
     restarting.value = false;
-    updateStatus.value = 'error';
-    updateMessage.value = error instanceof Error ? error.message : t('restartAppFailed');
+    updateError.value = error instanceof Error ? error.message : t('restartAppFailed');
   }
 }
 
@@ -1453,8 +1427,7 @@ async function openGitHubRepository(): Promise<void> {
   try {
     await openUrl(GITHUB_REPOSITORY_URL);
   } catch (error) {
-    updateStatus.value = 'error';
-    updateMessage.value = error instanceof Error ? error.message : t('openGithubFailed');
+    updateError.value = error instanceof Error ? error.message : t('openGithubFailed');
   }
 }
 
@@ -1463,8 +1436,7 @@ async function openReleaseNotes(): Promise<void> {
   try {
     await openUrl(GITHUB_RELEASES_URL);
   } catch (error) {
-    updateStatus.value = 'error';
-    updateMessage.value = error instanceof Error ? error.message : t('openReleaseNotesFailed');
+    updateError.value = error instanceof Error ? error.message : t('openReleaseNotesFailed');
   }
 }
 
@@ -1513,7 +1485,7 @@ watch(busy, () => {
 });
 const closeError = ref('');
 const closing = ref(false);
-type WindowAction = { navigate: 'settings' | 'logs' } | { close: number };
+type WindowAction = { navigate: 'settings' | 'logs' } | { close: number } | { update: UpdateState };
 
 function hasConfigDraft() {
   const draft = config.value;
@@ -1523,17 +1495,10 @@ function hasConfigDraft() {
   );
 }
 
-function releaseUpdate() {
-  const update = availableUpdate.value;
-  availableUpdate.value = null;
-  void update?.close().catch(() => {});
-}
-
 async function answerClose(close: boolean) {
   if (closeRequest.value === null || closing.value) return;
   closing.value = true;
   try {
-    if (close) releaseUpdate();
     await invoke('resolve_main_close', { generation, request: closeRequest.value, close });
   } catch {
     errorMessage.value = t('closeFailed');
@@ -1563,6 +1528,11 @@ async function saveAndClose() {
 }
 
 function handleWindowAction(action: WindowAction) {
+  if ('update' in action) {
+    updateState.value = action.update;
+    updateError.value = '';
+    return;
+  }
   if ('navigate' in action) {
     stopOnboarding(action.navigate === 'logs');
     activeTab.value = action.navigate;
@@ -1592,7 +1562,6 @@ onMounted(() => {
   void loadAppVersion();
   void loadCliIntegrationStatus();
 });
-onBeforeUnmount(releaseUpdate);
 </script>
 
 <template>
@@ -1608,6 +1577,9 @@ onBeforeUnmount(releaseUpdate);
         >
           <component :is="page.icon" aria-hidden="true" />
           {{ t(page.label) }}
+          <Badge v-if="page.value === 'updates' && hasUpdate" class="ml-auto">
+            {{ t('newVersion') }}
+          </Badge>
         </TabsTrigger>
       </TabsList>
       <button
@@ -2235,6 +2207,7 @@ onBeforeUnmount(releaseUpdate);
                       {{ t('releaseNotes') }}
                     </Button>
                     <Button
+                      v-if="updateState !== 'installed'"
                       variant="outline"
                       :disabled="checkingUpdate || busy"
                       @click="checkForUpdate"
@@ -2243,15 +2216,15 @@ onBeforeUnmount(releaseUpdate);
                       {{ checkingUpdate ? t('checking') : t('checkUpdates') }}
                     </Button>
                     <Button
-                      v-if="availableUpdate && updateStatus !== 'installed'"
-                      :disabled="busy"
+                      v-if="hasUpdate"
+                      :disabled="checkingUpdate || busy"
                       @click="installAvailableUpdate"
                     >
                       <Download class="size-4" />
                       {{ updateButtonLabel }}
                     </Button>
                     <Button
-                      v-if="updateStatus === 'installed'"
+                      v-if="updateState === 'installed'"
                       variant="outline"
                       :disabled="busy"
                       @click="restartAfterUpdate"
@@ -2277,18 +2250,18 @@ onBeforeUnmount(releaseUpdate);
                 <div
                   class="rounded-md border px-4 py-3 text-sm"
                   :class="{
-                    'border-primary/40 bg-primary/10 text-primary': updateStatus === 'available',
-                    'border-destructive/30 bg-destructive/10 text-destructive':
-                      updateStatus === 'error',
-                    'bg-muted/40 text-muted-foreground':
-                      updateStatus !== 'available' && updateStatus !== 'error',
+                    'border-primary/40 bg-primary/10 text-primary': hasUpdate,
+                    'border-border bg-muted/40 text-muted-foreground': !hasUpdate,
                   }"
                 >
-                  <span v-if="updateStatus === 'available'">
+                  <span v-if="updateState === 'installed'">{{ t('updateInstalled') }}</span>
+                  <span v-else-if="installingUpdate">{{ t('downloadingInstallingUpdate') }}</span>
+                  <span v-else-if="hasUpdate">
                     {{ t('updateAvailablePrefix') }}{{ availableUpdateVersion }}
                   </span>
-                  <span v-else-if="updateMessage">{{ updateMessage }}</span>
+                  <span v-else-if="updateState === 'current'">{{ t('latestVersion') }}</span>
                   <span v-else>{{ t('updateStatusIdle') }}</span>
+                  <p v-if="updateError" role="alert" class="text-destructive">{{ updateError }}</p>
                 </div>
 
                 <div v-if="installingUpdate" class="grid gap-2">

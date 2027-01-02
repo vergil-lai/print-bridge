@@ -8,6 +8,7 @@ pub mod cli_integration;
 pub mod commands;
 mod main_window;
 mod product_cli;
+mod update_check;
 pub use print_bridge_core::{config, ip_whitelist, protocol, remote_protocol};
 pub mod tray;
 
@@ -71,6 +72,7 @@ fn existing_agent_startup_error(status: agent_guard::AgentPortStatus) -> Option<
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(main_window::Controller::default())
+        .manage(update_check::Updates::default())
         .plugin(tauri_plugin_log::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
@@ -121,11 +123,17 @@ pub fn run() {
                 .nth(1)
                 .is_some_and(|arg| arg == AUTOSTART_ARG);
             main_window::started(app.handle(), autostart);
+            tauri::async_runtime::spawn(update_check::run(
+                app.handle().clone(),
+                app_config_dir.join("update-reminder.json"),
+            ));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             main_window::main_ready,
             main_window::resolve_main_close,
+            update_check::check_for_update,
+            update_check::install_update,
             commands::get_config,
             commands::get_local_networks,
             commands::generate_device_id,
