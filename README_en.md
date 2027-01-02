@@ -158,7 +158,7 @@ This setting applies only to the current job. Duplex printing requires support f
 
 **Strict duplex mode** applies to `long-edge` and `short-edge`. The Agent rejects the job if it cannot confirm support for the requested edge, including when the duplex unit is disabled. It never retries with simplex or the other edge. Omitted, `default` and `simplex` settings do not require duplex support.
 
-- WebSocket preflight checks the requested paper or the Agent default. A batch shares results only for the same printer and ordered paper dimensions. Unsupported modes, unknown capabilities, probe errors and timeouts return `type: "error"` with `error_code: "DUPLEX_NOT_SUPPORTED"`. If any job fails this check, the entire batch stays out of the queue. All capability checks in one request share a two-second timeout. They use separate capacity from job tracking. Confirmed missing printers and paper retain `PRINTER_NOT_FOUND` and `PAPER_NOT_FOUND`.
+- WebSocket preflight checks the requested paper or the Agent default. A batch shares results only for the same printer and ordered paper dimensions. Unsupported modes, unknown capabilities, probe errors and timeouts return `type: "error"` with `error_code: "DUPLEX_NOT_SUPPORTED"`. If any job fails this check, the entire batch stays out of the queue. Duplex checks for jobs without a print profile share a two-second timeout per request. Profile validation runs separately. They use separate capacity from job tracking. Confirmed missing printers and paper retain `PRINTER_NOT_FOUND` and `PAPER_NOT_FOUND`.
 - The Agent checks again before submission. If support is rejected at this stage, only that job fails. Its `job_status` event or remote failure receipt includes the same `error_code`.
 
 ### Query duplex capabilities
@@ -247,7 +247,7 @@ Both engines check the document URL and each redirect. Only public addresses are
 | macOS    | Chrome → Chromium        |
 | Linux    | Chrome → Chromium        |
 
-The desktop Agent and Linux headless server can start without a browser. Only `renderer: "browser"` jobs require an installed Chromium-family browser and fail with `RendererUnavailable` if none is available.
+The desktop Agent and Linux headless server can start without a browser. Only `renderer: "browser"` jobs require an installed Chromium-family browser. If none is available, the job reports `failed` with the message `HTML renderer unavailable`.
 
 ## Installation
 

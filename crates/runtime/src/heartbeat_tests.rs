@@ -112,6 +112,40 @@ async fn shutdown_interrupts_a_stalled_remote_poll() {
 }
 
 #[tokio::test]
+async fn shutdown_while_waiting_for_queue_does_not_claim_remote_job() {
+    let mut server = Server::start(String::new()).await;
+    server.code.store(200, SeqCst);
+    let mut cfg = config(&server);
+    cfg.remote.enabled = true;
+    let state =
+        AgentState::new(cfg.clone()).with_remote_store(RemoteStore::open_in_memory().unwrap());
+    let mut queue = state.queue.lock().await;
+    let worker = state.clone();
+    let client = RemoteClient::default();
+    let poll = tokio::spawn(async move { remote_worker::poll_once(&worker, &client).await });
+    server.next().await;
+    // 单线程运行时中，锁交给等待中的轮询任务后，在它恢复执行前触发退出。
+    loop {
+        tokio::task::yield_now().await;
+        assert!(!poll.is_finished());
+        drop(queue);
+        let Ok(guard) = state.queue.try_lock() else {
+            break;
+        };
+        queue = guard;
+    }
+    state.monitor.stop.cancel();
+    let outcome = poll.await.unwrap().unwrap();
+    assert_eq!((outcome.received, outcome.enqueued), (1, 0));
+    let mut restarted = AgentState::new(cfg);
+    restarted.remote_store = state.remote_store;
+    let retry = remote_worker::poll_once(&restarted, &RemoteClient::default())
+        .await
+        .unwrap();
+    assert_eq!((retry.enqueued, retry.duplicated), (1, 0));
+}
+
+#[tokio::test]
 async fn trimming_device_id_does_not_requeue_the_same_remote_job() {
     let mut server = Server::start(String::new()).await;
     server.code.store(200, SeqCst);

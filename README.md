@@ -158,7 +158,7 @@ PDF、图片、Office、`html` 和 `raw-html` 任务都可设置 `duplex`。单�
 
 **严格双面模式**适用于 `long-edge` 和 `short-edge`。如果驱动未声明支持指定的翻转方式、双面单元未启用或无法确认支持，Agent 会拒绝送印，不会自动改单面或换边。省略、`default` 和 `simplex` 不要求双面能力。
 
-- WebSocket 入队前按任务纸张检查，未指定时使用 Agent 默认纸张。同一批次只复用打印机和纸张尺寸（含方向）都相同的结果。双面能力未知、查询异常或超时时，返回 `type: "error"` 和 `error_code: "DUPLEX_NOT_SUPPORTED"`。批量请求只要有一项未通过，整批都不入队。整批能力检查共用 2 秒超时，与打印状态追踪分开限流。明确找不到打印机或纸张时，保留 `PRINTER_NOT_FOUND` 或 `PAPER_NOT_FOUND`。
+- WebSocket 入队前按任务纸张检查，未指定时使用 Agent 默认纸张。同一批次只复用打印机和纸张尺寸（含方向）都相同的结果。双面能力未知、查询异常或超时时，返回 `type: "error"` 和 `error_code: "DUPLEX_NOT_SUPPORTED"`。批量请求只要有一项未通过，整批都不入队。未指定打印方案的任务共用 2 秒双面检查超时，方案校验单独计时，与打印状态追踪分开限流。明确找不到打印机或纸张时，保留 `PRINTER_NOT_FOUND` 或 `PAPER_NOT_FOUND`。
 - 送印前再次校验。如果此时才发现不支持，只将该任务置为 `failed`，在 `job_status` 或远程失败回执中返回相同的 `error_code`。
 
 ### 查询双面能力
@@ -247,7 +247,7 @@ JSSDK 对应字段为 `fileUrl`、`renderer` 和 `waitMs`。两种格式均接�
 | macOS   | Chrome → Chromium        |
 | Linux   | Chrome → Chromium        |
 
-桌面端与 Linux headless 服务均可在无浏览器环境启动。只有 `renderer: "browser"` 任务需要安装 Chromium 系浏览器，缺少浏览器时会返回 `RendererUnavailable`。
+桌面端与 Linux headless 服务均可在无浏览器环境启动。只有 `renderer: "browser"` 任务需要安装 Chromium 系浏览器，缺少浏览器时任务状态为 `failed`，消息为 `HTML renderer unavailable`。
 
 ## 安装
 

@@ -138,6 +138,10 @@ pub async fn poll_once(
         let count = jobs.len();
         // 持锁到入队完成，避免本地请求在预检和事务提交之间抢占容量。
         let mut queue = state.queue.lock().await;
+        // 预检期间可能已停止派发，保留任务供重启后重新拉取。
+        if state.monitor.stop.is_cancelled() {
+            break;
+        }
         let mut new_jobs = store.with_job_records(|conn| -> Result<_, RemoteWorkerError> {
             let mut fresh = Vec::new();
             for job in jobs {
