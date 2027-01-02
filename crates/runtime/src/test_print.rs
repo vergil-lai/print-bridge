@@ -64,6 +64,7 @@ async fn print_calibration_page_inner(
 
     let options = PrintOptions {
         alignment_test: continuous,
+        duplex: Default::default(),
         #[cfg(windows)]
         render_mode: config.printing.render_mode(printer_name),
         printer_name: printer_name.clone(),

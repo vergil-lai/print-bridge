@@ -1,4 +1,4 @@
-use crate::printing::{PaperInfo, PrinterInfo, PrinterMediaTypeInfo, PrinterTrayInfo};
+use crate::printing::{Duplex, PaperInfo, PrinterInfo, PrinterMediaTypeInfo, PrinterTrayInfo};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
@@ -18,12 +18,12 @@ pub enum RendererKind {
     System,
 }
 
-/// 允许省略 renderer，显式传值时只接受枚举中的字符串。
-fn deserialize_renderer<'de, D: serde::Deserializer<'de>>(
+/// 允许省略字段，显式传值时只接受枚举中的字符串。
+fn deserialize_optional_enum<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Option<RendererKind>, D::Error> {
+) -> Result<Option<T>, D::Error> {
     let value = String::deserialize(deserializer)?;
-    RendererKind::deserialize(serde::de::value::StringDeserializer::new(value)).map(Some)
+    T::deserialize(serde::de::value::StringDeserializer::new(value)).map(Some)
 }
 
 /// 浏览器侧打印任务可提交的文件格式。
@@ -105,6 +105,8 @@ pub enum JobValidationError {
     RawPaperNotAllowed,
     #[error("raw job does not accept copies")]
     RawCopiesNotAllowed,
+    #[error("raw job does not accept duplex")]
+    RawDuplexNotAllowed,
     #[error("file job requires file_url")]
     MissingFileUrl,
     #[error("file job does not accept data_base64")]
@@ -168,7 +170,7 @@ pub struct PrintJobInput {
     pub html: Option<String>,
     #[serde(
         default,
-        deserialize_with = "deserialize_renderer",
+        deserialize_with = "deserialize_optional_enum",
         skip_serializing_if = "Option::is_none"
     )]
     pub renderer: Option<RendererKind>,
@@ -176,6 +178,12 @@ pub struct PrintJobInput {
     pub wait_ms: Option<u64>,
     #[serde(default)]
     pub copies: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_enum",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub duplex: Option<Duplex>,
     #[serde(default)]
     pub paper: Option<EffectivePaper>,
 }
@@ -221,6 +229,9 @@ impl PrintJobInput {
         }
         if self.copies.is_some() {
             return Err(JobValidationError::RawCopiesNotAllowed);
+        }
+        if self.duplex.is_some() {
+            return Err(JobValidationError::RawDuplexNotAllowed);
         }
         self.validate_non_html_fields()?;
 
@@ -386,6 +397,8 @@ pub enum ServerMessage {
         request_id: Option<String>,
         job_id: String,
         status: JobStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error_code: Option<ErrorCode>,
         message: Option<String>,
     },
     #[serde(rename = "error")]
@@ -409,6 +422,7 @@ pub struct PrinterDetails {
     pub papers: Vec<PaperInfo>,
     pub trays: Vec<PrinterTrayInfo>,
     pub media_types: Vec<PrinterMediaTypeInfo>,
+    pub duplex_modes: Option<Vec<Duplex>>,
 }
 
 /// 当前内存打印队列中的任务摘要。
@@ -451,6 +465,7 @@ pub enum ErrorCode {
     FormatMismatch,
     OfficeConvertFailed,
     PrintFailed,
+    DuplexNotSupported,
     JobDuplicated,
     BatchDuplicated,
     BatchTooLarge,
@@ -598,6 +613,36 @@ mod tests {
     }
 
     #[test]
+    fn duplex_accepts_only_supported_strings_and_rejects_raw() {
+        for value in ["default", "simplex", "long-edge", "short-edge"] {
+            let mut job: PrintJobInput = serde_json::from_value(serde_json::json!({
+                "job_id":"PDF", "format":"pdf", "file_url":"https://example.com/a.pdf",
+                "duplex":value
+            }))
+            .unwrap();
+            assert_eq!(job.validate_for_acceptance(20), Ok(()));
+            assert_eq!(serde_json::to_value(&job).unwrap()["duplex"], value);
+            job.format = SupportedFormat::Raw;
+            job.file_url = None;
+            job.data_base64 = Some("XlhB".into());
+            assert_eq!(
+                job.validate_for_acceptance(20),
+                Err(JobValidationError::RawDuplexNotAllowed)
+            );
+        }
+        for value in [
+            serde_json::json!("both"),
+            serde_json::json!(true),
+            serde_json::Value::Null,
+        ] {
+            assert!(serde_json::from_value::<PrintJobInput>(serde_json::json!({
+                "job_id":"PDF", "format":"pdf", "duplex":value
+            }))
+            .is_err());
+        }
+    }
+
+    #[test]
     fn raw_job_rejects_file_fields() {
         let mut job = PrintJobInput {
             job_id: "RAW-INVALID".to_string(),
@@ -609,6 +654,7 @@ mod tests {
             renderer: None,
             wait_ms: None,
             copies: None,
+            duplex: None,
             paper: None,
         };
 

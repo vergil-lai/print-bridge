@@ -14,6 +14,7 @@ fn job(job_id: &str) -> PrintJobInput {
         html: None,
         renderer: None,
         wait_ms: None,
+        duplex: None,
         copies: Some(1),
         paper: None,
     }
@@ -178,6 +179,7 @@ fn logs_retain_recent_entries_up_to_capacity() {
             job_id: Some(format!("job-{index}")),
             origin: Some("https://app.example.com".to_string()),
             status: JobStatus::Queued,
+            error_code: None,
             message: format!("queued-{index}"),
         });
     }

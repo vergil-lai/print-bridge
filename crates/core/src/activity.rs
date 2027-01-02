@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::JobStatus;
+use crate::protocol::{ErrorCode, JobStatus};
 
 /// 一条本地保存并通过 WebSocket 广播的任务状态记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +11,8 @@ pub struct TaskLogEntry {
     pub job_id: Option<String>,
     pub origin: Option<String>,
     pub status: JobStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCode>,
     pub message: String,
 }
 

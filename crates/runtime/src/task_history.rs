@@ -350,6 +350,17 @@ impl TaskHistoryStore {
                 [],
             )?;
         }
+        if !conn
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('submission_receipts') WHERE name='error_code'",
+            )?
+            .exists([])?
+        {
+            conn.execute(
+                "ALTER TABLE submission_receipts ADD COLUMN error_code TEXT",
+                [],
+            )?;
+        }
         conn.commit()
     }
 
@@ -380,7 +391,9 @@ impl TaskHistoryStore {
             )
         {
             tx.execute(
-                "INSERT OR IGNORE INTO submission_receipts VALUES (?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO submission_receipts
+                 (attempt_id,job_id,request_id,batch_id,success,occurred_at,target,error_code)
+                 VALUES (?,?,?,?,?,?,?,?)",
                 params![
                     e.attempt_id,
                     e.job_id,
@@ -388,7 +401,8 @@ impl TaskHistoryStore {
                     e.batch_id,
                     e.submission == Submission::Submitted,
                     e.occurred_at,
-                    a.receipt_target
+                    a.receipt_target,
+                    a.error_code()
                 ],
             )?;
         }
@@ -429,7 +443,7 @@ impl TaskHistoryStore {
     ) -> rusqlite::Result<()> {
         use crate::remote_store::{NewRemoteStatusEvent, RemoteReportStatus};
         let conn = self.lock_conn()?;
-        let mut stmt=conn.prepare("SELECT attempt_id,job_id,request_id,batch_id,success,occurred_at,target FROM submission_receipts LIMIT 64")?;
+        let mut stmt=conn.prepare("SELECT attempt_id,job_id,request_id,batch_id,success,occurred_at,target,error_code FROM submission_receipts LIMIT 64")?;
         let mut rows = stmt.query([])?;
         let mut done = Vec::<String>::new();
         while let Some(row) = rows.next()? {
@@ -444,7 +458,7 @@ impl TaskHistoryStore {
                     } else {
                         RemoteReportStatus::Failed
                     },
-                    message: None,
+                    message: row.get::<_, Option<String>>(7)?.as_deref(),
                     occurred_at: &time,
                     next_retry_at: &time,
                 },

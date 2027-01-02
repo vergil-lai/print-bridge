@@ -31,6 +31,7 @@ PrintBridge does not replace printer drivers and does not bypass the operating s
 - Supports HTML pages: `html` uses a URL and `raw-html` uses inline HTML text
 - Supports raw printer commands and submits ESC/POS, TSPL, ZPL, EPL, PCL, and similar device commands as-is
 - Allows each task to specify a printer; falls back to the configured default printer when omitted
+- Supports per-job single-sided, long-edge and short-edge duplex printing. Jobs use the printer default when omitted.
 - Processes jobs in arrival order per printer and in parallel across printers. When the Agent returns `QUEUE_FULL`, retry later with the original job IDs.
 - Remote task polling for workstations, stores, and warehouse terminals
 - CLI operations mode for viewing and updating local configuration without opening the GUI
@@ -123,6 +124,41 @@ This is useful when the business system creates tasks and expects a specific loc
 
 Desktop and Headless support [job tracking and read-only printer status](./docs/printbridge-technical_en.md#job-tracking-and-device-status). Direct probes and detailed remote callbacks are opt-in.
 
+## Single-sided and double-sided printing
+
+Set `duplex` on PDF, image, Office, `html` and `raw-html` jobs over WebSocket or remote polling. In a batch, set it separately on each entry in `jobs`. Raw printer commands (`raw`) reject this field.
+
+| `duplex` | Printing mode |
+| --- | --- |
+| Omitted or `"default"` | Use printer or queue defaults |
+| `"simplex"` | Print on one side |
+| `"long-edge"` | Print on both sides and flip on the long edge |
+| `"short-edge"` | Print on both sides and flip on the short edge |
+
+This setting applies only to the current job. Duplex printing requires support from the printer and driver for the selected paper. Keep both sides in one job. Separate jobs do not share a sheet.
+
+**Strict duplex mode** applies to `long-edge` and `short-edge`. The Agent rejects the job if it cannot confirm support for the requested edge, including when the duplex unit is disabled. It never retries with simplex or the other edge. Omitted, `default` and `simplex` settings do not require duplex support.
+
+- WebSocket preflight checks the requested paper or the Agent default. A batch shares results only for the same printer and ordered paper dimensions. Unsupported modes, unknown capabilities, probe errors and timeouts return `type: "error"` with `error_code: "DUPLEX_NOT_SUPPORTED"`. If any job fails this check, the entire batch stays out of the queue. All capability checks in one request share a two-second timeout. They use separate capacity from job tracking. Confirmed missing printers and paper retain `PRINTER_NOT_FOUND` and `PAPER_NOT_FOUND`.
+- The Agent checks again before submission. If support is rejected at this stage, only that job fails. Its `job_status` event or remote failure receipt includes the same `error_code`.
+
+### Query duplex capabilities
+
+Send `get_printer_info` over WebSocket and read `printer.duplex_modes` in the `printer_info` response. The JSSDK exposes it as `duplexModes` on the result of `getPrinterInfo()`. Printer lists omit this field.
+
+| `duplex_modes` | Meaning |
+| --- | --- |
+| `["long-edge", "short-edge"]` | Both binding edges confirmed |
+| `["long-edge"]` or `["short-edge"]` | Only the listed edge was confirmed |
+| `[]` | Duplex unavailable with the current configuration |
+| `null` | Duplex support unknown |
+
+- Windows tests each edge on a separate copy of the default driver settings without saving changes or printing. For jobs with a paper size, preflight uses the same form and orientation selection as submission.
+- macOS and Linux check CUPS and driver options, including `JCLDuplex`, `EFDuplex`, `EFDuplexing` and `KD03Duplex`. For IPP queues the Agent also queries the configured device through libcups and keeps only edges confirmed by both the queue and the device's `sides-supported`. If the device cannot confirm support, a generated PPD alone cannot authorize duplex printing.
+- When the paper is known, IPP `Validate-Job` checks the media and edge together without transmitting a document. CUPS validates jobs for non-IPP devices. Unconfirmed settings and substitutions fail the duplex check.
+
+Use printer details to populate the UI. The Agent rechecks the job at submission with the selected paper and current driver settings. A `submitted` status confirms only that the system accepted the job.
+
 ## Raw Printer Commands
 
 PrintBridge supports raw printer commands. Your business system can generate ESC/POS, TSPL, ZPL, EPL, PCL, PostScript, or other device commands, and PrintBridge will submit the bytes to the system print queue as-is.
@@ -145,7 +181,7 @@ A system job fails when the required software is unavailable, conversion fails, 
 
 ## HTML Printing
 
-`html` prints a URL supplied in `file_url`. `raw-html` prints a non-empty inline `html` string without `file_url`. Both support `copies` and `paper`.
+`html` prints a URL supplied in `file_url`. `raw-html` prints a non-empty inline `html` string without `file_url`. Both support `copies`, `duplex` and `paper`.
 
 ```json
 {
@@ -156,6 +192,7 @@ A system job fails when the required software is unavailable, conversion fails, 
   "renderer": "browser",
   "wait_ms": 1000,
   "copies": 1,
+  "duplex": "long-edge",
   "paper": { "width_mm": 210, "height_mm": 297 }
 }
 ```

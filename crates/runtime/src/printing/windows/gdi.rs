@@ -7,19 +7,21 @@ use super::{
     DriverForm, PrintError, PrintOptions, PrintResult, Printer, PRINTER_HANDLE,
 };
 use crate::printing::{paper_name, transport::Event};
-use print_bridge_core::printing::RenderMode;
+use print_bridge_core::printing::{Duplex, RenderMode};
 use serde_json::{json, Value};
 use std::ptr;
 use windows_sys::Win32::{
     Graphics::Gdi::{
         CreateDCW, DeleteDC, GetDeviceCaps, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_TRUE, DMDUP_SIMPLEX, DM_COLLATE, DM_COPIES, DM_DUPLEX,
-        DM_ORIENTATION, DM_SCALE, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT,
-        PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, SRCCOPY, VERTRES,
+        DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_TRUE, DMDUP_HORIZONTAL, DMDUP_SIMPLEX, DMDUP_VERTICAL,
+        DM_COLLATE, DM_COPIES, DM_DUPLEX, DM_ORIENTATION, DM_SCALE, HDC, HORZRES, LOGPIXELSX,
+        LOGPIXELSY, PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, SRCCOPY,
+        VERTRES,
     },
     Graphics::Printing::PRINTER_INFO_5W,
     Storage::Xps::{
-        AbortDoc, DeviceCapabilitiesW, EndDoc, EndPage, StartDocW, StartPage, DC_COPIES, DOCINFOW,
+        AbortDoc, DeviceCapabilitiesW, EndDoc, EndPage, StartDocW, StartPage, DC_COPIES, DC_DUPLEX,
+        DOCINFOW, PRINTER_DEVICE_CAPABILITIES,
     },
 };
 
@@ -69,8 +71,13 @@ fn check(result: i32, stage: &str) -> PrintResult<()> {
     }
 }
 
-/// DEVMODE 未提供有效份数时，用当前端口查询设备是否最多只能印一份。
-fn single_copy_only(printer: PRINTER_HANDLE, name: &[u16], mode: &DEVMODEW) -> PrintResult<bool> {
+/// 用已验证的打印机端口向驱动查询设备能力。
+fn device_capability(
+    printer: PRINTER_HANDLE,
+    name: &[u16],
+    capability: PRINTER_DEVICE_CAPABILITIES,
+    mode: *const DEVMODEW,
+) -> PrintResult<i32> {
     let info = printer_info(printer, 5)?;
     let bytes = std::mem::size_of_val(info.as_slice());
     if bytes < std::mem::size_of::<PRINTER_INFO_5W>() {
@@ -90,8 +97,90 @@ fn single_copy_only(printer: PRINTER_HANDLE, name: &[u16], mode: &DEVMODEW) -> P
     {
         return Err(command_error("GetPrinterW", "invalid printer port".into()));
     }
-    let max = unsafe { DeviceCapabilitiesW(name.as_ptr(), port, DC_COPIES, ptr::null_mut(), mode) };
-    Ok(max == 1)
+    Ok(unsafe { DeviceCapabilitiesW(name.as_ptr(), port, capability, ptr::null_mut(), mode) })
+}
+
+/// 详情查询和实际送印使用相同的驱动翻转值。
+fn driver_duplex(duplex: Duplex) -> Option<i16> {
+    match duplex {
+        Duplex::Default => None,
+        Duplex::Simplex => Some(DMDUP_SIMPLEX),
+        Duplex::LongEdge => Some(DMDUP_VERTICAL),
+        Duplex::ShortEdge => Some(DMDUP_HORIZONTAL),
+    }
+}
+
+/// DC_DUPLEX 只说明是否有双面能力，具体翻转方式需要驱动逐一确认。
+pub(super) fn duplex_modes(
+    printer: &Printer,
+    paper: Option<&super::PaperInfo>,
+) -> PrintResult<Option<Vec<Duplex>>> {
+    let handle = printer.handle.0;
+    let capability = device_capability(handle, &printer.name, DC_DUPLEX, ptr::null())?;
+    if let (1, Some(paper)) = (capability, paper) {
+        let mut report = |_: &str, _: Value| Ok(());
+        let forms = matching_forms(printer, paper, &mut report)?;
+        if forms.is_empty() {
+            return Err(PrintError::PaperNotFound(paper.name.clone()));
+        }
+        let mut modes = Vec::new();
+        for duplex in [Duplex::LongEdge, Duplex::ShortEdge] {
+            let options = PrintOptions {
+                printer_name: String::new(),
+                paper: paper.clone(),
+                alignment_test: false,
+                render_mode: RenderMode::default(),
+                copies: 1,
+                duplex,
+            };
+            // configure 只校验设备上下文，不调用 StartDocW。一个方向失败仍需验证另一个。
+            if forms.iter().any(|(direction, form)| {
+                configure(printer, form, false, *direction, &options, &mut report).is_ok()
+            }) {
+                modes.push(duplex);
+            }
+        }
+        return Ok(Some(modes));
+    }
+    Ok(probe_duplex_modes(
+        capability,
+        &printer.default_mode,
+        |mode| validate_devmode(handle, &printer.name, mode),
+    ))
+}
+
+/// 每次从完整默认配置开始，避免驱动对前一次探测的修改影响下一次。
+fn probe_duplex_modes(
+    capability: i32,
+    default: &[u64],
+    mut validate: impl FnMut(&mut [u64]) -> i32,
+) -> Option<Vec<Duplex>> {
+    if capability == 0 {
+        return Some(vec![]);
+    }
+    if capability != 1 || std::mem::size_of_val(default) < std::mem::size_of::<DEVMODEW>() {
+        return None;
+    }
+    let mut modes = Vec::new();
+    let mut failed = false;
+    for edge in [Duplex::LongEdge, Duplex::ShortEdge] {
+        let mut mode = default.to_vec();
+        let fields = unsafe { &mut *mode.as_mut_ptr().cast::<DEVMODEW>() };
+        if fields.dmFields & DM_DUPLEX == 0 {
+            return None;
+        }
+        let requested = driver_duplex(edge)?;
+        fields.dmDuplex = requested;
+        if validate(&mut mode) != 1 {
+            failed = true;
+            continue;
+        }
+        let actual = unsafe { &*mode.as_ptr().cast::<DEVMODEW>() };
+        if actual.dmFields & DM_DUPLEX != 0 && actual.dmDuplex == requested {
+            modes.push(edge);
+        }
+    }
+    (!failed || !modes.is_empty()).then_some(modes)
 }
 
 /// 以驱动验证过的表单为起点，仅在宽高交换命中时翻转驱动方向。
@@ -102,7 +191,7 @@ fn configure(
     direction: paper::Match,
     options: &PrintOptions,
     report: &mut Report<'_>,
-) -> PrintResult<(Dc, Device, u16)> {
+) -> PrintResult<(Dc, Device, u16, bool)> {
     let printer = settings.handle.0;
     let name = &settings.name;
     let original = unsafe { &*form.mode.as_ptr().cast::<DEVMODEW>() };
@@ -117,17 +206,25 @@ fn configure(
         1
     };
     let mut mode = form.mode.clone();
+    let duplex = driver_duplex(if options.alignment_test {
+        Duplex::Simplex
+    } else {
+        options.duplex
+    });
+    let mut double_sided = false;
     let mut repeats = None;
     for requested in [copies, 1] {
         mode.copy_from_slice(&form.mode);
         let fields = unsafe { &mut *mode.as_mut_ptr().cast::<DEVMODEW>() };
-        if options.alignment_test {
+        if let Some(requested) = duplex {
             if fields.dmFields & DM_DUPLEX != 0 {
-                fields.dmDuplex = DMDUP_SIMPLEX;
+                fields.dmDuplex = requested;
+            } else if requested != DMDUP_SIMPLEX {
+                return Err(PrintError::DuplexNotSupported);
             }
-            if fields.dmFields & DM_SCALE != 0 {
-                fields.Anonymous1.Anonymous1.dmScale = 100;
-            }
+        }
+        if options.alignment_test && fields.dmFields & DM_SCALE != 0 {
+            fields.Anonymous1.Anonymous1.dmScale = 100;
         }
         if direction == paper::Match::Rotated {
             fields.dmFields |= DM_ORIENTATION;
@@ -143,28 +240,39 @@ fn configure(
         }
         if validate_devmode(printer, name, &mut mode) == 1 {
             let actual = unsafe { &*mode.as_ptr().cast::<DEVMODEW>() };
+            let actual_duplex = (actual.dmFields & DM_DUPLEX != 0).then_some(actual.dmDuplex);
+            if duplex.is_some_and(|requested| actual_duplex.unwrap_or(DMDUP_SIMPLEX) != requested) {
+                if !options.alignment_test && options.duplex.is_double_sided() {
+                    return Err(PrintError::DuplexNotSupported);
+                }
+                return Err(command_error(
+                    "DocumentPropertiesW",
+                    "driver rejected the requested duplex setting".into(),
+                ));
+            }
             if options.alignment_test
-                && ((actual.dmFields & DM_DUPLEX != 0 && actual.dmDuplex != DMDUP_SIMPLEX)
-                    || (actual.dmFields & DM_SCALE != 0
-                        && unsafe { actual.Anonymous1.Anonymous1.dmScale } != 100))
+                && actual.dmFields & DM_SCALE != 0
+                && unsafe { actual.Anonymous1.Anonymous1.dmScale } != 100
             {
                 return Err(command_error(
                     "DocumentPropertiesW",
-                    "driver rejected single-sided, actual-size alignment printing".into(),
+                    "driver rejected actual-size alignment printing".into(),
                 ));
             }
             let effective = (actual.dmFields & DM_COPIES != 0)
                 .then_some(unsafe { actual.Anonymous1.Anonymous1.dmCopies });
             let ordered = !multi_page
                 || (actual.dmFields & DM_COLLATE != 0 && actual.dmCollate == DMCOLLATE_TRUE);
-            let single_only =
-                effective.is_none() && requested == 1 && single_copy_only(printer, name, actual)?;
+            let single_only = effective.is_none()
+                && requested == 1
+                && device_capability(printer, name, DC_COPIES, actual)? == 1;
             repeats = paper::repetitions(options.copies, effective, ordered, single_only);
             report(
                 "copy_validation",
                 json!({"requested":requested,"driver":effective,"ordered":ordered,"single_only":single_only,"repetitions":repeats}),
             )?;
             if repeats.is_some() {
+                double_sided = matches!(actual_duplex, Some(DMDUP_VERTICAL | DMDUP_HORIZONTAL));
                 break;
             }
         }
@@ -214,7 +322,22 @@ fn configure(
     let [w, h] = device.physical.map(f64::from);
     let [x, y] = device.dpi.map(f64::from);
     verify((w * 25.4 / x, h * 25.4 / y))?;
-    Ok((dc, device, repeats))
+    Ok((dc, device, repeats, double_sided))
+}
+
+/// 预检和实际送印共享候选表单及方向优先级。
+fn matching_forms(
+    printer: &Printer,
+    request: &super::PaperInfo,
+    report: &mut Report<'_>,
+) -> PrintResult<Vec<(paper::Match, DriverForm)>> {
+    let forms = read_validated_papers(printer, Some(request), report, |form| form)?;
+    let mut matches: Vec<_> = forms
+        .into_iter()
+        .filter_map(|form| paper::candidate(request, &form.paper).map(|kind| (kind, form)))
+        .collect();
+    matches.sort_by_key(|(kind, _)| *kind);
+    Ok(matches)
 }
 
 /// 先试同向纸张，再尝试需要驱动翻转方向的表单。
@@ -223,14 +346,18 @@ fn select(
     options: &PrintOptions,
     multi_page: bool,
     report: &mut Report<'_>,
-) -> PrintResult<(Dc, Device, u16)> {
+) -> PrintResult<(Dc, Device, u16, bool)> {
     let request = &options.paper;
-    let forms = read_validated_papers(printer, Some(request), report, |form| form)?;
-    let mut matches: Vec<_> = forms
-        .into_iter()
-        .filter_map(|form| paper::candidate(request, &form.paper).map(|kind| (kind, form)))
-        .collect();
-    matches.sort_by_key(|(kind, _)| *kind);
+    if !options.alignment_test
+        && options.duplex.is_double_sided()
+        && !matches!(
+            device_capability(printer.handle.0, &printer.name, DC_DUPLEX, ptr::null()),
+            Ok(1)
+        )
+    {
+        return Err(PrintError::DuplexNotSupported);
+    }
+    let matches = matching_forms(printer, request, report)?;
     let mut error = PrintError::PaperNotFound(paper_name(request.width_mm, request.height_mm));
     for (direction, form) in matches {
         match configure(printer, &form, multi_page, direction, options, report) {
@@ -240,7 +367,9 @@ fn select(
                     "form_rejected",
                     json!({"form":form.paper.name,"reason":e.to_string()}),
                 )?;
-                error = e;
+                if !matches!(error, PrintError::DuplexNotSupported) {
+                    error = e;
+                }
             }
         }
     }
@@ -330,7 +459,7 @@ pub(super) fn print_to(
     let output = output.map(|p| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>());
     let mode = options.render_mode;
     report(Event::Trace("render_mode".into(), json!({"mode":mode})))?;
-    let (dc, device, repeats) = select(
+    let (dc, device, repeats, double_sided) = select(
         printer,
         options,
         document.count > 1,
@@ -348,7 +477,12 @@ pub(super) fn print_to(
         active: false,
     };
     let mut id = 0;
-    for (copy, index) in paper::page_order(document.count, repeats) {
+    for (copy, index) in paper::page_order(document.count, repeats, double_sided) {
+        let Some(index) = index else {
+            check(unsafe { StartPage(dc.0) }, "StartPage")?;
+            check(unsafe { EndPage(dc.0) }, "EndPage")?;
+            continue;
+        };
         let page = document.page(index)?;
         let size = page.size();
         let layout = device.layout(size, options.alignment_test).ok_or_else(|| {
@@ -380,4 +514,43 @@ pub(super) fn print_to(
     job.active = false;
     // 系统已接收，必须在 DeleteDC、ClosePrinter 等可能阻塞的清理之前确认。
     report(Event::Submitted(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplex_probe_checks_both_edges_against_fresh_driver_settings() {
+        let mut default = vec![0u64; std::mem::size_of::<DEVMODEW>().div_ceil(8) + 1];
+        unsafe { (*default.as_mut_ptr().cast::<DEVMODEW>()).dmFields = DM_DUPLEX };
+        for (accepted, expected) in [
+            (DMDUP_VERTICAL, Duplex::LongEdge),
+            (DMDUP_HORIZONTAL, Duplex::ShortEdge),
+        ] {
+            let mut attempts = Vec::new();
+            let modes = probe_duplex_modes(1, &default, |mode| {
+                assert_eq!(*mode.last().unwrap(), 0);
+                *mode.last_mut().unwrap() = 42;
+                let fields = unsafe { &mut *mode.as_mut_ptr().cast::<DEVMODEW>() };
+                attempts.push(fields.dmDuplex);
+                if fields.dmDuplex != accepted {
+                    fields.dmDuplex = DMDUP_SIMPLEX;
+                }
+                1
+            });
+            assert_eq!(attempts, [DMDUP_VERTICAL, DMDUP_HORIZONTAL]);
+            assert_eq!(modes, Some(vec![expected]));
+        }
+        assert_eq!(
+            probe_duplex_modes(1, &default, |_| 1),
+            Some(vec![Duplex::LongEdge, Duplex::ShortEdge])
+        );
+        assert_eq!(probe_duplex_modes(1, &default, |_| -1), None);
+        assert_eq!(
+            probe_duplex_modes(0, &default, |_| unreachable!()),
+            Some(vec![])
+        );
+        assert_eq!(probe_duplex_modes(-1, &default, |_| unreachable!()), None);
+    }
 }

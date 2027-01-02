@@ -10,7 +10,8 @@ use crate::{
     },
     printing::{paper_name, PaperInfo, PrintError, PrintOptions, RawPrintOptions},
     protocol::{
-        validate_html_file_url, EffectivePaper, JobStatus, SupportedFormat, DEFAULT_HTML_WAIT_MS,
+        validate_html_file_url, EffectivePaper, ErrorCode, JobStatus, SupportedFormat,
+        DEFAULT_HTML_WAIT_MS,
     },
     remote_store::{NewRemoteStatusEvent, RemoteReportStatus},
     resources::Resources,
@@ -105,6 +106,7 @@ impl ProcessJobError {
             Self::Print(e) => match e {
                 PrintError::PrinterNotFound(_) => "printer not found",
                 PrintError::PaperNotFound(_) => "paper not found",
+                PrintError::DuplexNotSupported => return e.to_string(),
                 _ => "print submission failed",
             }
             .into(),
@@ -262,7 +264,21 @@ async fn process_job_with_config(
             )
             .await;
         } else {
-            push_log(state, &queued_job, JobStatus::Failed, &error.diagnostic()).await;
+            let code = match error {
+                ProcessJobError::Print(PrintError::DuplexNotSupported) => {
+                    Some(ErrorCode::DuplexNotSupported)
+                }
+                _ => None,
+            };
+            record_status(
+                state,
+                &queued_job,
+                JobStatus::Failed,
+                &error.diagnostic(),
+                None,
+                code,
+            )
+            .await;
         }
     }
 }
@@ -539,7 +555,7 @@ async fn submit_pdf_and_track(
     Ok(())
 }
 
-/// 解析队列任务的打印机、纸张和份数设置。
+/// 解析队列任务的打印机、纸张、份数和单双面设置。
 fn resolve_print_options(
     queued_job: &QueuedJob,
     config: &AgentConfig,
@@ -559,6 +575,7 @@ fn resolve_print_options(
 
     Ok(PrintOptions {
         alignment_test: false,
+        duplex: queued_job.job.duplex.unwrap_or_default(),
         #[cfg(windows)]
         render_mode: config.printing.render_mode(&printer_name),
         printer_name,
@@ -799,13 +816,13 @@ async fn push_log_with_metadata(
     message: &str,
     options: Option<&PrintOptions>,
 ) {
-    push_log_with_print_metadata_and_remote(
+    record_status(
         state,
         queued_job,
         status,
         message,
         options.map(file_metadata),
-        true,
+        None,
     )
     .await;
 }
@@ -817,13 +834,13 @@ async fn push_log_with_raw_metadata(
     message: &str,
     options: &RawPrintOptions,
 ) {
-    push_log_with_print_metadata_and_remote(
+    record_status(
         state,
         queued_job,
         status,
         message,
         Some(raw_metadata(options)),
-        true,
+        None,
     )
     .await;
 }
@@ -851,13 +868,14 @@ fn raw_metadata(options: &RawPrintOptions) -> PrintLogMetadata<'_> {
     }
 }
 
-async fn push_log_with_print_metadata_and_remote(
+/// 同步任务日志、状态广播和远程回执。
+async fn record_status(
     state: &AgentState,
     queued_job: &QueuedJob,
     status: JobStatus,
     message: &str,
     metadata: Option<PrintLogMetadata<'_>>,
-    enqueue_remote: bool,
+    error_code: Option<ErrorCode>,
 ) {
     let entry = TaskLogEntry {
         timestamp: OffsetDateTime::now_utc()
@@ -868,6 +886,7 @@ async fn push_log_with_print_metadata_and_remote(
         job_id: Some(queued_job.job.job_id.clone()),
         origin: None,
         status,
+        error_code,
         message: message.to_string(),
     };
     let occurred_at = entry.timestamp.clone();
@@ -910,9 +929,11 @@ async fn push_log_with_print_metadata_and_remote(
         }
     }
 
-    if enqueue_remote {
-        enqueue_remote_status_event(state, queued_job, status, message).await;
-    }
+    let remote_message = match error_code {
+        Some(ErrorCode::DuplexNotSupported) => crate::tracking::DUPLEX_NOT_SUPPORTED,
+        _ => message,
+    };
+    enqueue_remote_status_event(state, queued_job, status, remote_message).await;
 }
 
 fn task_history_status(status: JobStatus) -> TaskHistoryStatus {
@@ -1005,6 +1026,7 @@ mod worker_tests {
         task_history::{TaskHistoryStatus, TaskHistoryStore},
     };
     use image::{ImageBuffer, ImageFormat, Rgb};
+    use print_bridge_core::printing::Duplex;
     use std::{
         fs,
         io::Write,
@@ -1034,6 +1056,7 @@ mod worker_tests {
 
         assert_eq!(options.printer_name, "Printer A");
         assert!(!options.alignment_test);
+        assert_eq!(options.duplex, Duplex::Default);
         assert_eq!(options.copies, 2);
         assert_eq!(options.paper.width_mm, 40.0);
         assert_eq!(options.paper.height_mm, 30.0);
@@ -2006,13 +2029,14 @@ mod worker_tests {
             config_with_defaults(Some(default_paper())),
             Box::new(backend),
         );
-        let queued = queued_job(job_with(
+        let mut queued = queued_job(job_with(
             "pdf-job",
             SupportedFormat::Pdf,
             "http://127.0.0.1/file.pdf",
             3,
             None,
         ));
+        queued.job.duplex = Some(Duplex::LongEdge);
         let config = state.config.read().await.clone();
         let options = resolve_print_options(&queued, &config).unwrap();
 
@@ -2024,6 +2048,7 @@ mod worker_tests {
             let calls = calls.lock().unwrap();
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].options.copies, 3);
+            assert_eq!(calls[0].options.duplex, Duplex::LongEdge);
             assert_eq!(calls[0].options.paper.width_mm, 80.0);
             assert_eq!(calls[0].path.extension().unwrap(), "pdf");
             assert!(calls[0].path_bytes.starts_with(b"%PDF-"));
@@ -2397,6 +2422,7 @@ mod worker_tests {
             html: None,
             renderer: None,
             wait_ms: None,
+            duplex: None,
             copies: Some(copies),
             paper,
         }
@@ -2424,6 +2450,7 @@ mod worker_tests {
             html: None,
             renderer: None,
             wait_ms: None,
+            duplex: None,
             copies: None,
             paper: None,
         }

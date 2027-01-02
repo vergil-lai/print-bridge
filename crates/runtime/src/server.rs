@@ -23,8 +23,9 @@ use axum::{
     Router,
 };
 use futures_util::{SinkExt, StreamExt};
+use print_bridge_core::printing::Duplex;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{AddrParseError, IpAddr, SocketAddr},
     str::FromStr,
 };
@@ -367,6 +368,9 @@ async fn handle_client_text(
                 }
             };
 
+            let duplex_modes = query_duplex_modes(state, &printer.name, None, duplex_deadline())
+                .await
+                .unwrap_or_default();
             ClientTextOutcome::response(ServerMessage::PrinterInfo {
                 request_id,
                 printer: PrinterDetails {
@@ -380,6 +384,7 @@ async fn handle_client_text(
                     papers,
                     trays,
                     media_types,
+                    duplex_modes,
                 },
             })
         }
@@ -406,6 +411,9 @@ async fn handle_client_text(
                 }
             };
 
+            if let Err(error) = check_duplex(state, std::slice::from_ref(&job)).await {
+                return ClientTextOutcome::response(print_error_response(Some(request_id), error));
+            }
             let job_id = job.job_id.clone();
             let mut queue = state.queue.lock().await;
             let result =
@@ -420,6 +428,7 @@ async fn handle_client_text(
                             request_id: Some(request_id),
                             job_id,
                             status: JobStatus::Queued,
+                            error_code: None,
                             message: Some("queued".to_string()),
                         },
                     }
@@ -461,6 +470,10 @@ async fn handle_client_text(
                 }
             };
 
+            if let Err(error) = check_duplex(state, &jobs).await {
+                return ClientTextOutcome::response(print_error_response(Some(request_id), error));
+            }
+
             // 保存所有已接受的任务 ID，便于后续 worker 状态广播
             // 只过滤回当前这个 WebSocket 连接。
             let queued = jobs.len();
@@ -486,6 +499,7 @@ async fn handle_client_text(
                             request_id: Some(request_id),
                             job_id: response_job_id,
                             status: JobStatus::Queued,
+                            error_code: None,
                             message: Some(format!("batch accepted: {queued} jobs queued")),
                         },
                     }
@@ -533,6 +547,70 @@ fn html_local_origin(
     Ok(Some(origin.origin().ascii_serialization()))
 }
 
+/// 为 SDK 的默认请求超时留出收发消息的时间。
+fn duplex_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(2)
+}
+
+/// 详情查询和入队检查共用受限的驱动查询，超时视为能力未知。
+async fn query_duplex_modes(
+    state: &AgentState,
+    printer: &str,
+    paper: Option<&crate::protocol::EffectivePaper>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<Vec<Duplex>>, PrintError> {
+    let query = async {
+        let Ok(_slot) = state.duplex_slots.acquire().await else {
+            return Ok(None);
+        };
+        let paper = paper.map(crate::queue::paper_info_from_effective);
+        state.printing.duplex_modes(printer.to_owned(), paper).await
+    };
+    match tokio::time::timeout_at(deadline, query).await {
+        Ok(
+            result @ (Ok(_) | Err(PrintError::PrinterNotFound(_) | PrintError::PaperNotFound(_))),
+        ) => result,
+        _ => Ok(None),
+    }
+}
+
+/// 同批次中只复用打印机和有效纸张尺寸均相同的结果。
+async fn check_duplex(state: &AgentState, jobs: &[PrintJobInput]) -> Result<(), PrintError> {
+    let (default, default_paper) = {
+        let config = state.config.read().await;
+        (
+            config.printing.default_printer.clone(),
+            config.printing.default_paper.clone(),
+        )
+    };
+    let mut checked = HashMap::new();
+    let deadline = duplex_deadline();
+    for job in jobs {
+        let Some(duplex) = job.duplex.filter(|mode| mode.is_double_sided()) else {
+            continue;
+        };
+        let Some(printer) = job.printer_name.as_ref().or(default.as_ref()) else {
+            // 未配置打印机时保留原有的任务失败流程。
+            continue;
+        };
+        let paper = job.paper.as_ref().or(default_paper.as_ref());
+        let key = (
+            printer,
+            paper.map(|p| (p.width_mm.to_bits(), p.height_mm.to_bits())),
+        );
+        if let std::collections::hash_map::Entry::Vacant(entry) = checked.entry(key) {
+            let modes = query_duplex_modes(state, printer, paper, deadline)
+                .await?
+                .ok_or(PrintError::DuplexNotSupported)?;
+            entry.insert(modes);
+        }
+        if !checked[&key].contains(&duplex) {
+            return Err(PrintError::DuplexNotSupported);
+        }
+    }
+    Ok(())
+}
+
 /// 判断 URL 是否使用受支持的精确 loopback 地址。
 fn is_exact_loopback_url(url: &url::Url) -> bool {
     matches!(url.host_str(), Some("127.0.0.1") | Some("::1"))
@@ -552,6 +630,7 @@ fn status_message_for_connection(
         request_id: entry.request_id.clone(),
         job_id: job_id.clone(),
         status: entry.status,
+        error_code: entry.error_code,
         message: Some(entry.message.clone()),
     })
 }
@@ -592,6 +671,7 @@ fn job_validation_error_response(
         | JobValidationError::RawFileUrlNotAllowed
         | JobValidationError::RawPaperNotAllowed
         | JobValidationError::RawCopiesNotAllowed
+        | JobValidationError::RawDuplexNotAllowed
         | JobValidationError::MissingFileUrl
         | JobValidationError::FileRawDataNotAllowed
         | JobValidationError::InvalidRawData
@@ -619,6 +699,7 @@ fn print_error_response(request_id: Option<String>, error: PrintError) -> Server
     let error_code = match error {
         PrintError::PrinterNotFound(_) => ErrorCode::PrinterNotFound,
         PrintError::PaperNotFound(_) => ErrorCode::PaperNotFound,
+        PrintError::DuplexNotSupported => ErrorCode::DuplexNotSupported,
         PrintError::Uncertain { .. }
         | PrintError::UnsupportedPlatform
         | PrintError::CommandFailed { .. } => ErrorCode::PrintFailed,
@@ -656,6 +737,123 @@ mod tests {
         path::Path,
     };
     use tower::ServiceExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn duplex_timeout_releases_query_capacity() {
+        let state = AgentState::with_printing(
+            AgentConfig::default(),
+            Box::new(ListingPrintBackend::default()),
+        );
+        let capacity = state.duplex_slots.available_permits();
+        let result =
+            super::query_duplex_modes(&state, "Stalled", None, super::duplex_deadline()).await;
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(state.duplex_slots.available_permits(), capacity);
+    }
+
+    #[tokio::test]
+    async fn duplex_preflight_uses_effective_paper_and_independent_capacity() {
+        let mut config = AgentConfig::default();
+        config.printing.default_printer = Some("Paper".into());
+        config.printing.default_paper = Some(crate::protocol::EffectivePaper {
+            width_mm: 210.0,
+            height_mm: 297.0,
+        });
+        let state = AgentState::with_printing(config, Box::new(ListingPrintBackend::default()));
+        let _busy = state.monitor.probes.acquire_many(6).await.unwrap();
+        let batch = r#"{"type":"print_batch","request_id":"r","batch_id":"b","jobs":[
+            {"job_id":"1","format":"raw-html","html":"1","duplex":"long-edge"},
+            {"job_id":"2","format":"raw-html","html":"2","duplex":"short-edge","paper":{"width_mm":100,"height_mm":150}}
+        ]}"#;
+        let denied = super::handle_client_text(&state, batch, None).await;
+        assert!(matches!(
+            denied.response,
+            ServerMessage::Error {
+                error_code: ErrorCode::DuplexNotSupported,
+                ..
+            }
+        ));
+        assert!(state.queue.lock().await.snapshot().is_empty());
+        let rotated = batch.replace("100", "297").replace("150", "210");
+        assert!(super::handle_client_text(&state, &rotated, None)
+            .await
+            .accepted_job_ids
+            .is_empty());
+        let accepted = batch.replace("100", "210").replace("150", "297");
+        assert_eq!(
+            super::handle_client_text(&state, &accepted, None)
+                .await
+                .attempts
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn duplex_preflight_distinguishes_missing_printer_from_failed_probe() {
+        let state = AgentState::with_printing(
+            AgentConfig::default(),
+            Box::new(ListingPrintBackend::default()),
+        );
+        for (printer, expected) in [
+            ("Broken", ErrorCode::DuplexNotSupported),
+            ("Missing", ErrorCode::PrinterNotFound),
+        ] {
+            let msg = serde_json::json!({"type":"print","request_id":"r","job_id":"1","format":"raw-html","html":"1","printer_name":printer,"duplex":"long-edge"});
+            let reply = super::handle_client_text(&state, &msg.to_string(), None).await;
+            assert!(
+                matches!(reply.response, ServerMessage::Error {error_code, ..} if error_code == expected)
+            );
+            assert!(state.queue.lock().await.snapshot().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_duplex_rejects_single_and_entire_batch_before_queueing() {
+        let mut config = AgentConfig::default();
+        config.printing.default_printer = Some("Mono".into());
+        let state = AgentState::with_printing(config, Box::new(ListingPrintBackend::default()));
+        let single = r#"{"type":"print","request_id":"r","job_id":"a","format":"raw-html","html":"a","duplex":"long-edge"}"#;
+        let batch = r#"{"type":"print_batch","request_id":"r","batch_id":"batch","jobs":[{"job_id":"a","format":"raw-html","html":"a"},{"job_id":"b","format":"raw-html","html":"b","printer_name":"Mono","duplex":"short-edge"}]}"#;
+        for text in [single, batch] {
+            let reply = super::handle_client_text(&state, text, None).await;
+            let json = serde_json::to_value(reply.response).unwrap();
+            assert_eq!(json["error_code"], "DUPLEX_NOT_SUPPORTED");
+            assert_eq!(json["request_id"], "r");
+            assert!(reply.accepted_job_ids.is_empty());
+            assert!(state.queue.lock().await.snapshot().is_empty());
+        }
+        let retry = batch.replace("short-edge", "simplex");
+        assert_eq!(
+            super::handle_client_text(&state, &retry, None)
+                .await
+                .attempts
+                .len(),
+            2
+        );
+        let supported = r#"{"type":"print","request_id":"s","job_id":"c","format":"raw-html","html":"c","printer_name":"Short","duplex":"short-edge"}"#;
+        for invalid in [
+            supported.replace("short-edge", "long-edge"),
+            supported.replace("Short", "Unknown"),
+        ] {
+            assert!(matches!(
+                super::handle_client_text(&state, &invalid, None)
+                    .await
+                    .response,
+                ServerMessage::Error {
+                    error_code: ErrorCode::DuplexNotSupported,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            super::handle_client_text(&state, supported, None)
+                .await
+                .attempts
+                .len(),
+            1
+        );
+    }
 
     #[tokio::test]
     async fn queue_full_rejects_whole_batch_and_preserves_ids_for_retry() {
@@ -806,6 +1004,7 @@ mod tests {
             job_id: Some("job-1".to_string()),
             origin: None,
             status: JobStatus::Printing,
+            error_code: None,
             message: "printing".to_string(),
         };
         let other = TaskLogEntry {
@@ -819,6 +1018,7 @@ mod tests {
                 request_id: Some("request-1".to_string()),
                 job_id: "job-1".to_string(),
                 status: JobStatus::Printing,
+                error_code: None,
                 message: Some("printing".to_string()),
             })
         );
@@ -834,6 +1034,7 @@ mod tests {
             request_id: Some("request-1".to_string()),
             job_id: "job-1".to_string(),
             status: JobStatus::Submitted,
+            error_code: None,
             message: Some("submitted to system print queue".to_string()),
         })
         .unwrap();
@@ -924,6 +1125,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplex_modes_are_only_returned_on_printer_details() {
+        for (name, expected) in [
+            ("Duplex", serde_json::json!(["long-edge", "short-edge"])),
+            ("Short", serde_json::json!(["short-edge"])),
+            ("Mono", serde_json::json!([])),
+            ("Unknown", serde_json::Value::Null),
+        ] {
+            let state = AgentState::with_printing(
+                AgentConfig::default(),
+                Box::new(ListingPrintBackend {
+                    printers: vec![PrinterInfo::new(name.into(), true)],
+                    ..Default::default()
+                }),
+            );
+            let query =
+                serde_json::json!({"type":"get_printer_info","request_id":"i","printer_name":name});
+            let info = super::handle_client_text(&state, &query.to_string(), None).await;
+            let json = serde_json::to_value(info.response).unwrap();
+            assert_eq!(json["printer"].get("duplex_modes"), Some(&expected));
+            let listing = super::handle_client_text(
+                &state,
+                r#"{"type":"get_printers_list","request_id":"l"}"#,
+                None,
+            )
+            .await;
+            let list = serde_json::to_value(listing.response).unwrap();
+            assert!(list["printers"][0].get("duplex_modes").is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn websocket_get_printer_info_returns_backend_papers() {
         let state = AgentState::with_printing(
             AgentConfig::default(),
@@ -987,6 +1219,7 @@ mod tests {
                         id: "thermal-label".to_string(),
                         name: "Thermal Label".to_string(),
                     }],
+                    duplex_modes: None,
                 },
             }
         );
@@ -1010,6 +1243,7 @@ mod tests {
                     html: None,
                     renderer: None,
                     wait_ms: None,
+                    duplex: None,
                     copies: Some(1),
                     paper: None,
                 },
@@ -1128,6 +1362,7 @@ mod tests {
         assert_eq!(queued[1].html_local_origin, None);
     }
 
+    #[derive(Default)]
     struct ListingPrintBackend {
         printers: Vec<PrinterInfo>,
         papers: Vec<PaperInfo>,
@@ -1136,6 +1371,34 @@ mod tests {
     }
 
     impl PrintBackend for ListingPrintBackend {
+        fn duplex_modes(
+            &self,
+            name: String,
+            paper: Option<PaperInfo>,
+        ) -> crate::printing::QueueQuery<PrintResult<Option<Vec<super::Duplex>>>> {
+            use super::Duplex::{LongEdge, ShortEdge};
+            use crate::printing::PrintError;
+            Box::pin(async move {
+                Ok(match name.as_str() {
+                    "Paper" if paper.is_some_and(|p| (p.width_mm, p.height_mm) == (210., 297.)) => {
+                        Some(vec![LongEdge, ShortEdge])
+                    }
+                    "Broken" => {
+                        return Err(PrintError::CommandFailed {
+                            command: "DocumentPropertiesW".into(),
+                            message: "failed".into(),
+                        })
+                    }
+                    "Missing" => return Err(PrintError::PrinterNotFound(name)),
+                    "Stalled" => return std::future::pending().await,
+                    "Duplex" => Some(vec![LongEdge, ShortEdge]),
+                    "Short" => Some(vec![ShortEdge]),
+                    "Mono" => Some(vec![]),
+                    _ => None,
+                })
+            })
+        }
+
         fn list_printers(&self) -> PrintResult<Vec<PrinterInfo>> {
             Ok(self.printers.clone())
         }

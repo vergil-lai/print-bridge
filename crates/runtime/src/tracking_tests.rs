@@ -24,8 +24,9 @@ impl PrintBackend for Fake {
     fn list_papers(&self, _: &str) -> PrintResult<Vec<PaperInfo>> {
         Ok(vec![])
     }
-    fn print_pdf(&self, _: &Path, _: &PrintOptions) -> PrintResult<PrintSubmission> {
-        unreachable!()
+    fn print_pdf(&self, _: &Path, options: &PrintOptions) -> PrintResult<PrintSubmission> {
+        assert!(options.duplex.is_double_sided());
+        Err(PrintError::DuplexNotSupported)
     }
     fn print_raw(&self, _: &[u8], opt: &RawPrintOptions) -> PrintResult<PrintSubmission> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -100,6 +101,7 @@ fn input(id: &str, printer: &str) -> QueuedJob {
             html: None,
             renderer: None,
             wait_ms: None,
+            duplex: None,
             copies: None,
             paper: None,
         },
@@ -124,6 +126,48 @@ async fn remote(s: &AgentState, id: &str) -> QueuedJob {
         )
         .unwrap();
     j
+}
+
+#[tokio::test]
+async fn duplex_rejection_survives_queue_and_remote_receipt_recovery() {
+    use crate::protocol::{EffectivePaper, ErrorCode, JobStatus};
+    let (s, _) = state(false);
+    let mut local = input("local", "A");
+    let mut remote_job = remote(&s, "remote").await;
+    let target = remote_job.remote_target.clone();
+    for j in [&mut local, &mut remote_job] {
+        j.job.format = SupportedFormat::Pdf;
+        j.job.file_url = Some("data:application/pdf;base64,JVBERi0xLjcKJSVFT0Y=".into());
+        j.job.data_base64 = None;
+        j.job.paper = Some(EffectivePaper {
+            width_mm: 210.,
+            height_mm: 297.,
+        });
+        j.job.duplex = Some(print_bridge_core::printing::Duplex::ShortEdge);
+    }
+    let mut statuses = s.subscribe_status_events();
+    process_job(&s, local).await;
+    let mut last = statuses.try_recv().unwrap();
+    while let Ok(next) = statuses.try_recv() {
+        last = next;
+    }
+    assert_eq!(last.status, JobStatus::Failed);
+    assert_eq!(last.error_code, Some(ErrorCode::DuplexNotSupported));
+
+    process_job(&s, remote_job).await;
+    let store = s.remote_store.as_ref().unwrap();
+    let pending = store.pending_at("9999", 10, Some(&target)).unwrap();
+    let failed = pending
+        .iter()
+        .find(|e| e.status == RemoteReportStatus::Failed)
+        .unwrap();
+    assert_eq!(failed.message.as_deref(), Some(DUPLEX_NOT_SUPPORTED));
+    let history = s.task_history.as_ref().unwrap();
+    let recovered = RemoteStore::open_in_memory().unwrap();
+    history.compensate(&recovered).unwrap();
+    let receipts = recovered.pending_at("9999", 10, Some(&target)).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].message, failed.message);
 }
 
 #[tokio::test(start_paused = true)]

@@ -735,6 +735,7 @@ mod tests {
             job_id: Some("job-1".to_string()),
             origin: Some("http://localhost:5173".to_string()),
             status: JobStatus::Queued,
+            error_code: None,
             message: "queued".to_string(),
         });
 

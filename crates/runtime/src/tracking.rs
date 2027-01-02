@@ -108,10 +108,25 @@ impl Attempt {
             },
         }
     }
+    /// 常规回执与详细回执只带可公开的错误码。
+    pub(crate) fn error_code(&self) -> Option<&'static str> {
+        (self.event.submission == Submission::Rejected
+            && self
+                .event
+                .observation
+                .reasons
+                .iter()
+                .any(|reason| reason == DUPLEX_NOT_SUPPORTED))
+        .then_some(DUPLEX_NOT_SUPPORTED)
+    }
+
     /// Only allowlisted data crosses the reporting boundary.
     pub fn payload(&self, kind: &str) -> serde_json::Value {
         let mut body = serde_json::to_value(&self.event).expect("serializable event");
         body["event"] = kind.into();
+        if let Some(code) = self.error_code() {
+            body["error_code"] = code.into();
+        }
         body
     }
     /// Pending receipts are retained even if monitoring is subsequently disabled.
@@ -209,6 +224,8 @@ pub(crate) async fn queued(s: &AgentState, j: &QueuedJob) {
         .unwrap()
         .insert(j.attempt_id.clone(), a);
 }
+
+pub(crate) const DUPLEX_NOT_SUPPORTED: &str = "DUPLEX_NOT_SUPPORTED";
 
 /// Preparation failures are definitive, unlike a broken submission pipe.
 pub(crate) fn rejected(s: &AgentState, j: &QueuedJob) {
@@ -311,6 +328,7 @@ pub(crate) async fn submit(
             e.observation.status = Progress::Failed;
             let reason = match err {
                 PrintError::PaperNotFound(_) => "paper_not_found",
+                PrintError::DuplexNotSupported => DUPLEX_NOT_SUPPORTED,
                 PrintError::PrinterNotFound(_) => "printer_not_found",
                 _ => "submission_rejected",
             };

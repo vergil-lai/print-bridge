@@ -1,4 +1,5 @@
 //! Query the same libcups scheduler as lp (client.conf, CUPS_SERVER, Unix sockets and TLS).
+use super::{Duplex, PaperInfo, PrintError, PrintResult};
 use libloading::Library;
 use print_bridge_core::tracking::*;
 use std::{
@@ -9,8 +10,13 @@ use std::{
 type Ptr = *mut c_void;
 type Attr = unsafe extern "C" fn(Ptr, *const c_char, i32) -> Ptr;
 
+#[cfg(target_os = "macos")]
+const LIBCUPS: &str = "/usr/lib/libcups.2.dylib";
+#[cfg(not(target_os = "macos"))]
+const LIBCUPS: &str = "libcups.so.2";
+
 struct Response {
-    _library: Library,
+    library: Library,
     raw: Ptr,
     delete: unsafe extern "C" fn(Ptr),
     find: Attr,
@@ -29,14 +35,21 @@ impl Drop for Response {
 impl Response {
     /// Use CUPS_HTTP_DEFAULT; never fall back to the physical printer's IPP endpoint.
     fn fetch(uri: &str, job: bool) -> Result<Self, Probe> {
+        Self::request(uri, job, ptr::null_mut(), c"/", None)
+    }
+
+    /// Validate-Job 只校验参数，不传文档、不创建任务。
+    fn request(
+        uri: &str,
+        job: bool,
+        http: Ptr,
+        resource: &CStr,
+        validate: Option<(&CStr, &CStr)>,
+    ) -> Result<Self, Probe> {
         let uri = CString::new(uri).map_err(|_| Probe::Unavailable)?;
-        #[cfg(target_os = "macos")]
-        let path = "/usr/lib/libcups.2.dylib";
-        #[cfg(not(target_os = "macos"))]
-        let path = "libcups.so.2";
         // Resolve all ABI symbols before allocating a request. cupsDoRequest takes ownership.
         unsafe {
-            let lib = Library::new(path).map_err(|_| Probe::Unsupported)?;
+            let lib = Library::new(LIBCUPS).map_err(|_| Probe::Unsupported)?;
             macro_rules! sym {
                 ($n:literal) => {
                     *lib.get($n).map_err(|_| Probe::Unsupported)?
@@ -51,6 +64,8 @@ impl Response {
                 *const c_char,
                 *const c_char,
             ) -> Ptr = sym!(b"ippAddString");
+            let boolean: unsafe extern "C" fn(Ptr, i32, *const c_char, i8) -> Ptr =
+                sym!(b"ippAddBoolean");
             let send: unsafe extern "C" fn(Ptr, Ptr, *const c_char) -> Ptr = sym!(b"cupsDoRequest");
             let status: unsafe extern "C" fn(Ptr) -> i32 = sym!(b"ippGetStatusCode");
             let mut r = Self {
@@ -61,23 +76,59 @@ impl Response {
                 count: sym!(b"ippGetCount"),
                 string: sym!(b"ippGetString"),
                 delete: sym!(b"ippDelete"),
-                _library: lib,
+                library: lib,
             };
-            let request = new(if job { 9 } else { 11 });
-            if request.is_null() {
-                return Err(Probe::Unavailable);
+            let send_once = || {
+                let operation = match (job, validate) {
+                    (_, Some(_)) => 4, // Validate-Job
+                    (true, _) => 9,    // Get-Job-Attributes
+                    (false, _) => 11,  // Get-Printer-Attributes
+                };
+                let request = new(operation);
+                if request.is_null() {
+                    return Err(Probe::Unavailable);
+                }
+                let text = |group, tag, key: &CStr, value: &CStr| {
+                    !add(
+                        request,
+                        group,
+                        tag,
+                        key.as_ptr(),
+                        ptr::null(),
+                        value.as_ptr(),
+                    )
+                    .is_null()
+                };
+                let key = if job { c"job-uri" } else { c"printer-uri" };
+                let valid = text(1, 0x45, key, &uri)
+                    && validate.is_none_or(|(media, sides)| {
+                        !boolean(request, 1, c"ipp-attribute-fidelity".as_ptr(), 1).is_null()
+                            && text(2, 0x44, c"media", media)
+                            && text(2, 0x44, c"sides", sides)
+                    });
+                if !valid {
+                    (r.delete)(request);
+                    return Err(Probe::Unavailable);
+                }
+                Ok(send(http, request, resource.as_ptr()))
+            };
+            r.raw = send_once()?;
+            // 部分设备读完属性即关闭连接。只重试无响应的只读校验，不重试提交。
+            if r.raw.is_null() && validate.is_some() && !http.is_null() {
+                let reconnect: unsafe extern "C" fn(Ptr, i32, *mut i32) -> i32 = *r
+                    .library
+                    .get(b"httpReconnect2")
+                    .map_err(|_| Probe::Unavailable)?;
+                if reconnect(http, 1000, ptr::null_mut()) == 0 {
+                    r.raw = send_once()?;
+                }
             }
-            let key = if job { c"job-uri" } else { c"printer-uri" };
-            if add(request, 1, 0x45, key.as_ptr(), ptr::null(), uri.as_ptr()).is_null() {
-                (r.delete)(request);
-                return Err(Probe::Unavailable);
-            }
-            r.raw = send(ptr::null_mut(), request, c"/".as_ptr());
             if r.raw.is_null() {
                 return Err(Probe::Unavailable);
             }
             match status(r.raw) {
-                0..=0xff => Ok(r),
+                0 => Ok(r),
+                1..=0xff if validate.is_none() => Ok(r),
                 0x406 | 0x407 => Err(Probe::Missing),
                 0x501 => Err(Probe::Unsupported),
                 _ => Err(Probe::Unavailable),
@@ -112,6 +163,192 @@ impl Response {
                 })
                 .collect()
         }
+    }
+}
+
+/// 用 libcups 的标准介质名同时校验和提交，避免把 A4 等纸张误当作自定义尺寸。
+pub(super) fn media_keyword(paper: &PaperInfo) -> Option<String> {
+    // pwg_media_t 的首个字段是以 NUL 结束的 PWG 关键字，归 libcups 所有。
+    unsafe {
+        let lib = Library::new(LIBCUPS).ok()?;
+        let lookup: unsafe extern "C" fn(i32, i32) -> *const *const c_char =
+            *lib.get(b"pwgMediaForSize").ok()?;
+        let media = lookup(
+            (paper.width_mm * 100.).round() as i32,
+            (paper.height_mm * 100.).round() as i32,
+        );
+        if media.is_null() || (*media).is_null() {
+            return None;
+        }
+        CStr::from_ptr(*media).to_str().ok().map(str::to_owned)
+    }
+}
+
+/// 只接受队列和设备声明且未被 Validate-Job 替换的翻转方式。
+fn confirmed_modes(
+    response: &Response,
+    uri: &str,
+    http: Ptr,
+    resource: &CStr,
+    media: Option<&CStr>,
+    legacy: bool,
+) -> Option<Vec<Duplex>> {
+    let supported = response.strings(c"sides-supported", 0x44);
+    if supported.is_empty() && !legacy {
+        return None;
+    }
+    let mut modes = Vec::new();
+    let mut failed = false;
+    for (mode, sides) in [
+        (Duplex::LongEdge, c"two-sided-long-edge"),
+        (Duplex::ShortEdge, c"two-sided-short-edge"),
+    ] {
+        if !supported.is_empty() && !supported.iter().any(|s| s.as_bytes() == sides.to_bytes()) {
+            continue;
+        }
+        if let Some(media) = media {
+            if Response::request(uri, false, http, resource, Some((media, sides))).is_err() {
+                failed = true;
+                continue;
+            }
+        }
+        modes.push(mode);
+    }
+    (!failed || !modes.is_empty()).then_some(modes)
+}
+
+/// 只向已安装队列的 IPP 设备查询。自动生成的 PPD 可能额外列出短边。
+pub(super) fn duplex_modes(
+    queue: &str,
+    paper: Option<&PaperInfo>,
+) -> PrintResult<Option<Vec<Duplex>>> {
+    let mut uri = url::Url::parse("ipp://localhost/printers/").unwrap();
+    uri.path_segments_mut().unwrap().pop_if_empty().push(queue);
+    let response = match Response::fetch(uri.as_str(), false) {
+        Ok(r) => r,
+        Err(Probe::Missing) => return Err(PrintError::PrinterNotFound(queue.into())),
+        Err(_) => return Ok(None),
+    };
+    let devices = response.strings(c"device-uri", 0x45);
+    let Some(device) = devices.first() else {
+        return Ok(None);
+    };
+    let legacy = [
+        "usb:",
+        "socket:",
+        "lpd:",
+        "serial:",
+        "parallel:",
+        "smb:",
+        "file:",
+    ]
+    .iter()
+    .any(|prefix| device.starts_with(prefix));
+    let media = paper
+        .map(|p| CString::new(p.id.as_str()))
+        .transpose()
+        .map_err(|_| PrintError::DuplexNotSupported)?;
+    let resource = CString::new(uri.path()).map_err(|_| PrintError::DuplexNotSupported)?;
+    let Some(mut modes) = confirmed_modes(
+        &response,
+        uri.as_str(),
+        ptr::null_mut(),
+        &resource,
+        media.as_deref(),
+        legacy,
+    ) else {
+        return Ok(None);
+    };
+    if !legacy && !modes.is_empty() {
+        let Some(actual) = device_modes(&response.library, queue, device, media.as_deref()) else {
+            return Ok(None);
+        };
+        modes.retain(|mode| actual.contains(mode));
+    }
+    Ok(Some(modes))
+}
+
+/// cups_dest_t 的公开 C 布局，cupsConnectDest 可能会更新解析后的 device-uri。
+#[repr(C)]
+struct Destination {
+    name: *mut c_char,
+    instance: *mut c_char,
+    is_default: i32,
+    count: i32,
+    options: Ptr,
+}
+
+/// 使用 libcups 解析已配置的 IPP / DNS-SD 目标，绝不使用任务传入的地址。
+fn device_modes(
+    lib: &Library,
+    queue: &str,
+    device: &str,
+    media: Option<&CStr>,
+) -> Option<Vec<Duplex>> {
+    if !(device.starts_with("ipp://")
+        || device.starts_with("ipps://")
+        || (device.starts_with("dnssd://")
+            && (device.contains("._ipp.") || device.contains("._ipps."))))
+    {
+        return None;
+    }
+    let queue = CString::new(queue).ok()?;
+    unsafe {
+        let get: unsafe extern "C" fn(Ptr, *const c_char, *const c_char) -> *mut Destination =
+            *lib.get(b"cupsGetNamedDest").ok()?;
+        let free: unsafe extern "C" fn(i32, *mut Destination) = *lib.get(b"cupsFreeDests").ok()?;
+        let option: unsafe extern "C" fn(*const c_char, i32, Ptr) -> *const c_char =
+            *lib.get(b"cupsGetOption").ok()?;
+        let connect: unsafe extern "C" fn(
+            *mut Destination,
+            u32,
+            i32,
+            *mut i32,
+            *mut c_char,
+            usize,
+            Ptr,
+            Ptr,
+        ) -> Ptr = *lib.get(b"cupsConnectDest").ok()?;
+        let close: unsafe extern "C" fn(Ptr) = *lib.get(b"httpClose").ok()?;
+        let dest = get(ptr::null_mut(), queue.as_ptr(), ptr::null());
+        if dest.is_null() {
+            return None;
+        }
+        let read_uri = || {
+            let uri = option(c"device-uri".as_ptr(), (*dest).count, (*dest).options);
+            if uri.is_null() {
+                return None;
+            }
+            CStr::from_ptr(uri).to_str().ok().map(str::to_owned)
+        };
+        let mut path = [0; 1024];
+        let http = if read_uri().as_deref() == Some(device) {
+            // CUPS_DEST_FLAGS_DEVICE
+            connect(
+                dest,
+                0x80,
+                1000,
+                ptr::null_mut(),
+                path.as_mut_ptr(),
+                path.len(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } else {
+            ptr::null_mut()
+        };
+        let uri = read_uri();
+        free(1, dest);
+        if http.is_null() {
+            return None;
+        }
+        let result = uri.and_then(|uri| {
+            let path = CStr::from_ptr(path.as_ptr());
+            let r = Response::request(&uri, false, http, path, None).ok()?;
+            confirmed_modes(&r, &uri, http, path, media, false)
+        });
+        close(http);
+        result
     }
 }
 
@@ -240,6 +477,114 @@ mod tests {
             job("label-a", "label-b-42", "x"),
             Probe::IdentityMismatch
         ));
+    }
+
+    /// 本机模拟队列声明双向，设备仅支持长边且拒绝替换后的纸张。
+    #[tokio::test]
+    #[ignore = "requires installed libcups, uses loopback-only IPP endpoints"]
+    async fn duplex_ipp_device_overrules_generated_ppd() {
+        const CHILD: &str = "PRINTBRIDGE_DUPLEX_IPP_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut paper = PaperInfo {
+                id: String::new(),
+                name: "A4".into(),
+                width_mm: 210.,
+                height_mm: 297.,
+            };
+            paper.id = media_keyword(&paper).unwrap();
+            assert_eq!(paper.id, "iso_a4_210x297mm");
+            assert_eq!(
+                duplex_modes("Office", None).unwrap(),
+                Some(vec![Duplex::LongEdge])
+            );
+            assert_eq!(
+                duplex_modes("Office", Some(&paper)).unwrap(),
+                Some(vec![Duplex::LongEdge])
+            );
+            paper.id = "na_letter_8.5x11in".into();
+            assert_eq!(duplex_modes("Office", Some(&paper)).unwrap(), None);
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |uri: axum::http::Uri, body: axum::body::Bytes| async move {
+                let device = uri.path() == "/ipp/print";
+                let validate = body[3] == 4;
+                assert!(matches!(body[3], 4 | 11));
+                let text = String::from_utf8_lossy(&body);
+                let mut data = vec![1, 1, 0, 0];
+                data.extend_from_slice(&body[4..8]);
+                if validate {
+                    assert!(text.contains("ipp-attribute-fidelity"));
+                    assert!(text.contains("two-sided-"));
+                    assert!(
+                        text.contains("iso_a4_210x297mm") || text.contains("na_letter_8.5x11in")
+                    );
+                    if device {
+                        assert!(!text.contains("two-sided-short-edge"));
+                        if text.contains("na_letter") {
+                            data[3] = 1;
+                        }
+                    }
+                }
+                let endpoint = format!("ipp://{addr}/ipp/print");
+                data.push(1);
+                for (tag, key, value) in [
+                    (0x47, "attributes-charset", "utf-8"),
+                    (0x48, "attributes-natural-language", "en"),
+                    (0x42, "printer-name", "Office"),
+                    (
+                        0x45,
+                        "printer-uri-supported",
+                        "ipp://localhost/printers/Office",
+                    ),
+                    (0x45, "device-uri", endpoint.as_str()),
+                    (0x44, "sides-supported", "two-sided-long-edge"),
+                    (0x44, "", "two-sided-short-edge"),
+                ] {
+                    if key == "printer-name" {
+                        if validate {
+                            break;
+                        }
+                        data.push(4);
+                    }
+                    if device && key.is_empty() {
+                        break;
+                    }
+                    data.push(tag);
+                    for field in [key.as_bytes(), value.as_bytes()] {
+                        data.extend_from_slice(&(field.len() as u16).to_be_bytes());
+                        data.extend_from_slice(field);
+                    }
+                }
+                data.push(3);
+                (
+                    [("Content-Type", "application/ipp"), ("Connection", "close")],
+                    data,
+                )
+            },
+        ));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .kill_on_drop(true)
+                .env("CUPS_SERVER", addr.to_string())
+                .env(CHILD, "1")
+                .args(["--ignored", "duplex_ipp_device_overrules_generated_ppd"])
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        task.abort();
+        assert!(
+            result.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     /// Use an isolated process because libcups caches settings and reads CUPS_SERVER.

@@ -10,34 +10,88 @@ mod cups;
 mod cups_query;
 #[cfg(unix)]
 pub(crate) use cups_query::queue_snapshot;
-/// Handle a read-only worker invocation before launching the GUI or the Agent.
+use print_bridge_core::{printing::Duplex, protocol::ErrorCode};
+
+type DuplexReply = Result<Option<Vec<Duplex>>, ErrorCode>;
+
+/// 在独立进程中只读查询队列或驱动，避免卡住的驱动占用 Agent 线程。
 pub fn run_queue_worker_if_requested() {
     use std::io::Read;
-    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("--queue-status-worker"))
-    {
-        return;
-    }
-    let Ok(name) = serde_json::from_reader::<_, String>(std::io::stdin().take(16384)) else {
-        std::process::exit(2);
+    let arg = std::env::args_os().nth(1);
+    let arg = arg.as_deref().and_then(std::ffi::OsStr::to_str);
+    let input = std::io::stdin().take(16384);
+    let output = match arg {
+        Some("--queue-status-worker") => {
+            let Ok(name) = serde_json::from_reader::<_, String>(input) else {
+                std::process::exit(2)
+            };
+            if name.trim().is_empty() || name.contains('\0') {
+                std::process::exit(2)
+            }
+            serde_json::to_vec(&queue_snapshot(&name))
+        }
+        Some("--duplex-worker") => {
+            let Ok((name, paper)) =
+                serde_json::from_reader::<_, (String, Option<PaperInfo>)>(input)
+            else {
+                std::process::exit(2)
+            };
+            if name.trim().is_empty() || name.contains('\0') {
+                std::process::exit(2)
+            }
+            #[cfg(windows)]
+            let modes = windows::duplex_modes(&name, paper.as_ref());
+            #[cfg(unix)]
+            let modes = cups_query::duplex_modes(&name, paper.as_ref());
+            let reply: DuplexReply = modes.map_err(|error| match error {
+                PrintError::PrinterNotFound(_) => ErrorCode::PrinterNotFound,
+                PrintError::PaperNotFound(_) => ErrorCode::PaperNotFound,
+                _ => ErrorCode::DuplexNotSupported,
+            });
+            serde_json::to_vec(&reply)
+        }
+        _ => return,
     };
-    if name.trim().is_empty() || name.contains('\0') {
-        std::process::exit(2);
-    }
-    let result = serde_json::to_writer(std::io::stdout().lock(), &queue_snapshot(&name));
-    std::process::exit(i32::from(result.is_err()));
+    use std::io::Write;
+    let ok = output.is_ok_and(|bytes| std::io::stdout().lock().write_all(&bytes).is_ok());
+    std::process::exit(i32::from(!ok));
 }
 
-/// Run blocking spooler calls outside the Agent so a deadline can stop a hung driver.
+/// 子进程未能确认能力时不推测支持的翻转方式。
+async fn isolated_duplex_modes(
+    name: String,
+    paper: Option<PaperInfo>,
+) -> PrintResult<Option<Vec<Duplex>>> {
+    let request = (&name, &paper);
+    match isolated_query::<DuplexReply>("--duplex-worker", &request).await {
+        Some(Ok(modes)) => Ok(modes),
+        Some(Err(ErrorCode::PrinterNotFound)) => Err(PrintError::PrinterNotFound(name)),
+        Some(Err(ErrorCode::PaperNotFound)) => Err(PrintError::PaperNotFound(
+            paper.map(|p| p.name).unwrap_or_default(),
+        )),
+        _ => Ok(None),
+    }
+}
+
+/// 查询当前队列状态。
 async fn isolated_queue_snapshot(
     queue: String,
 ) -> Option<print_bridge_core::tracking::PrinterSnapshot> {
+    isolated_query("--queue-status-worker", &queue).await
+}
+
+/// 取消查询时一并终止阻塞在系统调用中的子进程。
+async fn isolated_query<T: serde::de::DeserializeOwned>(
+    arg: &str,
+    request: &impl serde::Serialize,
+) -> Option<T> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
     let mut command = tokio::process::Command::new(std::env::current_exe().ok()?);
     #[cfg(windows)]
     command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     let mut child = command
-        .arg("--queue-status-worker")
+        .arg(arg)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -47,7 +101,7 @@ async fn isolated_queue_snapshot(
     child
         .stdin
         .take()?
-        .write_all(&serde_json::to_vec(&queue).ok()?)
+        .write_all(&serde_json::to_vec(request).ok()?)
         .await
         .ok()?;
     let output = child.wait_with_output().await.ok()?;

@@ -31,6 +31,7 @@ PrintBridge 是一个运行在用户电脑上的本地打印代理程序。它�
 - 支持 HTML 页面：`html` 使用 URL，`raw-html` 使用内联 HTML 文本
 - 支持原始打印指令 (Raw Commands)，原样提交 ESC/POS、TSPL、ZPL、EPL、PCL 等设备指令
 - 每个任务可指定打印机和纸张尺寸；不指定时使用设置里的默认值。
+- 每个文件任务可指定单面、双面长边翻转或双面短边翻转，默认跟随打印机设置。
 - 同一台打印机按入队顺序执行，不同打印机可并行处理。队列容量不足时返回 `QUEUE_FULL`，可保留原任务 ID 稍后重试
 - 远程任务轮询，适合工位、门店、仓库终端自动拉取打印任务
 - CLI 运维模式，可在不打开 GUI 时查看和修改本机配置
@@ -123,6 +124,41 @@ PrintBridge 可以作为工位、门店或仓库终端上的本地代理，定�
 
 桌面端和 Headless 支持[系统作业追踪与只读设备状态查询](./docs/printbridge-technical.md#打印追踪与设备状态)。直连和远程详细回调默认关闭。
 
+## 单双面打印
+
+PDF、图片、Office、`html` 和 `raw-html` 任务都可设置 `duplex`。单次打印和远程轮询都使用这个字段，批量打印时在 `jobs` 的每个任务中分别设置。`raw` 不接受此字段。
+
+| `duplex` | 打印方式 |
+| --- | --- |
+| 省略或 `"default"` | 沿用打印机或队列默认设置 |
+| `"simplex"` | 单面 |
+| `"long-edge"` | 双面，沿长边翻转 |
+| `"short-edge"` | 双面，沿短边翻转 |
+
+设置仅对当前任务生效。双面打印需要打印机、驱动和所选纸张支持。请将需要正反面打印的页面放在同一个任务里，两个独立任务不会自动合并到同一张纸上。
+
+**严格双面模式**适用于 `long-edge` 和 `short-edge`。如果驱动未声明支持指定的翻转方式、双面单元未启用或无法确认支持，Agent 会拒绝送印，不会自动改单面或换边。省略、`default` 和 `simplex` 不要求双面能力。
+
+- WebSocket 入队前按任务纸张检查，未指定时使用 Agent 默认纸张。同一批次只复用打印机和纸张尺寸（含方向）都相同的结果。双面能力未知、查询异常或超时时，返回 `type: "error"` 和 `error_code: "DUPLEX_NOT_SUPPORTED"`。批量请求只要有一项未通过，整批都不入队。整批能力检查共用 2 秒超时，与打印状态追踪分开限流。明确找不到打印机或纸张时，保留 `PRINTER_NOT_FOUND` 或 `PAPER_NOT_FOUND`。
+- 送印前再次校验。如果此时才发现不支持，只将该任务置为 `failed`，在 `job_status` 或远程失败回执中返回相同的 `error_code`。
+
+### 查询双面能力
+
+WebSocket 请求 `get_printer_info` 后，读取 `printer_info` 消息的 `printer.duplex_modes`。JSSDK 对应字段为 `getPrinterInfo()` 返回的 `duplexModes`。打印机列表不返回该字段。
+
+| `duplex_modes` | 含义 |
+| --- | --- |
+| `["long-edge", "short-edge"]` | 长边和短边翻转都已确认 |
+| `["long-edge"]` 或 `["short-edge"]` | 只确认了列出的方向 |
+| `[]` | 当前配置不支持双面 |
+| `null` | 无法确认双面能力 |
+
+- Windows 查询详情时分别用驱动默认配置的副本验证长边和短边，不保存设置或发起打印。任务指定纸张后，预检使用与送印相同的纸张和方向选择逻辑。
+- macOS/Linux 检查 CUPS 队列和驱动选项，包括 `JCLDuplex`、`EFDuplex`、`EFDuplexing`、`KD03Duplex`。对于 IPP 队列，Agent 还会通过 libcups 查询已配置设备的 `sides-supported`，只返回双方均确认的方向。无法联系或确认设备时，不根据自动生成的 PPD 推断双面能力。
+- 有效纸张已确定时，Agent 通过 IPP `Validate-Job` 验证纸张和翻转方式组合，不发送文档。非 IPP 设备由 CUPS 队列校验。不能确认或需要替换参数时拒绝双面任务。
+
+打印机详情供界面选择翻转方式。送印时仍按任务纸张和当前驱动设置复查。`submitted` 仅表示系统已接收任务。
+
 ## 原始打印指令
 
 PrintBridge 支持原始打印指令（Raw Commands）。业务系统可以自己生成 ESC/POS、TSPL、ZPL、EPL、PCL、PostScript 等设备指令，PrintBridge 只负责把 bytes 原样提交到系统打印队列。
@@ -145,7 +181,7 @@ PrintBridge 支持 DOCX、XLSX 和 PPTX 文件。Office 任务必须提供 HTTP(
 
 ## HTML 打印
 
-`html` 使用 HTTP(S) `file_url` 打印网页。`raw-html` 使用非空内联 `html`，不能提供 `file_url`。两种格式都支持 `copies` 和 `paper`。
+`html` 使用 HTTP(S) `file_url` 打印网页。`raw-html` 使用非空内联 `html`，不能提供 `file_url`。两种格式都支持 `copies`、`duplex` 和 `paper`。
 
 ```json
 {
@@ -156,6 +192,7 @@ PrintBridge 支持 DOCX、XLSX 和 PPTX 文件。Office 任务必须提供 HTTP(
   "renderer": "browser",
   "wait_ms": 1000,
   "copies": 1,
+  "duplex": "long-edge",
   "paper": { "width_mm": 210, "height_mm": 297 }
 }
 ```

@@ -30,6 +30,7 @@ pub struct AgentState {
     pub queue_notify: Arc<Notify>,
     pub remote_notify: tokio::sync::watch::Sender<()>,
     pub print_lock: Arc<RwLock<()>>,
+    pub(crate) duplex_slots: Arc<Semaphore>,
     pub(crate) download_slots: Arc<Semaphore>,
     pub(crate) conversion_downloads: Arc<Semaphore>,
     pub(crate) pdf_submissions: Arc<Semaphore>,
@@ -130,6 +131,7 @@ impl AgentState {
             remote_notify: tokio::sync::watch::channel(()).0,
             // 普通提交各占一个读名额，校准页和关机仍可独占。
             print_lock: Arc::new(RwLock::with_max_readers((), resources.submissions as u32)),
+            duplex_slots: Arc::new(Semaphore::new(6)),
             download_slots: Arc::new(Semaphore::new(resources.downloads)),
             conversion_downloads: Arc::new(Semaphore::new(resources.downloads - 1)),
             pdf_submissions: Arc::new(Semaphore::new(resources.submissions - 1)),

@@ -1,3 +1,4 @@
+use print_bridge_core::printing::Duplex;
 use print_bridge_lib::{
     protocol::{RendererKind, SupportedFormat},
     remote_protocol::{parse_remote_tasks, RemoteProtocolError, RemoteTask},
@@ -84,6 +85,7 @@ fn parses_remote_print_batch_task() {
                 "job_id": "B-001",
                 "format": "raw-html",
                 "html": "<main>batch invoice</main>",
+                "duplex": "short-edge",
                 "renderer": "native",
                 "wait_ms": 0
             },
@@ -91,6 +93,7 @@ fn parses_remote_print_batch_task() {
                 "job_id": "C-001",
                 "format": "xlsx",
                 "file_url": "https://example.com/order.xlsx",
+                "duplex": "simplex",
                 "renderer": "system"
             }
         ]
@@ -108,6 +111,9 @@ fn parses_remote_print_batch_task() {
             assert_eq!(request_id, "REQ-002");
             assert_eq!(batch_id, "BATCH-001");
             assert_eq!(jobs.len(), 3);
+            assert_eq!(jobs[0].duplex, None);
+            assert_eq!(jobs[1].duplex, Some(Duplex::ShortEdge));
+            assert_eq!(jobs[2].duplex, Some(Duplex::Simplex));
             assert_eq!(jobs[2].renderer, Some(RendererKind::System));
             assert_eq!(jobs[1].format, SupportedFormat::RawHtml);
             assert_eq!(jobs[1].renderer, Some(RendererKind::Native));

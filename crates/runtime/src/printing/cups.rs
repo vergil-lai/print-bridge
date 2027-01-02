@@ -3,6 +3,7 @@ use super::{
     submitted_at_rfc3339, PaperInfo, PrintBackend, PrintError, PrintOptions, PrintResult,
     PrintSubmission, PrinterInfo, PrinterMediaTypeInfo, PrinterTrayInfo, RawPrintOptions,
 };
+use print_bridge_core::printing::Duplex;
 use print_bridge_core::tracking::{Probe, SubmitContext};
 use std::{collections::HashMap, io::Write, path::Path, process::Command};
 
@@ -58,6 +59,15 @@ impl CupsPrintBackend {
 }
 
 impl PrintBackend for CupsPrintBackend {
+    /// 详情和入队预检共享可取消的能力查询。
+    fn duplex_modes(
+        &self,
+        name: String,
+        paper: Option<PaperInfo>,
+    ) -> super::QueueQuery<PrintResult<Option<Vec<Duplex>>>> {
+        Box::pin(async move { checked_duplex(&name, paper).await.map(|(modes, _)| modes) })
+    }
+
     /// Read the configured CUPS queue state.
     fn observe_queue(
         &self,
@@ -107,27 +117,22 @@ impl PrintBackend for CupsPrintBackend {
 
     /// 列出 CUPS 纸张选项；不可用时回退到常见标签纸尺寸。
     fn list_papers(&self, printer_name: &str) -> PrintResult<Vec<PaperInfo>> {
-        ensure_printer_exists(self, printer_name)?;
+        ensure_printer_exists(printer_name)?;
 
         let output = read_lpoptions(printer_name)?;
 
-        let papers = parse_lpoptions_papers(&output);
-        if papers.is_empty() {
-            Ok(common_label_papers())
-        } else {
-            Ok(papers)
-        }
+        Ok(available_papers(&output))
     }
 
     /// 列出 CUPS 纸盒或进纸来源选项。
     fn list_trays(&self, printer_name: &str) -> PrintResult<Vec<PrinterTrayInfo>> {
-        ensure_printer_exists(self, printer_name)?;
+        ensure_printer_exists(printer_name)?;
         read_lpoptions(printer_name).map(|output| parse_lpoptions_trays(&output))
     }
 
     /// 列出 CUPS 介质类型选项。
     fn list_media_types(&self, printer_name: &str) -> PrintResult<Vec<PrinterMediaTypeInfo>> {
-        ensure_printer_exists(self, printer_name)?;
+        ensure_printer_exists(printer_name)?;
         read_lpoptions(printer_name).map(|output| parse_lpoptions_media_types(&output))
     }
 
@@ -148,14 +153,21 @@ impl PrintBackend for CupsPrintBackend {
         options: &PrintOptions,
         ctx: &SubmitContext<'_>,
     ) -> PrintResult<PrintSubmission> {
-        ensure_printer_exists(self, &options.printer_name)?;
-        let paper = resolve_print_paper(self, options)?;
-
+        let token = if options.duplex.is_double_sided() {
+            checked_media(options)?
+        } else {
+            ensure_printer_exists(&options.printer_name)?;
+            let output = read_lpoptions(&options.printer_name)?;
+            cups_media_option(&resolve_paper_for_print(
+                &available_papers(&output),
+                &options.paper,
+            ))
+        };
         let copies = options.copies.max(1).to_string();
-        let media = format!("media={}", cups_media_option(&paper));
+        let media = format!("media={token}");
         run_lp(
             &options.printer_name,
-            &pdf_args(&copies, &media, options.alignment_test),
+            &pdf_args(&copies, &media, options.duplex, options.alignment_test),
             path,
             self.backend_name(),
             ctx,
@@ -179,7 +191,7 @@ impl PrintBackend for CupsPrintBackend {
         options: &RawPrintOptions,
         ctx: &SubmitContext<'_>,
     ) -> PrintResult<PrintSubmission> {
-        ensure_printer_exists(self, &options.printer_name)?;
+        ensure_printer_exists(&options.printer_name)?;
         let path = temp_raw_path();
         write_raw_temp_file(&path, data)?;
 
@@ -206,11 +218,26 @@ impl PrintBackend for CupsPrintBackend {
     }
 }
 
-/// 只给定位测试指定单面和原尺寸，保留普通作业的队列默认值。
-fn pdf_args<'a>(copies: &'a str, media: &'a str, alignment_test: bool) -> Vec<&'a str> {
+/// 未指定单双面时保留队列默认值，定位测试始终单面、原尺寸输出。
+fn pdf_args<'a>(
+    copies: &'a str,
+    media: &'a str,
+    duplex: Duplex,
+    alignment_test: bool,
+) -> Vec<&'a str> {
     let mut args = vec!["-n", copies, "-o", media];
     if alignment_test {
         args.extend(["-o", "sides=one-sided", "-o", "print-scaling=none"]);
+    } else {
+        if duplex.is_double_sided() {
+            args.extend(["-o", "ipp-attribute-fidelity=true"]);
+        }
+        match duplex {
+            Duplex::Default => {}
+            Duplex::Simplex => args.extend(["-o", "sides=one-sided"]),
+            Duplex::LongEdge => args.extend(["-o", "sides=two-sided-long-edge"]),
+            Duplex::ShortEdge => args.extend(["-o", "sides=two-sided-short-edge"]),
+        }
     }
     args
 }
@@ -636,11 +663,10 @@ fn leading_number(value: &str) -> Option<f64> {
 }
 
 /// 在查询纸张或打印前确保打印机名称存在。
-fn ensure_printer_exists(backend: &CupsPrintBackend, printer_name: &str) -> PrintResult<()> {
-    if backend
-        .list_printers()?
-        .iter()
-        .any(|printer| printer.name == printer_name)
+fn ensure_printer_exists(printer_name: &str) -> PrintResult<()> {
+    if run_command("lpstat", &["-e"])?
+        .lines()
+        .any(|name| !name.trim().is_empty() && name.trim() == printer_name)
     {
         Ok(())
     } else {
@@ -648,13 +674,139 @@ fn ensure_printer_exists(backend: &CupsPrintBackend, printer_name: &str) -> Prin
     }
 }
 
-/// 根据打印机支持的纸张列表解析请求纸张。
-fn resolve_print_paper(
-    backend: &CupsPrintBackend,
-    options: &PrintOptions,
-) -> PrintResult<PaperInfo> {
-    let papers = backend.list_papers(&options.printer_name)?;
-    Ok(resolve_paper_for_print(&papers, &options.paper))
+/// 驱动未列出纸型时仍允许自定义标签尺寸。
+fn available_papers(output: &str) -> Vec<PaperInfo> {
+    let papers = parse_lpoptions_papers(output);
+    if papers.is_empty() {
+        common_label_papers()
+    } else {
+        papers
+    }
+}
+
+/// 同步提交接口也在 lp 启动前限时复查。超时不会留下驱动进程。
+fn checked_media(options: &PrintOptions) -> PrintResult<String> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| PrintError::DuplexNotSupported)?;
+                runtime.block_on(async {
+                    let check = checked_duplex(&options.printer_name, Some(options.paper.clone()));
+                    let (modes, media) =
+                        tokio::time::timeout(std::time::Duration::from_secs(2), check)
+                            .await
+                            .map_err(|_| PrintError::DuplexNotSupported)??;
+                    media
+                        .filter(|_| modes.is_some_and(|m| m.contains(&options.duplex)))
+                        .ok_or(PrintError::DuplexNotSupported)
+                })
+            })
+            .join()
+            .unwrap_or(Err(PrintError::DuplexNotSupported))
+    })
+}
+
+/// 先检查驱动选项和双面单元，再用相同的介质关键字查询队列和 IPP 设备。
+async fn checked_duplex(
+    name: &str,
+    paper: Option<PaperInfo>,
+) -> PrintResult<(Option<Vec<Duplex>>, Option<String>)> {
+    let names = heartbeat_lpstat("-e")
+        .await
+        .map_err(|_| PrintError::DuplexNotSupported)?;
+    if !names
+        .lines()
+        .any(|line| !line.trim().is_empty() && line.trim() == name)
+    {
+        return Err(PrintError::PrinterNotFound(name.to_owned()));
+    }
+    let output = tokio::process::Command::new("lpoptions")
+        .args(["-p", name, "-l"])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|_| PrintError::DuplexNotSupported)?;
+    if !output.status.success() {
+        return Ok((None, None));
+    }
+    let output = String::from_utf8_lossy(&output.stdout);
+    let Some(mut modes) = parse_duplex_modes(&output) else {
+        return Ok((None, None));
+    };
+    if modes.is_empty() {
+        return Ok((Some(modes), None));
+    }
+    let mut paper = paper.map(|p| resolve_paper_for_print(&available_papers(&output), &p));
+    if let Some(p) = &mut paper {
+        p.id = super::cups_query::media_keyword(p).ok_or(PrintError::DuplexNotSupported)?;
+    }
+    let media = paper.as_ref().map(|p| p.id.clone());
+    let Some(confirmed) = super::isolated_duplex_modes(name.to_owned(), paper).await? else {
+        return Ok((None, None));
+    };
+    modes.retain(|mode| confirmed.contains(mode));
+    Ok((Some(modes), media))
+}
+
+/// 只匹配 PPD 选项标识或 IPP sides 值，不根据本地化名称猜测。
+fn parse_duplex_modes(output: &str) -> Option<Vec<Duplex>> {
+    let mut long = false;
+    let mut short = false;
+    let mut simplex = false;
+    let mut has_ipp_modes = false;
+    for line in output.to_ascii_lowercase().lines() {
+        let Some((option, values)) = line.split_once(':') else {
+            continue;
+        };
+        let key = option.split_once('/').map_or(option, |(key, _)| key);
+        match key.trim() {
+            "duplex" | "jclduplex" | "efduplex" | "efduplexing" | "kd03duplex" | "sides"
+            | "sides-supported" => {
+                // 同时列出 PPD 和 IPP 能力时，后者优先，不能按并集合并。
+                if key.trim() == "sides-supported" {
+                    (long, short, simplex) = (false, false, false);
+                    has_ipp_modes = true;
+                } else if has_ipp_modes {
+                    continue;
+                }
+                for choice in parse_option_choices(line) {
+                    match choice.id.as_str() {
+                        "duplexnotumble" | "longedge" | "top" | "two-sided-long-edge" => {
+                            long = true
+                        }
+                        "duplextumble" | "shortedge" | "bottom" | "two-sided-short-edge" => {
+                            short = true
+                        }
+                        "none" | "simplex" | "one-sided" | "off" | "false" => simplex = true,
+                        _ => {}
+                    }
+                }
+            }
+            "duplexer" | "duplexunit" | "optionduplex" | "optionduplexer" => {
+                let installed = values
+                    .split_whitespace()
+                    .find_map(|s| s.strip_prefix('*'))
+                    .and_then(parse_option_choice)?;
+                match installed.id.as_str() {
+                    "true" | "on" | "installed" | "enabled" | "yes" | "1" => {}
+                    "false" | "off" | "notinstalled" | "disabled" | "no" | "0" | "none" => {
+                        return Some(vec![])
+                    }
+                    _ => return None,
+                }
+            }
+            _ => {}
+        }
+    }
+    match (long, short) {
+        (true, true) => Some(vec![Duplex::LongEdge, Duplex::ShortEdge]),
+        (true, false) => Some(vec![Duplex::LongEdge]),
+        (false, true) => Some(vec![Duplex::ShortEdge]),
+        (false, false) => simplex.then(Vec::new),
+    }
 }
 
 /// 为失败的平台命令构造 PrintError。
@@ -707,13 +859,93 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn only_alignment_requests_simplex_and_actual_size() {
+    fn duplex_ipp_modes_take_precedence_over_generated_options() {
+        let ppd = "Duplex/Binding: *None DuplexNoTumble DuplexTumble";
+        let ipp = "sides-supported: one-sided two-sided-long-edge";
+        for output in [format!("{ppd}\n{ipp}"), format!("{ipp}\n{ppd}")] {
+            assert_eq!(
+                super::parse_duplex_modes(&output),
+                Some(vec![super::Duplex::LongEdge])
+            );
+        }
+    }
+
+    #[test]
+    fn duplex_recognizes_legacy_cups_bindings() {
+        use super::Duplex::{LongEdge, ShortEdge};
+        for key in ["JCLDuplex", "EFDuplex", "EFDuplexing", "KD03Duplex"] {
+            let line = format!("{key}/Binding: *None DuplexNoTumble DuplexTumble");
+            assert_eq!(
+                super::parse_duplex_modes(&line),
+                Some(vec![LongEdge, ShortEdge])
+            );
+        }
         assert_eq!(
-            super::pdf_args("2", "media=A4", false),
+            super::parse_duplex_modes("Duplex/Binding: *False"),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn duplex_requires_the_exact_edge_and_an_enabled_unit() {
+        use super::{
+            parse_duplex_modes,
+            Duplex::{LongEdge, ShortEdge},
+        };
+        for (line, expected) in [
+            (
+                "Duplex/双面: *None DuplexTumble DuplexNoTumble",
+                Some(vec![LongEdge, ShortEdge]),
+            ),
+            ("Duplex: *DuplexNoTumble/Long None", Some(vec![LongEdge])),
+            (
+                "sides/Binding: *one-sided two-sided-short-edge",
+                Some(vec![ShortEdge]),
+            ),
+            (
+                "Duplex/Duplex: *None DuplexTumble\nDuplexer/Unit: *False True",
+                Some(vec![]),
+            ),
+            ("Duplex/Duplex: *None", Some(vec![])),
+            ("PageSize/Duplex: *A4 DuplexNoTumble", None),
+            ("Duplex/Duplex: *Unknown", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_duplex_modes(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn duplex_overrides_queue_defaults_only_when_requested() {
+        use super::Duplex;
+        assert_eq!(
+            super::pdf_args("2", "media=A4", Duplex::Default, false),
             ["-n", "2", "-o", "media=A4"]
         );
         assert_eq!(
-            super::pdf_args("1", "media=A4", true),
+            super::pdf_args("2", "media=A4", Duplex::Simplex, false),
+            ["-n", "2", "-o", "media=A4", "-o", "sides=one-sided"]
+        );
+        for (mode, sides) in [
+            (Duplex::LongEdge, "sides=two-sided-long-edge"),
+            (Duplex::ShortEdge, "sides=two-sided-short-edge"),
+        ] {
+            assert_eq!(
+                super::pdf_args("2", "media=A4", mode, false),
+                [
+                    "-n",
+                    "2",
+                    "-o",
+                    "media=A4",
+                    "-o",
+                    "ipp-attribute-fidelity=true",
+                    "-o",
+                    sides
+                ]
+            );
+        }
+        assert_eq!(
+            super::pdf_args("1", "media=A4", Duplex::LongEdge, true),
             [
                 "-n",
                 "1",

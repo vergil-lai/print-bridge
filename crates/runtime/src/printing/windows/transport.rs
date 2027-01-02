@@ -21,6 +21,7 @@ pub(super) enum Event {
     Submitted(i32),
     MissingPaper(String),
     MissingPrinter(String),
+    DuplexNotSupported,
     Failed(String),
 }
 
@@ -79,6 +80,7 @@ fn receive_result(
             }
             Event::Submitted(job) if id == Some(job) => return Ok(job),
             Event::MissingPaper(name) if !started => return Err(PrintError::PaperNotFound(name)),
+            Event::DuplexNotSupported if !started => return Err(PrintError::DuplexNotSupported),
             Event::MissingPrinter(name) if !started => {
                 return Err(PrintError::PrinterNotFound(name))
             }
@@ -248,6 +250,7 @@ mod tests {
                 Event::Submitted(14),
             ],
             vec![Event::Submitting(1), Event::Failed("lost".into())],
+            vec![Event::Submitting(1), Event::DuplexNotSupported],
             vec![Event::JobStarted(12), Event::Submitted(12)],
             vec![Event::Submitted(1)],
         ] {
@@ -256,6 +259,10 @@ mod tests {
                 .to_string()
                 .contains("uncertain"));
         }
+        assert!(matches!(
+            collect(vec![Event::DuplexNotSupported]),
+            Err(PrintError::DuplexNotSupported)
+        ));
         assert!(matches!(
             collect(vec![Event::MissingPaper("A4".into())]),
             Err(PrintError::PaperNotFound(_))

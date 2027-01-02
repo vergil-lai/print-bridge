@@ -62,6 +62,24 @@ pub enum RenderMode {
     Bitmap,
 }
 
+/// 单个任务的单双面设置，默认保留打印队列或驱动的设置。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Duplex {
+    #[default]
+    Default,
+    Simplex,
+    LongEdge,
+    ShortEdge,
+}
+
+impl Duplex {
+    /// 仅显式请求双面时要求驱动确认支持。
+    pub fn is_double_sided(self) -> bool {
+        matches!(self, Self::LongEdge | Self::ShortEdge)
+    }
+}
+
 /// 后端提交单个 PDF 打印任务所需的选项。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrintOptions {
@@ -74,6 +92,8 @@ pub struct PrintOptions {
     pub printer_name: String,
     pub paper: PaperInfo,
     pub copies: u16,
+    #[serde(default)]
+    pub duplex: Duplex,
 }
 
 /// 后端提交单个 raw 打印任务所需的选项。
@@ -106,6 +126,8 @@ pub enum PrintError {
     PrinterNotFound(String),
     #[error("paper not found: {0}")]
     PaperNotFound(String),
+    #[error("printer does not support the requested duplex mode")]
+    DuplexNotSupported,
     #[error("print command failed: {command}: {message}")]
     CommandFailed { command: String, message: String },
     #[error("submission outcome uncertain at {stage} (job {system_job_id:?}), check the printer queue before retrying: {reason}")]
@@ -126,6 +148,15 @@ pub type QueueQuery<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> +
 
 /// 队列 worker 和功能入口使用的平台打印抽象。
 pub trait PrintBackend {
+    /// 返回已确认的翻转方向。空列表表示仅单面，None 表示无法判断。
+    fn duplex_modes(
+        &self,
+        _printer_name: String,
+        _paper: Option<PaperInfo>,
+    ) -> QueueQuery<PrintResult<Option<Vec<Duplex>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Provide a unique spool token and a channel for early receipts.
     fn submit_pdf(
         &self,

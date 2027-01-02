@@ -200,6 +200,7 @@ fn validates_html_field_combinations_and_wait_range() {
         html: None,
         renderer: None,
         wait_ms: Some(30_000),
+        duplex: None,
         copies: Some(1),
         paper: None,
     };
@@ -243,6 +244,7 @@ fn html_file_jobs_require_absolute_http_or_https_urls() {
         html: None,
         renderer: None,
         wait_ms: None,
+        duplex: None,
         copies: Some(1),
         paper: None,
     };
@@ -279,6 +281,7 @@ fn validates_raw_html_and_non_html_field_combinations() {
         html: None,
         renderer: None,
         wait_ms: Some(0),
+        duplex: None,
         copies: Some(1),
         paper: None,
     };
@@ -327,6 +330,7 @@ fn validates_raw_html_and_non_html_field_combinations() {
         html: Some("<main>forbidden</main>".into()),
         renderer: None,
         wait_ms: None,
+        duplex: None,
         copies: Some(1),
         paper: None,
     };
@@ -351,6 +355,7 @@ fn validates_raw_html_and_non_html_field_combinations() {
         html: Some("<main>forbidden</main>".into()),
         renderer: None,
         wait_ms: None,
+        duplex: None,
         copies: None,
         paper: None,
     };

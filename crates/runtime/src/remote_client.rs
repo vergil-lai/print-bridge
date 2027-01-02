@@ -206,6 +206,8 @@ struct StatusReportBody<'a> {
     job_id: &'a str,
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<crate::protocol::ErrorCode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<&'a str>,
     occurred_at: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -223,6 +225,9 @@ impl<'a> StatusReportBody<'a> {
             batch_id: event.batch_id.as_deref(),
             job_id: &event.job_id,
             status: event.status.as_str(),
+            error_code: (event.status == crate::remote_store::RemoteReportStatus::Failed
+                && event.message.as_deref() == Some(crate::tracking::DUPLEX_NOT_SUPPORTED))
+            .then_some(crate::protocol::ErrorCode::DuplexNotSupported),
             // Pending events from older versions may contain a URL or a driver error.
             message: if event.status == crate::remote_store::RemoteReportStatus::Failed {
                 Some("print failed")
@@ -329,4 +334,11 @@ fn legacy_failure_does_not_forward_sensitive_pending_errors() {
     let body = serde_json::to_value(StatusReportBody::new(&cfg.remote, &event)).unwrap();
     assert_eq!(body["message"], "print failed");
     assert!(!body.to_string().contains("PRIVATE"));
+    assert!(body.get("error_code").is_none());
+    let event = RemoteStatusEvent {
+        message: Some(crate::tracking::DUPLEX_NOT_SUPPORTED.into()),
+        ..event
+    };
+    let body = serde_json::to_value(StatusReportBody::new(&cfg.remote, &event)).unwrap();
+    assert_eq!(body["error_code"], "DUPLEX_NOT_SUPPORTED");
 }

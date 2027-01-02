@@ -37,6 +37,7 @@ mod gdi;
 mod pdfium;
 pub(crate) mod watch;
 mod worker;
+use print_bridge_core::printing::Duplex;
 use print_bridge_core::tracking::{Probe, SubmitContext};
 pub use worker::run_print_worker;
 
@@ -73,7 +74,24 @@ impl WindowsPrintBackend {
     }
 }
 
+/// 详情使用驱动默认配置，任务预检使用与送印相同的纸张选择逻辑。
+pub(super) fn duplex_modes(
+    name: &str,
+    paper: Option<&PaperInfo>,
+) -> PrintResult<Option<Vec<Duplex>>> {
+    gdi::duplex_modes(&open_printer(name)?, paper)
+}
+
 impl PrintBackend for WindowsPrintBackend {
+    /// 在独立进程中验证驱动配置。
+    fn duplex_modes(
+        &self,
+        name: String,
+        paper: Option<PaperInfo>,
+    ) -> super::QueueQuery<PrintResult<Option<Vec<Duplex>>>> {
+        Box::pin(super::isolated_duplex_modes(name, paper))
+    }
+
     /// Read spooler status without consulting print preferences.
     fn observe_queue(
         &self,

@@ -92,9 +92,18 @@ pub(super) fn repetitions(
     }
 }
 
-/// 应用负责份数时，按整份文档的顺序逐页输出。
-pub(super) fn page_order(pages: i32, copies: u16) -> impl Iterator<Item = (u16, i32)> {
-    (0..copies).flat_map(move |copy| (0..pages).map(move |index| (copy, index)))
+/// 应用负责份数时，双面奇数页文档在两份之间补一个空白背面。
+pub(super) fn page_order(
+    pages: i32,
+    copies: u16,
+    double_sided: bool,
+) -> impl Iterator<Item = (u16, Option<i32>)> {
+    (0..copies).flat_map(move |copy| {
+        let pad = double_sided && pages % 2 == 1 && copy + 1 < copies;
+        (0..pages)
+            .map(move |index| (copy, Some(index)))
+            .chain(pad.then_some((copy, None)))
+    })
 }
 
 #[cfg(test)]
@@ -221,8 +230,18 @@ mod tests {
         assert_eq!(repetitions(2, Some(2), true, false), Some(1));
         let loops = repetitions(2, Some(1), false, false).unwrap();
         assert_eq!(
-            page_order(2, loops).collect::<Vec<_>>(),
-            [(0, 0), (0, 1), (1, 0), (1, 1)]
+            page_order(2, loops, true).collect::<Vec<_>>(),
+            [(0, Some(0)), (0, Some(1)), (1, Some(0)), (1, Some(1))]
         );
+    }
+
+    #[test]
+    fn duplex_pads_only_between_odd_page_copies() {
+        assert_eq!(
+            page_order(1, 2, true).collect::<Vec<_>>(),
+            [(0, Some(0)), (0, None), (1, Some(0))]
+        );
+        assert_eq!(page_order(3, 2, false).count(), 6);
+        assert_eq!(page_order(3, 1, true).count(), 3);
     }
 }
