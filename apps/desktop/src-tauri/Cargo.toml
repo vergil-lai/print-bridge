@@ -44,6 +44,7 @@ tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net", "io-util"] }
 uuid = { version = "1.30.0", features = ["v7", "serde"] }
 image = "0.25.10"

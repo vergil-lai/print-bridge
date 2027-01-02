@@ -198,9 +198,22 @@ fn build(app: &AppHandle, generation: u32) -> Result<(), Box<dyn std::error::Err
         .state::<print_bridge_runtime::AgentHandle>()
         .listen_addr()
         .port();
+    let os = sysinfo::System::long_os_version().unwrap_or_else(|_| std::env::consts::OS.to_owned());
+    let webview = tauri::webview_version().ok().map(|version| {
+        let engine = match std::env::consts::OS {
+            "windows" => "WebView2",
+            "macos" => "WebKit",
+            "linux" => "WebKitGTK",
+            _ => "WebView",
+        };
+        format!("{engine} {version}")
+    });
     WebviewWindowBuilder::from_config(app, config)?
         .initialization_script(format!(
-            "window.__PB_GENERATION__={generation};window.__PB_PORT__={port}"
+            "window.__PB_GENERATION__={generation};window.__PB_PORT__={port};\
+             window.__PB_WEBVIEW__={};window.__PB_OS__={}",
+            serde_json::json!(webview),
+            serde_json::json!(os)
         ))
         .build()?;
     Ok(())

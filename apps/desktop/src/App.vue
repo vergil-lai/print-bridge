@@ -17,6 +17,7 @@ import {
   CircleHelp,
   CircleCheck,
   CircleX,
+  Copy,
   Crosshair,
   TriangleAlert,
   ExternalLink,
@@ -94,6 +95,7 @@ import LocalNetworks from '@/components/LocalNetworks.vue';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import {
   Select,
@@ -247,12 +249,21 @@ const showTestPrintDialog = shallowRef(false);
 const testingRemote = ref(false);
 const cliIntegrationStatus = ref<CliIntegrationStatus | null>(null);
 const changingCliIntegration = ref(false);
-const { __PB_GENERATION__: generation, __PB_PORT__: listeningPort } = window as Window & {
+const {
+  __PB_GENERATION__: generation,
+  __PB_PORT__: listeningPort,
+  __PB_WEBVIEW__: webview,
+  __PB_OS__: os,
+} = window as Window & {
   __PB_GENERATION__?: number;
   __PB_PORT__?: number;
+  __PB_WEBVIEW__?: string | null;
+  __PB_OS__?: string;
 };
+const webviewLabel = webview ?? 'WebView -';
 const activePort = ref<number | null>(listeningPort ?? null);
-const appVersion = ref('-');
+const appVersion = ref<string | null>();
+const manualCopyInfo = ref('');
 const updateStatus = ref<UpdateStatus>('idle');
 const updateMessage = ref('');
 const availableUpdate = shallowRef<Update | null>(null);
@@ -316,6 +327,11 @@ const updateProgressText = computed(() => {
 });
 /** 更新面板中显示的当前版本。 */
 const currentAppVersion = computed(() => updateInfo.value?.currentVersion ?? appVersion.value);
+const appVersionLabel = computed(() => {
+  const version = currentAppVersion.value;
+  if (version === undefined) return t('loading');
+  return version ? `${t('version')} v${version}` : t('versionUnavailable');
+});
 /** 更新面板中显示的可用版本。 */
 const availableUpdateVersion = computed(() => updateInfo.value?.version ?? '-');
 /** 根据当前更新状态生成主按钮文案。 */
@@ -663,7 +679,7 @@ async function loadAppVersion(): Promise<void> {
   try {
     appVersion.value = await getVersion();
   } catch {
-    appVersion.value = '-';
+    appVersion.value = null;
   }
 }
 
@@ -1349,6 +1365,19 @@ async function restartAfterUpdate(): Promise<void> {
     restarting.value = false;
     updateStatus.value = 'error';
     updateMessage.value = error instanceof Error ? error.message : t('restartAppFailed');
+  }
+}
+
+async function copyEnvironmentInfo(): Promise<void> {
+  if (!currentAppVersion.value) return;
+  successMessage.value = '';
+  const info = `- ${os ?? 'OS -'}\n- PrintBridge v${currentAppVersion.value}\n- ${webviewLabel}`;
+  try {
+    await navigator.clipboard.writeText(info);
+    manualCopyInfo.value = '';
+    successMessage.value = t('environmentCopied');
+  } catch {
+    manualCopyInfo.value = info;
   }
 }
 
@@ -2077,7 +2106,8 @@ onBeforeUnmount(releaseUpdate);
                     <div class="min-w-0">
                       <div class="flex flex-wrap items-center gap-2">
                         <h3 class="text-xl font-semibold tracking-normal">PrintBridge</h3>
-                        <Badge variant="outline">{{ t('version') }} v{{ currentAppVersion }}</Badge>
+                        <Badge variant="outline">{{ appVersionLabel }}</Badge>
+                        <Badge variant="outline" class="select-text">{{ webviewLabel }}</Badge>
                       </div>
                       <p class="mt-2 text-sm text-muted-foreground">{{ t('aboutDescription') }}</p>
                     </div>
@@ -2087,6 +2117,15 @@ onBeforeUnmount(releaseUpdate);
                     <Button class="pb-about-link" variant="outline" @click="replayOnboarding">
                       <CircleHelp class="size-4" />
                       {{ t('replayOnboarding') }}
+                    </Button>
+                    <Button
+                      class="pb-about-link"
+                      variant="outline"
+                      :disabled="!currentAppVersion"
+                      @click="copyEnvironmentInfo"
+                    >
+                      <Copy class="size-4" />
+                      {{ t('copyEnvironment') }}
                     </Button>
                     <Button class="pb-about-link" variant="outline" @click="openGitHubRepository">
                       <ExternalLink class="size-4" />
@@ -2123,6 +2162,18 @@ onBeforeUnmount(releaseUpdate);
                     </Button>
                   </div>
                 </div>
+
+                <Alert v-if="manualCopyInfo" variant="error">
+                  <label class="grid gap-2">
+                    {{ t('copyEnvironmentFailed') }}
+                    <Textarea
+                      readonly
+                      rows="3"
+                      :model-value="manualCopyInfo"
+                      @focus="($event.target as HTMLTextAreaElement).select()"
+                    />
+                  </label>
+                </Alert>
 
                 <div
                   class="rounded-md border px-4 py-3 text-sm"

@@ -2,6 +2,7 @@
 import { defineComponent, nextTick, reactive } from 'vue';
 import { flushPromises, mount, shallowMount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getVersion } from '@tauri-apps/api/app';
 
 const api = vi.hoisted(() => ({
   heartbeatStatus: vi.fn().mockResolvedValue({ paused: false }),
@@ -55,6 +56,7 @@ import HeartbeatSettings from '@/components/HeartbeatSettings.vue';
 import PrinterCompatibility from '@/components/PrinterCompatibility.vue';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
 import { i18n, setI18nLocale } from '@/i18n';
 import type { AgentConfig } from '@/types';
 
@@ -206,6 +208,77 @@ describe('App integration', () => {
       vi.unstubAllGlobals();
       vi.restoreAllMocks();
       localStorage.clear();
+    });
+
+    it('shows the WebView runtime next to the app version in About', async () => {
+      vi.stubGlobal('__PB_WEBVIEW__', 'WebView2 131.0.2903.86');
+      await start();
+      const about = app.get('[data-tour="about"]');
+      expect(about.text()).toContain('版本 v0.2.6');
+      expect(about.text()).toContain('WebView2 131.0.2903.86');
+    });
+
+    it('shows a placeholder when the WebView version is unavailable', async () => {
+      await start();
+      expect(app.get('[data-tour="about"]').text()).toContain('WebView -');
+    });
+
+    it('enables copying only after the app version loads', async () => {
+      let resolveVersion!: (version: string) => void;
+      vi.mocked(getVersion).mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveVersion = resolve;
+        }),
+      );
+      await start();
+      expect(action('复制环境信息').attributes('disabled')).toBe('true');
+      resolveVersion('0.3.0');
+      await flushPromises();
+      expect(action('复制环境信息').attributes('disabled')).toBe('false');
+      expect(app.get('[data-tour="about"]').text()).toContain('版本 v0.3.0');
+    });
+
+    it('keeps copying disabled if the app version is unavailable', async () => {
+      vi.mocked(getVersion).mockRejectedValueOnce(new Error('unavailable'));
+      await start();
+      expect(app.get('[data-tour="about"]').text()).toContain('版本不可用');
+      expect(action('复制环境信息').attributes('disabled')).toBe('true');
+    });
+
+    it('copies only the OS, app version and WebView from About', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal('navigator', { clipboard: { writeText } });
+      vi.stubGlobal('__PB_OS__', 'Windows 11 Pro');
+      vi.stubGlobal('__PB_WEBVIEW__', 'WebView2 131.0.2903.86');
+      await start();
+      await action('复制环境信息').trigger('click');
+      await flushPromises();
+      expect(writeText).toHaveBeenCalledWith(
+        '- Windows 11 Pro\n- PrintBridge v0.2.6\n- WebView2 131.0.2903.86',
+      );
+      expect(app.text()).toContain('环境信息已复制');
+    });
+
+    it('keeps all three lines selectable after clipboard failure until retry succeeds', async () => {
+      const writeText = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('denied'))
+        .mockResolvedValue(undefined);
+      vi.stubGlobal('navigator', { clipboard: { writeText } });
+      await start();
+      await action('复制环境信息').trigger('click');
+      await flushPromises();
+      expect(writeText).toHaveBeenCalledWith('- OS -\n- PrintBridge v0.2.6\n- WebView -');
+      expect(app.text()).toContain('复制环境信息失败');
+      expect(app.text()).not.toContain('环境信息已复制');
+      const about = app.get('[data-tour="about"]');
+      const fallback = about.getComponent(Textarea);
+      expect(fallback.attributes('readonly')).toBeDefined();
+      expect(fallback.props('modelValue')).toBe(writeText.mock.calls[0][0]);
+      await action('复制环境信息').trigger('click');
+      await flushPromises();
+      expect(about.findComponent(Textarea).exists()).toBe(false);
+      expect(app.text()).toContain('环境信息已复制');
     });
 
     it('shows the listening port above About independently of configured and draft ports', async () => {
