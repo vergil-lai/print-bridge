@@ -47,7 +47,7 @@ Tauri 在 `http://localhost:1420/` 启动 Vite 开发服务器。本地打印服
 
 ## 核心能力
 
-- 系统托盘驻留，默认隐藏主窗口
+- 手动启动时显示主窗口，开机自启或关闭窗口后在系统托盘常驻
 - 跨平台：Windows、macOS、Linux
 - 本地 HTTP/WebSocket 服务（默认端口 `17890`）
 - 网站 Origin 白名单 + IP/CIDR 白名单（双层安全）

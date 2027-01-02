@@ -178,9 +178,9 @@ AgentRuntime 生命周期、平台适配器和所有后台任务。
 | 文件 | 职责 | 注意事项 |
 |------|------|---------|
 | `src-tauri/src/main.rs` | 二进制入口。 | |
-| `src-tauri/src/lib.rs` | Tauri 应用初始化：runtime builder、托盘、命令服务装配（在线 + 离线执行器）、窗口关闭拦截。 | 重新导出 `print_bridge_runtime` 和 `print_bridge_core` 模块。窗口关闭时隐藏到托盘。 |
+| `src-tauri/src/lib.rs` | Tauri 应用初始化：runtime builder、托盘、命令服务装配（在线 + 离线执行器）、窗口关闭拦截。 | 手动启动时打开主窗口，`--autostart` 启动时保留托盘。关闭窗口后释放 WebView。 |
 | `src-tauri/src/cli.rs` | 桌面 CLI 分发。 | |
-| `src-tauri/src/product_cli.rs` | `DesktopProductCommandAdapter`——通过 `auto_launch` 实现自启动、语言设置。 | macOS 使用 `LaunchAgent=false`（改用 `.plist`）。Linux 解析 `APPIMAGE` 路径。 |
+| `src-tauri/src/product_cli.rs` | `DesktopProductCommandAdapter`——通过 `auto_launch` 实现自启动、语言设置。 | 自启项传入 `--autostart`。macOS 与桌面端共用 LaunchAgent。Linux 解析 `APPIMAGE` 路径。 |
 | `src-tauri/src/commands.rs` | Tauri 命令：配置 CRUD、导出/导入、测试连接、日志、任务历史、测试打印。 | `print_test` 仅限设置界面 origin。 |
 | `src-tauri/src/tray.rs` | 系统托盘：打开设置、测试打印、查看日志、重启、开机启动、退出。已本地化。 | `toggle_autostart` 持久化到配置。 |
 
